@@ -7,6 +7,7 @@
 - **审计性质:** 只读代码审计。未改动任何源码，未运行构建或测试。
 - **收尾复核（第四阶段）:** **最终复核于 `225a9aa7`**（与第二、三阶段是同一提交，其后没有新提交）。11-27 夜至 28 日完成对账与清算: Critical、High 与第三阶段 13 条逐个位置链接复核，其余条目复核主证据；第 5 节的待确认项与交接记忆里的未核实线索逐条定论；按上面的严重度口径统一重排。结果是 **59 条**: 撤销 1 条（POL-04），新增 7 条（SEC-06、HOST-04、PLG-08、PLG-09、RUN-14、RUN-15、RUN-16），上调 4 条（SEC-03、RUN-11 到 Critical，SBX-05、RUN-03 到 High）。面向修复的统一版本见[最终报告](logic-defect-scan-2026-11-27-final-report.md)，本文件保留为证据。
 - **第五阶段:** 2026-11-28 续做于同一提交（仍是 `225a9aa7`），审查前四个阶段"只覆盖一部分"的区域里没读过的部分。做到哪里、新增了多少条见本行后面的更新与第 6 节的"第五阶段的实际覆盖"。目前已写入: 推理运行时与 Agent 服务层的尾巴（新增 5 条: RUN-17、RUN-18、RUN-19、RUN-20、SVC-03）; 页面层（新增 3 条: SEC-07、UI-03、UI-04，另有 5 条并入已有条目）; 数据层与媒体任务、网关与桌面宿主的小尾巴（新增 4 条: SEC-08、SVC-04、SVC-05、DB-03，另有 1 处并入 SEC-01）。**第五阶段到此收尾**: 页面层、数据层都只读完了一部分，媒体后端只做了扫描，没读的逐文件清单同样在第 6 节。
+- **修复·批次 0（2026-11-28）:** 在分支 `fix/logic-defects-batch-0` 上修了批次 0 的 16 条（SEC-03、SEC-05、RUN-11、RUN-12、RUN-08、DB-01、DB-02、SBX-04、PLG-01、PLG-02、PLG-08、PLG-09、HOST-01、MB-01、CFG-01、EVT-01），提交见各条目开头的"修复"一行。这一轮不再只是读代码: 每条能写回归测试的都先在未修改的代码上跑出失败、再修到通过; SEC-03 / SEC-05、RUN-11、DB-01 另在真实构建的 `slab-server` 上做了修复前后的对照。仍未能验证的只有 SBX-04 的运行时行为（这台机器是 Windows）。其余 55 条未修复。
 - **收录标准:** 只收录**能在当前代码中指出确切触发条件与错误后果**的逻辑缺陷。风格、命名、缺文档、缺测试、重构建议一律不收。每条给出 `file:line` 证据、核查过的调用方/守卫、以及置信度。
 - **置信度含义:** `CONFIRMED` = 路径上每一行都已读过且结论确定；`PLAUSIBLE` = 有强证据但有一环未证实（会指明是哪一环）。所有结论都来自读代码，**没有一条在运行时复现过**。
 - **严重度口径:** Critical = 安全边界绕过、数据丢失 / 损坏、核心路径崩溃或挂死；High = 常见路径行为错误且无绕过方式；Medium = 边界情况行为错误或功能降级；Low = 轻微。
@@ -16,6 +17,8 @@
 ## 1. 执行摘要
 
 共 **71 条**：Critical 4、High 12、Medium 29、Low 26（第五阶段收尾后的数字；收尾复核后为 59 条，Critical 4、High 10、Medium 26、Low 19；复核前为 53 条，Critical 2、High 9、Medium 28、Low 14）。其中第一阶段 20 条（Critical 1、High 4、Medium 9、Low 6），第二阶段新增 20 条（Critical 1、High 5、Medium 9、Low 5），第三阶段新增 13 条（Medium 10、Low 3；推理运行时 11 条，页面层与移动端各 1 条），括号里是各阶段当时的数字，严重度的变动见下面的"收尾复核后的变化"；各条的归属见第 6 节。
+
+**批次 0 修复（2026-11-28）:** 上面 71 条里的 16 条已修复——Critical 2 条（SEC-03、RUN-11）、High 3 条（SBX-04、PLG-01、PLG-02）、Medium 7 条（SEC-05、RUN-12、RUN-08、DB-01、HOST-01、MB-01、CFG-01）、Low 4 条（DB-02、PLG-08、PLG-09、EVT-01）。其余 55 条未修复: Critical 2 条（SEC-02、SBX-01）、High 9 条、Medium 22 条、Low 22 条。
 
 三个阶段各自认定的最需要先处理的事项如下，按发现时的顺序与严重度列出（第 2 条为第二阶段新增，其余沿自第一阶段）；收尾复核后的统一处理顺序见第 7 节与最终报告:
 
@@ -51,47 +54,47 @@
 |---|---|---|---|
 | [SEC-02](#sec-02) | **Critical** | WS 升级不校验 Origin、HTTP 不校验 Host | 网关 |
 | [SEC-01](#sec-01) | **High** | 管理令牌鉴权只覆盖 4 个路由组 | 网关 |
-| [SEC-03](#sec-03) | **Critical** | trace 中间件无上限缓冲请求体与响应体 | 网关 |
+| [SEC-03](#sec-03) | **Critical** | trace 中间件无上限缓冲请求体与响应体（已修复 `67818956`） | 网关 |
 | [POL-01](#pol-01) | **High** | 工作区级审批规则跨工作区生效，重启后不加载 | 权限引擎 |
 | [FE-01](#fe-01) | **High** | 30 秒统一请求超时与两个长耗时 RPC 冲突 | 前端 / 移动端 |
 | [POL-02](#pol-02) | Medium | "替我审批"的 Shell 自动放行依赖可绕过的黑名单 | 权限引擎 |
 | [POL-03](#pol-03) | Medium | 非 Shell 类别的前缀规则没有分隔符边界 | 权限引擎 |
-| [HOST-01](#host-01) | Medium | 插件 RPC 客户端：全局锁跨越整个请求、死连接不重置 | 桌面宿主 |
-| [CFG-01](#cfg-01) | Medium | 密钥占位符按数组下标回填到新条目 | 配置 |
+| [HOST-01](#host-01) | Medium | 插件 RPC 客户端：全局锁跨越整个请求、死连接不重置（已修复 `f2da2112`） | 桌面宿主 |
+| [CFG-01](#cfg-01) | Medium | 密钥占位符按数组下标回填到新条目（已修复 `3e46570d`） | 配置 |
 | [CFG-02](#cfg-02) | Medium | 覆盖层模式下密钥写入项目目录且无 git 忽略规则 | 配置 |
 | [SVC-02](#svc-02) | Medium | 运行期切换工作区不切换设置覆盖层 | 配置 / 工作区 |
 | [SEC-04](#sec-04) | Medium | 导入端点的 1GB / 10GB 上限不可达；zip 解包无上限 | 网关 |
-| [SEC-05](#sec-05) | Medium | JSON 请求体进 info 日志，密钥脱敏失效 | 网关 |
+| [SEC-05](#sec-05) | Medium | JSON 请求体进 info 日志，密钥脱敏失效（已修复 `67818956`） | 网关 |
 | [SEC-06](#sec-06) | Medium | `image_url` 接受服务端本地路径，不鉴权的 `/v1/chat/completions` 可让服务端读出本机图片 | 网关 / 本地推理 |
 | [SEC-07](#sec-07) | **High** | 管理令牌对官方客户端不可用：REST 不带令牌、WebSocket 带不了；真机上的移动助手两种配置都连不上 | 网关 / 页面层 / 移动端 |
 | [SEC-08](#sec-08) | **High** | 工作区打开文件时，原生语言服务器优先从被打开仓库的 `node_modules/.bin` 解析并直接执行 | 数据层 / 工作区 LSP |
-| [MB-01](#mb-01) | Medium | 移动端重连循环在拨号超时后终止 | 移动端 |
+| [MB-01](#mb-01) | Medium | 移动端重连循环在拨号超时后终止（已修复 `922bb937`） | 移动端 |
 | [POL-04](#pol-04) | 已撤销 | （收尾复核后撤销，不计入）策略描述符携带的根与实际执行根不一致 | 权限引擎 |
 | [AGT-01](#agt-01) | Low | `shutdown` 在收尾窗口脱钩运行任务 | Agent 核心 |
 | [HOST-02](#host-02) | Low | 插件 CSP 对"本地 API"的判定可被回环域名绕过 | 桌面宿主 |
 | [HOST-03](#host-03) | Low | 插件事件全局广播 | 桌面宿主 |
 | [HOST-04](#host-04) | Low | 所有插件页面共享同一 origin，存储互通且可互相导航 | 桌面宿主 |
-| [EVT-01](#evt-01) | Low | 事件中心每线程通道永不回收 | Agent 基础设施 |
+| [EVT-01](#evt-01) | Low | 事件中心每线程通道永不回收（已修复 `838c0c0e`） | Agent 基础设施 |
 | [SVC-01](#svc-01) | Low | 汇总：`recent` 恒空、归档线程无法列出、监听线程滞留 | 网关 |
 | [SBX-01](#sbx-01) | **Critical** | 沙盒 fail-closed 闸门实际 fail-open：驱动为 `None` 时回退到 `PassThroughDriver` | 沙盒内核 |
 | [SBX-02](#sbx-02) | **High** | Windows 默认只有 Job Object + 词法门禁；ReadOnly 拦不住删除 / 移动 / 复制 | 沙盒内核 |
 | [SBX-03](#sbx-03) | **High** | `.git` / `.slab` / `.agents` 只读保护只有 macOS 强制；git hook 可在沙盒外执行 | 沙盒内核 |
-| [SBX-04](#sbx-04) | **High** | Landlock 回退把 ReadOnly 当 WorkspaceWrite，只读基线下工作区可写 | 沙盒内核 |
+| [SBX-04](#sbx-04) | **High** | Landlock 回退把 ReadOnly 当 WorkspaceWrite，只读基线下工作区可写（已修复 `df9e8522`，运行时行为待 Linux 验证） | 沙盒内核 |
 | [SBX-05](#sbx-05) | **High** | 网络写死 Blocked：FullAccess 在 Linux / macOS 仍断网；`http://` 子串误伤 | 沙盒内核 |
 | [SBX-06](#sbx-06) | Medium | Linux 执行器选择只探测 bwrap 是否存在，命名空间不可用时不回退 | 沙盒内核 |
 | [SBX-07](#sbx-07) | Medium | Windows 提权沙盒写授权跨工作区累积且永不回收 | 沙盒内核 |
 | [SBX-08](#sbx-08) | Low | Windows 提权路径把 shell 的 `env` 变成整体替换 | 沙盒内核 |
-| [PLG-01](#plg-01) | **High** | 安装带 `package.json` 的插件即以用户权限执行 `bun install` | 插件运行时 |
-| [PLG-02](#plg-02) | **High** | JS 插件 `fetch` 的主机白名单与本地 API 禁令可被重定向绕过 | 插件运行时 |
+| [PLG-01](#plg-01) | **High** | 安装带 `package.json` 的插件即以用户权限执行 `bun install`（已修复 `135b6a69`） | 插件运行时 |
+| [PLG-02](#plg-02) | **High** | JS 插件 `fetch` 的主机白名单与本地 API 禁令可被重定向绕过（已修复 `96d50c28`） | 插件运行时 |
 | [PLG-03](#plg-03) | Medium | Python 沙盒是审计钩子黑名单，漏掉进程执行与文件变更；清单权限不读 | 插件运行时 |
 | [PLG-04](#plg-04) | Medium | 插件可向 stdout 写伪造的 JSON-RPC 帧，冒充其它调用的应答 | 插件运行时 |
 | [PLG-05](#plg-05) | Medium | 执行超时拦不住同步死循环；Python 一次卡死拖垮全部调用 | 插件运行时 |
 | [PLG-06](#plg-06) | Medium | 所有 Python 插件共用一个解释器，可互相读取 / 篡改入参与返回值 | 插件运行时 |
 | [PLG-07](#plg-07) | Low | 汇总：文件权限永不生效、`allowHosts` 带端口条目失效、回调串行、超时上限不一致 | 插件运行时 |
-| [PLG-08](#plg-08) | Low | `/v1/plugins/install` 的 `packageUrl` 不受约束：接受 `file://`、本地与 UNC 路径，下载无体积上限 | 插件运行时 |
-| [PLG-09](#plg-09) | Low | 插件 `fetch` 与 `Slab.api.request` 的 1MB 响应上限在整体读入之后才检查 | 插件运行时 |
-| [DB-01](#db-01) | Medium | 运行中任务只在优雅关机后才标记中断；被杀后永久 running，同一模型无法再下载 | 仓储 / 任务 |
-| [DB-02](#db-02) | Low | `cancel_task` 检查与写入不原子，会覆盖已完成的任务并清空结果 | 仓储 / 任务 |
+| [PLG-08](#plg-08) | Low | `/v1/plugins/install` 的 `packageUrl` 不受约束：接受 `file://`、本地与 UNC 路径，下载无体积上限（已修复 `5f19df8a`） | 插件运行时 |
+| [PLG-09](#plg-09) | Low | 插件 `fetch` 与 `Slab.api.request` 的 1MB 响应上限在整体读入之后才检查（已修复 `d4ff2601`） | 插件运行时 |
+| [DB-01](#db-01) | Medium | 运行中任务只在优雅关机后才标记中断；被杀后永久 running，同一模型无法再下载（已修复 `626f43ec`） | 仓储 / 任务 |
+| [DB-02](#db-02) | Low | `cancel_task` 检查与写入不原子，会覆盖已完成的任务并清空结果（已修复 `504293fb`） | 仓储 / 任务 |
 | [RUN-01](#run-01) | Medium | 审批表与已应答集合以模型给的 `call_id` 为键，模型重复 id 时会串 | 推理 / Agent |
 | [RUN-02](#run-02) | Low | 推理租约拿到名额后无限期等管理读锁，超时只约束前半步 | 推理运行时 |
 | [UI-01](#ui-01) | Low | 设置页"恢复默认"期间输入的新草稿被静默丢弃 | 页面层 |
@@ -101,11 +104,11 @@
 | [RUN-05](#run-05) | Medium | 加载 / 切换模型掐断进行中的生成，流被当成正常完成 | 推理运行时 / 模型加载 |
 | [RUN-06](#run-06) | Medium | 切换模型失败后原模型已被卸载，app-core 仍记为"已加载" | 模型加载 |
 | [RUN-07](#run-07) | Low | 流式生成命中 stop 序列后，会话快照必然提交失败 | 推理运行时 |
-| [RUN-08](#run-08) | Medium | 快照恢复失败后既不回退也不清除，同一会话此后每次调用都重复失败 | 推理运行时 |
+| [RUN-08](#run-08) | Medium | 快照恢复失败后既不回退也不清除，同一会话此后每次调用都重复失败（已修复 `519c8af0`） | 推理运行时 |
 | [RUN-09](#run-09) | Medium | 并发会话共用一份 n_ctx，容量检查按单会话算，超限时一起报错 | 推理运行时 |
 | [RUN-10](#run-10) | Low | 会话 KV 快照在内存里没有上限，磁盘上只按个数限量 | 推理运行时 |
-| [RUN-11](#run-11) | **Critical** | schema → GBNF 编译器没有复杂度上限，小请求即可让服务进程栈溢出退出 | 推理运行时 / 网关 |
-| [RUN-12](#run-12) | Medium | 本地流式补全遇到含非 ASCII 字符的 stop 序列会 panic | 推理运行时 |
+| [RUN-11](#run-11) | **Critical** | schema → GBNF 编译器没有复杂度上限，小请求即可让服务进程栈溢出退出（已修复 `5fc37c08`） | 推理运行时 / 网关 |
+| [RUN-12](#run-12) | Medium | 本地流式补全遇到含非 ASCII 字符的 stop 序列会 panic（已修复 `13ab0954`） | 推理运行时 |
 | [RUN-13](#run-13) | Low | 带会话 id 的 chat completions：重试与续写在历史里留下重复消息 | 推理 / Agent |
 | [RUN-14](#run-14) | Low | 空闲卸载在检查之后不再复核，卸载期间到达的请求以 `ModelNotLoaded` 失败 | 模型加载 |
 | [RUN-15](#run-15) | Low | 自动重载没有单飞保护，并发请求各加载一遍，第二次会掐断第一次 | 模型加载 |
@@ -177,6 +180,8 @@
 <a id="sec-03"></a>
 #### SEC-03 · trace 中间件把每个请求体与每个非 SSE 响应体无上限读入内存
 
+- **修复（2026-11-28，`67818956`）:** 请求体与响应体都改为透传，不再整体读入。只有同时满足"路径在白名单里（`/v1/models/download`、`/v1/models/load`、`/v1/models/switch`、`/v1/models/unload`）、是 JSON、声明的 `Content-Length` 小于 1KB"的请求体才会被读出来写日志，读取本身再用 `Limited` 兜底; 响应体用一个只计数的流包一层，流结束时记录字节数。回归测试在 `trace/tests.rs`（8 个，修改前 6 个失败）: 闸门式的请求体与响应体在读完之前路由就必须应答、非白名单路径的请求体不被读取、小请求体逐字节到达路由。真实服务上的对照: 256 MiB 请求体打到 `POST /health` 立刻得到 405，curl 实际上传 0 字节; 无限请求体打到不存在的路径，客户端才产出 8 MiB 就收到 404。
+
 - **严重度:** Critical
 - **置信度:** CONFIRMED
 <!-- 收尾复核前的原值，保留备查（不计入渲染）
@@ -227,6 +232,8 @@
 
 <a id="sec-05"></a>
 #### SEC-05 · 小于 1KB 的 JSON 请求体被整段写入 info 日志，密钥类设置更新的脱敏失效
+
+- **修复（2026-11-28，`67818956`，与 [SEC-03](#sec-03) 同一次提交）:** 请求体内容降到 `debug` 级，而且只对 SEC-03 里那四个路径记录; `/v1/settings/*`、对话类端点和其它一切路径的请求体不再进日志。测试用捕获订阅器验证: `PUT /v1/settings/server.admin.token` 与对话请求体在 `debug` 级下也不出现在日志里，白名单路径的请求体在 `info` 级下不出现、`debug` 级下出现; 响应体内容不再记录。真实服务上的对照: 更新管理令牌后日志里没有令牌值，提问内容也没有，而这两条请求本身仍有记录。
 
 - **严重度:** Medium
 - **置信度:** CONFIRMED
@@ -419,6 +426,8 @@
 
 <a id="cfg-01"></a>
 #### CFG-01 · 更新 `providers.registry` 时密钥占位符按"数组下标"兜底回填，会把其他厂商的真实密钥复制进新条目
+
+- **修复（2026-11-28，`3e46570d`）:** 去掉下标兜底，数组元素只按 `id` 对应。占位符找不到对应条目时不再悄悄存成空值，而是拒绝保存（400），提示给新建或改过 id 的条目重新输入密钥。修改前的复现: "新增一条"与"把第一条改成另一个 id 与地址、密钥框不动"这两种保存在旧代码上都成功。修改后两次都被拒绝，文件里仍是原来那一条、密钥未变; "改显示名、密钥框不动"的正常保存照旧成功。
 
 - **严重度:** Medium
 - **置信度:** CONFIRMED
@@ -701,6 +710,8 @@
 <a id="plg-01"></a>
 #### PLG-01 · 安装任何带 `package.json` 的插件都会以用户完整权限执行 `bun install`，绕过插件沙盒与权限清单
 
+- **修复（2026-11-28，`135b6a69`）:** 只有声明了 `NodePackage` 语言服务器的插件才执行 `bun install`，并且一律带 `--ignore-scripts`，最长 5 分钟（超时后结束子进程）。修复方向里的"需要脚本的依赖逐个列入白名单"与"安装前把脚本与依赖清单展示给用户确认"没有做: 脚本一律不执行之后前者失去对象，后者是界面改动，不在本轮的文件范围内。修改前的复现: 带正确目录层级的测试包安装时 `postinstall` 被真的执行（目录里出现了脚本写下的文件）。修改后两个用例（不带 / 带语言服务器）都不再出现该文件，不带语言服务器的插件也不再产生 `node_modules`。
+
 - **严重度:** High
 - **置信度:** CONFIRMED
 - **位置:** [`crates/slab-app-core/src/domain/services/plugin.rs:253-255`](../../../crates/slab-app-core/src/domain/services/plugin.rs#L253-L255)（调用条件）、[`crates/slab-app-core/src/domain/services/plugin/package.rs:52-71`](../../../crates/slab-app-core/src/domain/services/plugin/package.rs#L52-L71)（`bun install --production`）、入口 [`plugin.rs:156-174`](../../../crates/slab-app-core/src/domain/services/plugin.rs#L156-L174)
@@ -717,6 +728,8 @@
 
 <a id="plg-02"></a>
 #### PLG-02 · JS 插件 `fetch` 的网络白名单与"禁止直连本地 API"都可被重定向绕过
+
+- **修复（2026-11-28，`96d50c28`）:** 客户端设为不跟随重定向，3xx 连同 `Location` 头原样交给插件，后续请求各自再过一遍 `authorize_fetch`。修改前的复现: 白名单主机回 302 指向另一个本地端口，插件拿到的是目标返回的 200 响应。修改后插件拿到 302，目标端口从未收到连接。没有采用"在自定义策略里对每一跳重新鉴权"的另一种做法; 宿主侧 `Slab.api.request` 的客户端仍按默认跟随重定向（见条目里的说明，那里的目标主机由宿主决定）。
 
 - **严重度:** High
 - **置信度:** CONFIRMED（授权逻辑只检查首个 URL；reqwest 默认跟随最多 10 次重定向）
@@ -802,6 +815,8 @@
 <a id="plg-08"></a>
 #### PLG-08 · `/v1/plugins/install` 的 `packageUrl` 不受任何约束：接受 `file://`、本地路径与 UNC 路径，下载没有体积上限，完整性校验可选
 
+- **修复（2026-11-28，`5f19df8a`）:** 只接受绝对的 http(s) 地址，`file://`、本地路径、UNC 路径一律 400; 下载流式读取，超过 1 GiB 即中止（声明的 `Content-Length` 超限时直接拒绝），整体限时 10 分钟; `packageSha256` 成为必需——唯一例外是"更新"路径: 请求里的 `packageUrl` 与该插件登记的来源完全一致时可以不带哈希，换一个来源就必须带，所以"第五阶段补充"里不带哈希的更新按钮照常可用。没有做"主机限定在受信任的目录服务": 代码里没有目录服务的概念，也没有现成的可信主机配置，加一个属于新的设置项。界面上的 URL 安装对话框仍允许 SHA256 留空，新装插件留空时会得到这条 400 提示，建议把该字段改成必填（前端，未改）。修改前的复现: 本地路径被直接读出; 不带哈希换一个来源的安装成功。
+
 - **严重度:** Low
 - **置信度:** CONFIRMED（三层代码都没有限制）；UNC 路径在 Windows 上的联网副作用没有实测
 - **位置:**
@@ -838,6 +853,8 @@
 <a id="db-01"></a>
 #### DB-01 · 运行中的任务只在"优雅关机走完"时才被标记为中断: 进程被杀后任务永远停在 running，同一模型也无法再下载
 
+- **修复（2026-11-28，`626f43ec`）:** 对账挪到启动路径: 网关开始服务之前先把 `pending` / `running` 的任务标成 `interrupted`，再让 `model_downloads` 跟随; 关机路径不再做这件事（它假设数据库只属于这一个网关）。另核实到关机路径走不到的具体原因——监管进程在关机信号之后只等 5 秒就中止网关任务（`run_supervisor`）。修改前的复现（真实服务）: 进程被结束后重启，任务仍是 `running`，对同一模型再点下载返回的还是那条死任务的 id。修改后: 重启后状态为 `interrupted`。回归测试 1 个。
+
 - **严重度:** Medium
 - **置信度:** CONFIRMED（启动、关机与下载复用路径）；第 3 点为 PLAUSIBLE（取决于 hyper 对升级连接的处理，未实测）
 - **位置:** [`bin/slab-server/src/main.rs:458-465`](../../../bin/slab-server/src/main.rs#L458-L465)（`interrupt_running_tasks` 的唯一调用点，在 `serve` 返回之后）、启动段 [`main.rs:437-456`](../../../bin/slab-server/src/main.rs#L437-L456)（没有任何任务对账）、[`crates/slab-app-core/src/infra/db/repository/model_download.rs:211-244`](../../../crates/slab-app-core/src/infra/db/repository/model_download.rs#L211-L244)（对账函数）、[`crates/slab-app-core/src/domain/services/model/download.rs:89-103`](../../../crates/slab-app-core/src/domain/services/model/download.rs#L89-L103)（复用"活动中的"下载）
@@ -851,6 +868,8 @@
 
 <a id="db-02"></a>
 #### DB-02 · `cancel_task` 的"可取消检查"与"写入取消"不是原子操作，且会覆盖已完成的任务
+
+- **修复（2026-11-28，`504293fb`）:** 改用仓储里已有的 `update_task_status_if_active`; 没有命中时返回与"任务已结束"相同的 400。回归测试用另一个连接上未提交的事务，让任务恰好在取消请求的检查与写入之间完成: 修改前取消返回 200（把已完成的任务改成了 cancelled），修改后返回 400，任务仍是 `succeeded`、结果完好。
 
 - **严重度:** Low
 - **置信度:** CONFIRMED
@@ -969,6 +988,8 @@ RUN-01、RUN-02 来自第二阶段对遗留线索的核实。第三阶段把这�
 <a id="run-08"></a>
 #### RUN-08 · 快照恢复失败后既不回退也不清除，同一会话之后的每次调用都重复失败
 
+- **修复（2026-11-28，`519c8af0`）:** 快照被上下文拒绝（`RestoreState`）时删掉磁盘上的那一份，并把完整提示词预填进一个新建的会话，线程不再每一轮都失败; 与快照无关的失败（模型未加载、会话数已满）保留快照、原样返回。判定放在错误类型还没被压成通用引擎错误的地方。模型指纹并入 `n_ctx` 与注意力模式，旧指纹下的缓存不会再被读到。回归测试 3 个，覆盖"被拒 → 丢弃并新建会话""正常恢复保留已缓存前缀""无关失败不动快照"。这一条没有修改前的失败记录: 旧代码里没有可以注入的接缝，测试与接缝是同一次提交加的; 条目里"实际什么情况下上游返回 0"那一环也仍未验证。
+
 - **严重度:** Medium
 - **置信度:** PLAUSIBLE（失败之后的行为确定；未证实的是实际什么情况下 `llama_state_seq_set_data` 会返回 0）
 - **位置:** 恢复失败只移除内存绑定并返回 [`engine.rs:814-822`](../../../bin/slab-runtime/src/infra/backends/ggml/llama/engine.rs#L814-L822)；每次请求先把磁盘快照装回绑定表 [`engine.rs:750-771`](../../../bin/slab-runtime/src/infra/backends/ggml/llama/engine.rs#L750-L771)；只有读不到或 sidecar 解析失败才算未命中 [`bin/slab-runtime/src/infra/backends/ggml/llama/kv_cache_store.rs:86-112`](../../../bin/slab-runtime/src/infra/backends/ggml/llama/kv_cache_store.rs#L86-L112)；指纹只有路径、参数量、文件大小 [`kv_cache_store.rs:37-46`](../../../bin/slab-runtime/src/infra/backends/ggml/llama/kv_cache_store.rs#L37-L46)；[`crates/slab-llama/src/runtime.rs:834-843`](../../../crates/slab-llama/src/runtime.rs#L834-L843)；接口约定 [`vendor/llama/include/llama.h:866-870`](../../../vendor/llama/include/llama.h#L866-L870)；重载时重新采样显存 [`crates/slab-app-core/src/model_auto_unload.rs:844-851`](../../../crates/slab-app-core/src/model_auto_unload.rs#L844-L851)
@@ -999,6 +1020,8 @@ RUN-01、RUN-02 来自第二阶段对遗留线索的核实。第三阶段把这�
 <a id="run-11"></a>
 #### RUN-11 · 本地结构化输出的 JSON Schema → GBNF 编译器没有复杂度上限，一个几十字节的请求就能让 slab-server 栈溢出退出
 
+- **修复（2026-11-28，`5fc37c08`）:** `minItems` / `maxItems` 与 `prefixItems` 的长度上限 256，`$ref` 连续跳转不超过 32 次，单个 schema 最多生成 2048 条规则，超出都返回 400; 对象成员改成"按顺序可选"的链式写法，每个字段只占常数条规则。上限放在编译器里，`local.rs` 的两个调用点都经过它，`schemas/chat.rs` 没有改。**修复中发现第二个口子:** 一串互不相同、层层指向的 `$ref` 不产生任何规则就能把递归深度撑爆（环检测只比较引用字符串），上面的跳转上限即为此而设。修改前的复现: `maxItems: 1_000_000` 与 20 000 跳的 `$ref` 链都让测试进程以 `STATUS_STACK_OVERFLOW` 退出。修改后 10 个编译器测试通过，其中一项在 2 MiB 的线程栈（tokio 给请求的栈大小）上编译上限处的最坏 schema; 另外把上限临时放到 4 倍仍能通过，说明现在的上限至少有 4 倍余量。真实服务上的对照: `maxItems: 1_000_000` 得到 400（"supports minItems and maxItems up to 256"），进程仍在; 30 个可选字段的 schema 正常编译。
+
 - **严重度:** Critical
 - **置信度:** CONFIRMED
 <!-- 收尾复核前的原值，保留备查（不计入渲染）
@@ -1018,6 +1041,8 @@ RUN-01、RUN-02 来自第二阶段对遗留线索的核实。第三阶段把这�
 
 <a id="run-12"></a>
 #### RUN-12 · 本地流式补全遇到含非 ASCII 字符的 stop 序列会 panic，连接直接中断
+
+- **修复（2026-11-28，`13ab0954`）:** 没有再复制一份，而是把 app-core 与运行时两处私有实现合并进 `slab-utils::thinking_markers`（那个模块本来就是这些解析函数的唯一归宿），只考虑落在字符边界上的后缀; 同模块里原有的 `trailing_partial_marker_len` 是同一种字节切法（`slab-agent` 的 `llm_output` 也在用它），一并改掉。修改前的复现: `stop: ["回答："]` 让两个新测试在字节切片处 panic。修改后 `slab-utils`、`slab-agent`、app-core、`slab-runtime` 四处的相关测试全部通过。没有用真实本地模型发流式请求验证。
 
 - **严重度:** Medium
 - **置信度:** CONFIRMED
