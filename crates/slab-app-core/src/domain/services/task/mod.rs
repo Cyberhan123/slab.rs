@@ -78,7 +78,25 @@ impl TaskApplicationService {
             )));
         }
 
-        self.state.store().update_task_status(id, TaskStatus::Cancelled, None, None).await?;
+        // The status write is conditional on the task still being active: a task
+        // that finishes between the check above and this write keeps its result
+        // instead of being flipped to `cancelled`.
+        let cancelled = self
+            .state
+            .store()
+            .update_task_status_if_active(id, TaskStatus::Cancelled, None, None)
+            .await?;
+        if !cancelled {
+            let status = self
+                .state
+                .store()
+                .get_task(id)
+                .await?
+                .map_or("gone".to_owned(), |record| record.status.to_string());
+            return Err(AppCoreError::BadRequest(format!(
+                "task {id} is not cancellable (status: {status})"
+            )));
+        }
         self.state.cancel_operation(id);
 
         info!(task_id = %id, "task cancelled");

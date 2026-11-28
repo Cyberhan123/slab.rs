@@ -149,10 +149,13 @@ async fn restart_task(
 
 #[cfg(test)]
 mod tests {
-    use axum::http::StatusCode;
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::http::{Method, StatusCode, header};
     use chrono::Utc;
     use slab_app_core::domain::models::TaskStatus as DomainTaskStatus;
     use slab_app_core::infra::db::{TaskRecord, TaskStore};
+    use tower::ServiceExt;
 
     use crate::api::test_support::TestServer;
 
@@ -229,6 +232,51 @@ mod tests {
                 .unwrap_or_default()
                 .contains("does not support restart")
         );
+    }
+
+    #[tokio::test]
+    async fn cancel_task_does_not_overwrite_a_task_that_finished_meanwhile() {
+        let server = TestServer::new().await;
+        let app = server.app();
+        server
+            .store
+            .insert_task(task_record("task-race", "image_generation", DomainTaskStatus::Running))
+            .await
+            .expect("seed task");
+
+        // The task finishes while the cancel request sits between its status
+        // check and its write: another connection holds the finished row in an
+        // open transaction, so the check still reads `running` and the write has
+        // to wait for the commit.
+        let finisher = sqlx::SqlitePool::connect(&server.state.context.config.database_url)
+            .await
+            .expect("connect to the test database");
+        let mut finish = finisher.begin().await.expect("begin finish");
+        sqlx::query("UPDATE tasks SET status = 'succeeded', result_data = ?1 WHERE id = ?2")
+            .bind(r#"{"kind":"task_result","version":1,"data":{"text":"done"}}"#)
+            .bind("task-race")
+            .execute(&mut *finish)
+            .await
+            .expect("write the finished row");
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/tasks/task-race/cancel")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("null"))
+            .expect("cancel request");
+        let cancel =
+            tokio::spawn(async move { app.oneshot(request).await.expect("cancel response") });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        finish.commit().await.expect("commit the finished row");
+
+        let response = cancel.await.expect("cancel task join");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let task =
+            server.store.get_task("task-race").await.expect("load task").expect("task exists");
+        assert_eq!(task.status, DomainTaskStatus::Succeeded);
+        assert_eq!(task.result_data.as_deref(), Some(r#"{"text":"done"}"#));
     }
 
     fn task_record(id: &str, task_type: &str, status: DomainTaskStatus) -> TaskRecord {
