@@ -9,6 +9,7 @@ use slab_runtime_core::backend::{
     StreamChunk as BaseStreamChunk, StreamHandle as BaseStreamHandle,
 };
 use slab_utils::loader::load_library_from_dir;
+use slab_utils::thinking_markers::trailing_partial_stop_len;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -2097,24 +2098,6 @@ fn apply_stop_sequences(text: &str, stop_sequences: &[String]) -> (String, bool)
     } else {
         (text.to_owned(), false)
     }
-}
-
-/// Return the length of the longest suffix of `generated` that is a *proper
-/// prefix* of any stop sequence. This is how much text we must hold back
-/// during streaming to avoid forwarding a partial stop match.
-fn trailing_partial_stop_len(generated: &str, stop_sequences: &[String]) -> usize {
-    let mut max_hold = 0usize;
-    for stop in stop_sequences.iter().filter(|s| !s.is_empty()) {
-        // Only inspect suffixes that start on UTF-8 char boundaries so the
-        // caller can safely slice `generated[..generated.len() - hold_back]`.
-        for start in generated.char_indices().map(|(idx, _)| idx) {
-            let tail = &generated[start..];
-            if tail.len() < stop.len() && stop.starts_with(tail) {
-                max_hold = max_hold.max(tail.len());
-            }
-        }
-    }
-    max_hold
 }
 
 #[cfg(test)]
