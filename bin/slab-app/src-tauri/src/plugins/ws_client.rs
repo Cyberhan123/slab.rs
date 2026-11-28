@@ -1,21 +1,51 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use base64::Engine;
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Runtime};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use super::types::{PluginCallRequest, PluginCallResponse, PluginEventPayload};
 use crate::setup::ApiEndpointConfig;
 
+/// How long one call waits for its response. The server gives up on a call
+/// after five minutes; this only bounds a connection that went silent.
+const CALL_TIMEOUT: Duration = Duration::from_secs(310);
+
+/// How long establishing the connection may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+type PluginSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
 pub struct PluginRpcWsClient {
     endpoint: String,
-    connection: Mutex<Option<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>>>,
+    /// The connection every call shares, replaced as soon as its reader exits.
+    /// The lock is held only to take it, to replace it or to send one request;
+    /// waiting for the answer happens outside it.
+    connection: Mutex<Option<Connection>>,
     request_id: AtomicU64,
+    call_timeout: Duration,
+}
+
+struct Connection {
+    sink: futures::stream::SplitSink<PluginSocket, Message>,
+    in_flight: Arc<InFlight>,
+    reader: tauri::async_runtime::JoinHandle<()>,
+}
+
+/// The calls waiting on one connection, shared with the task that reads it.
+#[derive(Default)]
+struct InFlight {
+    waiters: std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
+    /// Set by the reader before it fails the waiters: the transport is gone.
+    closed: AtomicBool,
 }
 
 pub fn spawn_plugin_event_listener<R: Runtime>(
@@ -58,8 +88,18 @@ pub fn spawn_plugin_event_listener<R: Runtime>(
 
 impl PluginRpcWsClient {
     pub fn new(api_endpoint: ApiEndpointConfig) -> Self {
-        let endpoint = format!("{}/v1/plugins/rpc", to_ws_origin(&api_endpoint.api_origin));
-        Self { endpoint, connection: Mutex::new(None), request_id: AtomicU64::new(1) }
+        Self {
+            endpoint: format!("{}/v1/plugins/rpc", to_ws_origin(&api_endpoint.api_origin)),
+            connection: Mutex::new(None),
+            request_id: AtomicU64::new(1),
+            call_timeout: CALL_TIMEOUT,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_call_timeout(mut self, call_timeout: Duration) -> Self {
+        self.call_timeout = call_timeout;
+        self
     }
 
     pub async fn call(&self, request: &PluginCallRequest) -> Result<PluginCallResponse, String> {
@@ -72,55 +112,120 @@ impl PluginRpcWsClient {
 
         let method = format!("{}.{}", request.plugin_id, request.function);
         let id = self.request_id.fetch_add(1, Ordering::Relaxed);
-        let rpc_request = RpcRequest { jsonrpc: "2.0", id: Value::from(id), method, params };
+        let payload = serde_json::to_string(&RpcRequest {
+            jsonrpc: "2.0",
+            id: Value::from(id),
+            method,
+            params,
+        })
+        .map_err(|error| format!("failed to serialize plugin RPC request: {error}"))?;
 
-        let payload = serde_json::to_string(&rpc_request)
-            .map_err(|error| format!("failed to serialize plugin RPC request: {error}"))?;
-
-        let mut connection = self.connection.lock().await;
-        let socket = if let Some(socket) = connection.as_mut() {
-            socket
-        } else {
-            let (socket, _) = connect_async(&self.endpoint)
-                .await
-                .map_err(|error| format!("failed to connect plugin RPC websocket: {error}"))?;
-            connection.insert(socket)
+        let response = {
+            let mut connection = self.connection.lock().await;
+            // No connection yet, or one whose transport has already ended.
+            if connection
+                .as_ref()
+                .is_none_or(|connection| connection.in_flight.closed.load(Ordering::Acquire))
+            {
+                *connection = Some(self.connect().await?);
+            }
+            let connection = connection.as_mut().expect("a connection was just established");
+            let (sender, response) = oneshot::channel();
+            connection
+                .in_flight
+                .waiters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(id, sender);
+            if let Err(error) = connection.sink.send(Message::Text(payload.into())).await {
+                // The request never left; the next call dials again.
+                connection.in_flight.closed.store(true, Ordering::Release);
+                connection
+                    .in_flight
+                    .waiters
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&id);
+                return Err(format!("failed to send plugin RPC frame: {error}"));
+            }
+            response
         };
 
-        socket
-            .send(Message::Text(payload.into()))
-            .await
-            .map_err(|error| format!("failed to send plugin RPC frame: {error}"))?;
-
-        while let Some(frame) = socket.next().await {
-            let frame =
-                frame.map_err(|error| format!("failed to read plugin RPC frame: {error}"))?;
-            let Message::Text(text) = frame else {
-                continue;
-            };
-
-            let response: RpcResponse = serde_json::from_str(&text)
-                .map_err(|error| format!("failed to parse plugin RPC response: {error}"))?;
-            if response.id.as_u64() != Some(id) {
-                continue;
+        match tokio::time::timeout(self.call_timeout, response).await {
+            Ok(Ok(result)) => result.and_then(to_call_response),
+            Ok(Err(_)) => Err("plugin RPC websocket closed unexpectedly".to_owned()),
+            Err(_) => {
+                self.disconnect().await;
+                Err(format!("plugin RPC call timed out after {}s", self.call_timeout.as_secs()))
             }
-
-            if let Some(error) = response.error {
-                return Err(format!("plugin RPC error {}: {}", error.code, error.message));
-            }
-
-            let result = response.result.unwrap_or(Value::Null);
-            let output_bytes = serde_json::to_vec(&result)
-                .map_err(|error| format!("failed to serialize plugin RPC result: {error}"))?;
-            return Ok(PluginCallResponse {
-                output_text: String::from_utf8_lossy(&output_bytes).to_string(),
-                output_base64: base64::engine::general_purpose::STANDARD.encode(output_bytes),
-            });
         }
-
-        *connection = None;
-        Err("plugin RPC websocket closed unexpectedly".to_string())
     }
+
+    async fn connect(&self) -> Result<Connection, String> {
+        let (socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(&self.endpoint))
+            .await
+            .map_err(|_| {
+                format!("timed out connecting the plugin RPC websocket at {}", self.endpoint)
+            })?
+            .map_err(|error| format!("failed to connect plugin RPC websocket: {error}"))?;
+        let (sink, stream) = socket.split();
+        let in_flight = Arc::new(InFlight::default());
+        let reader = tauri::async_runtime::spawn(read_responses(stream, Arc::clone(&in_flight)));
+        Ok(Connection { sink, in_flight, reader })
+    }
+
+    /// Forgets the current connection and stops its reader; the next call dials again.
+    async fn disconnect(&self) {
+        if let Some(connection) = self.connection.lock().await.take() {
+            connection.in_flight.closed.store(true, Ordering::Release);
+            connection.reader.abort();
+        }
+    }
+}
+
+/// Hands every response read from `stream` to the call waiting for its id.
+/// When the transport ends, every call still waiting is failed, so that none
+/// of them is left waiting on a connection that will not answer.
+async fn read_responses(
+    mut stream: futures::stream::SplitStream<PluginSocket>,
+    in_flight: Arc<InFlight>,
+) {
+    let waiters = || in_flight.waiters.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let failure = loop {
+        match stream.next().await {
+            Some(Ok(Message::Text(text))) => {
+                // A frame that is not a response belongs to no call.
+                let Ok(response) = serde_json::from_str::<RpcResponse>(&text) else {
+                    continue;
+                };
+                let waiter = response.id.as_u64().and_then(|id| waiters().remove(&id));
+                if let Some(waiter) = waiter {
+                    let _ = waiter.send(match response.error {
+                        Some(error) => {
+                            Err(format!("plugin RPC error {}: {}", error.code, error.message))
+                        }
+                        None => Ok(response.result.unwrap_or(Value::Null)),
+                    });
+                }
+            }
+            Some(Ok(_)) => continue,
+            Some(Err(error)) => break format!("failed to read plugin RPC frame: {error}"),
+            None => break "plugin RPC websocket closed unexpectedly".to_owned(),
+        }
+    };
+    in_flight.closed.store(true, Ordering::Release);
+    for (_, waiter) in waiters().drain() {
+        let _ = waiter.send(Err(failure.clone()));
+    }
+}
+
+fn to_call_response(result: Value) -> Result<PluginCallResponse, String> {
+    let output_bytes = serde_json::to_vec(&result)
+        .map_err(|error| format!("failed to serialize plugin RPC result: {error}"))?;
+    Ok(PluginCallResponse {
+        output_text: String::from_utf8_lossy(&output_bytes).to_string(),
+        output_base64: base64::engine::general_purpose::STANDARD.encode(output_bytes),
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -157,11 +262,135 @@ fn to_ws_origin(origin: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::to_ws_origin;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use futures::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::{PluginRpcWsClient, to_ws_origin};
+    use crate::plugins::types::PluginCallRequest;
+    use crate::setup::ApiEndpointConfig;
+
+    type ServerSocket = WebSocketStream<tokio::net::TcpStream>;
 
     #[test]
     fn converts_http_and_https_origins_to_websocket() {
         assert_eq!(to_ws_origin("http://127.0.0.1:11435"), "ws://127.0.0.1:11435");
         assert_eq!(to_ws_origin("https://api.slab.local"), "wss://api.slab.local");
+    }
+
+    /// Binds a WebSocket listener and returns it with the API endpoint pointing at it.
+    async fn listen() -> (TcpListener, ApiEndpointConfig) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let api_origin = format!("http://{}", listener.local_addr().expect("address"));
+        (
+            listener,
+            ApiEndpointConfig { gateway_bind: String::new(), api_origin, connect_src: Vec::new() },
+        )
+    }
+
+    async fn accept(listener: &TcpListener) -> ServerSocket {
+        let (stream, _) = listener.accept().await.expect("incoming connection");
+        accept_async(stream).await.expect("websocket handshake")
+    }
+
+    /// Reads the next request and returns its id.
+    async fn next_request(socket: &mut ServerSocket) -> u64 {
+        match socket.next().await.expect("request frame").expect("text frame") {
+            Message::Text(text) => serde_json::from_str::<Value>(&text).expect("rpc request")["id"]
+                .as_u64()
+                .expect("numeric id"),
+            frame => panic!("unexpected frame {frame:?}"),
+        }
+    }
+
+    async fn reply(socket: &mut ServerSocket, id: u64, result: Value) {
+        let frame = json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+        socket.send(Message::Text(frame.into())).await.expect("reply");
+    }
+
+    fn call(function: &str) -> PluginCallRequest {
+        PluginCallRequest {
+            plugin_id: "plugin".to_owned(),
+            function: function.to_owned(),
+            input: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn call_redials_after_the_connection_drops_without_a_close_handshake() {
+        let (listener, endpoint) = listen().await;
+        tokio::spawn(async move {
+            // The first connection dies the way a killed slab-server leaves it: no close frame.
+            let mut first = accept(&listener).await;
+            next_request(&mut first).await;
+            drop(first);
+            let mut second = accept(&listener).await;
+            let id = next_request(&mut second).await;
+            reply(&mut second, id, json!({ "round": "second" })).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let client = PluginRpcWsClient::new(endpoint);
+
+        let error = client.call(&call("first.fn")).await.err().expect("the dropped call fails");
+        assert!(!error.contains("failed to send"), "{error}");
+        let response = client.call(&call("second.fn")).await.expect("the next call redials");
+
+        assert_eq!(response.output_text, r#"{"round":"second"}"#);
+    }
+
+    #[tokio::test]
+    async fn a_slow_call_does_not_block_another_call() {
+        let (listener, endpoint) = listen().await;
+        let (release_slow, slow_released) = tokio::sync::oneshot::channel::<()>();
+        let (slow_received, received) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let mut socket = accept(&listener).await;
+            let slow_id = next_request(&mut socket).await;
+            slow_received.send(()).expect("slow request reported");
+            let fast_id = next_request(&mut socket).await;
+            reply(&mut socket, fast_id, json!("fast")).await;
+            let _ = slow_released.await;
+            reply(&mut socket, slow_id, json!("slow")).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let client = Arc::new(PluginRpcWsClient::new(endpoint));
+        let slow = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move { client.call(&call("slow.fn")).await })
+        };
+        received.await.expect("the slow call is on the wire");
+
+        let fast =
+            tokio::time::timeout(Duration::from_secs(2), client.call(&call("fast.fn"))).await;
+        release_slow.send(()).expect("release the slow call");
+
+        let fast = fast.expect("a slow call must not hold up other calls").expect("fast call");
+        assert_eq!(fast.output_text, "\"fast\"");
+        assert_eq!(slow.await.expect("slow task join").expect("slow call").output_text, "\"slow\"");
+    }
+
+    #[tokio::test]
+    async fn call_gives_up_when_the_server_stays_silent() {
+        let (listener, endpoint) = listen().await;
+        tokio::spawn(async move {
+            let mut socket = accept(&listener).await;
+            next_request(&mut socket).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let client = PluginRpcWsClient::new(endpoint).with_call_timeout(Duration::from_millis(50));
+
+        let error = tokio::time::timeout(Duration::from_secs(2), client.call(&call("silent.fn")))
+            .await
+            .expect("a call does not wait for the server's own five-minute limit")
+            .err()
+            .expect("an unanswered call fails");
+
+        assert!(error.contains("timed out"), "{error}");
     }
 }
