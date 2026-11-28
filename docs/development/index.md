@@ -22,6 +22,8 @@ This section keeps planning artifacts, audits, worklogs, AI-maintenance notes, a
 - [Code Quality Review](/development/audits/code-quality-review-2026-04-20)
 - [Backend + Frontend Merged Audit](/development/audits/archive/backend-frontend-merged-audit-2026-05-26)
 - [Implementation Audit 2026-05-28](/development/audits/slab-implementation-audit-2026-05-28)
+- [Logic Defect Scan 2026-11-27](/development/audits/logic-defect-scan-2026-11-27)
+- [Logic Defect Scan 2026-11-27 — Final Report](/development/audits/logic-defect-scan-2026-11-27-final-report)
 
 ## Guides
 

@@ -29,9 +29,27 @@ pub struct ParsedThinkingOutput {
 /// Length of the trailing run of `raw` that is a strict prefix of `marker`
 /// (and shorter than it): a marker possibly split across token pieces that
 /// must be held back until the rest arrives.
+///
+/// Only suffixes that start on a UTF-8 character boundary are considered, so
+/// the caller can slice `raw` at `raw.len() - result` whatever `marker` contains.
 pub fn trailing_partial_marker_len(raw: &str, marker: &str) -> usize {
-    let max = raw.len().min(marker.len().saturating_sub(1));
-    (1..=max).rev().find(|len| raw.ends_with(&marker[..*len])).unwrap_or(0)
+    // Nothing longer than `marker` minus its last byte can be a strict prefix.
+    let mut start = raw.len().saturating_sub(marker.len().saturating_sub(1));
+    while !raw.is_char_boundary(start) {
+        start += 1;
+    }
+    raw[start..]
+        .char_indices()
+        .map(|(offset, _)| &raw[start + offset..])
+        .filter(|tail| tail.len() < marker.len() && marker.starts_with(tail))
+        .map(str::len)
+        .max()
+        .unwrap_or(0)
+}
+
+/// [`trailing_partial_marker_len`] for the longest match among the stop sequences.
+pub fn trailing_partial_stop_len(raw: &str, stop: &[String]) -> usize {
+    stop.iter().map(|marker| trailing_partial_marker_len(raw, marker)).max().unwrap_or(0)
 }
 
 /// Collapse a pre-`<think>` prefix to empty when it is whitespace-only (the
@@ -245,5 +263,23 @@ mod tests {
         assert_eq!(trailing_partial_marker_len("no run", THINK_OPEN_MARKER), 0);
         assert_eq!(normalize_thinking_content_prefix("  \n "), "");
         assert_eq!(normalize_thinking_content_prefix(" x "), " x ");
+    }
+
+    #[test]
+    fn partial_marker_helpers_respect_character_boundaries() {
+        // Multi-byte markers: every byte length below the marker's own cuts
+        // into a character, so only whole-character suffixes may be returned.
+        assert_eq!(trailing_partial_marker_len(" <think>\n我", "我是"), "我".len());
+        assert_eq!(trailing_partial_marker_len("x我是", "我是谁"), "我是".len());
+        // No shared start, an empty tail, or the whole marker: nothing to hold.
+        assert_eq!(trailing_partial_marker_len("好的", "回答："), 0);
+        assert_eq!(trailing_partial_marker_len("", "我是"), 0);
+        assert_eq!(trailing_partial_marker_len("我是", "我是"), 0);
+
+        let stop = vec!["我是".to_owned(), "<|im_end|>".to_owned()];
+        assert_eq!(trailing_partial_stop_len("好的", &stop), 0);
+        assert_eq!(trailing_partial_stop_len(" <think>\n我", &stop), "我".len());
+        assert_eq!(trailing_partial_stop_len("hello<|im_", &stop), "<|im_".len());
+        assert_eq!(trailing_partial_stop_len("x", &[]), 0);
     }
 }

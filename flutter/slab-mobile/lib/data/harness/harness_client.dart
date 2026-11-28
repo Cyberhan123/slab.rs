@@ -61,10 +61,10 @@ Future<SlabSocket> _defaultSocketFactory(Uri uri) async {
 
 enum HarnessStatus { idle, opening, ready, reconnecting, closed }
 
-/// Cap on how long we wait for the WS dial before failing the attempt.
-const _wsOpenTimeout = Duration(seconds: 5);
-/// Cap on how long we wait for any single JSON-RPC response.
-const _requestTimeout = Duration(seconds: 30);
+/// Default cap on how long we wait for the WS dial before failing the attempt.
+const _wsOpenTimeoutDefault = Duration(seconds: 5);
+/// Default cap on how long we wait for any single JSON-RPC response.
+const _requestTimeoutDefault = Duration(seconds: 30);
 const _backoffBaseDefault = Duration(milliseconds: 500);
 const _backoffCap = Duration(seconds: 30);
 
@@ -91,10 +91,14 @@ class HarnessClient {
     this.clientVersion = '1.0',
     Random? random,
     Duration? backoffBase,
+    Duration? wsOpenTimeout,
+    Duration? requestTimeout,
   })  : _wsUri = harnessWebSocketUri(baseUrl, sessionId),
         _socketFactory = socketFactory ?? _defaultSocketFactory,
         _random = random ?? Random(),
-        _backoffBase = backoffBase ?? _backoffBaseDefault;
+        _backoffBase = backoffBase ?? _backoffBaseDefault,
+        _wsOpenTimeout = wsOpenTimeout ?? _wsOpenTimeoutDefault,
+        _requestTimeout = requestTimeout ?? _requestTimeoutDefault;
 
   final Uri _wsUri;
   final String sessionId;
@@ -103,6 +107,8 @@ class HarnessClient {
   final SlabSocketFactory _socketFactory;
   final Random _random;
   final Duration _backoffBase;
+  final Duration _wsOpenTimeout;
+  final Duration _requestTimeout;
 
   final _statusController = StreamController<HarnessStatus>.broadcast();
   final _notificationController = StreamController<NotificationFrame>.broadcast();
@@ -148,9 +154,20 @@ class HarnessClient {
   }
 
   Future<void> _dial() async {
+    // A socket left over from a failed handshake (for example an `initialize`
+    // that timed out) is let go first: its later `onDone` must not tear down the
+    // socket that replaces it.
+    unawaited(_socket?.close() ?? Future<void>.value());
+    _socket = null;
     final socket = await _socketFactory(_wsUri).timeout(_wsOpenTimeout);
     _socket = socket;
-    socket.incoming.listen(_handleData, onDone: _handleClosed, onError: (Object _) => _handleClosed());
+    // `socket` is bound to the callbacks so a close is only handled while it is
+    // the live socket.
+    socket.incoming.listen(
+      _handleData,
+      onDone: () => _handleClosed(socket),
+      onError: (Object _) => _handleClosed(socket),
+    );
     // Mandatory handshake — every other method is rejected until this returns.
     await _request(HarnessMethod.initialize, {
       'clientInfo': {'name': clientName, 'version': clientVersion},
@@ -171,7 +188,17 @@ class HarnessClient {
     }
   }
 
-  void _handleClosed() {
+  /// Tears the client down because [socket] closed.
+  ///
+  /// Only the live socket may do that. A socket that was replaced while its
+  /// handshake was still pending (see `_dial`) closes later as well; letting it
+  /// through would drop the live socket and reject the requests in flight on it.
+  void _handleClosed(SlabSocket socket) {
+    if (!identical(socket, _socket)) return;
+    _detachSocket();
+  }
+
+  void _detachSocket() {
     _reconnectTimer?.cancel();
     _socket = null;
     for (final entry in _pending.values) {
@@ -195,8 +222,15 @@ class HarnessClient {
     final jitter = 1.0 + (_random.nextDouble() * 0.6 - 0.3);
     _reconnectTimer = Timer(Duration(milliseconds: (delayMs * jitter).round()), () {
       if (_userClosed) return;
-      // Reuse the shared open() gate; a failure falls back into _handleClosed.
-      open().catchError((Object _) {});
+      // Reuse the shared open() gate. A socket that closes mid-handshake is
+      // already handled by `_handleClosed` (and has rescheduled); a dial that
+      // fails before there is a socket raises no close event, so the retry
+      // chain has to be resumed here or it ends with the first failed dial.
+      open().catchError((Object _) {
+        if (_userClosed || _status == HarnessStatus.reconnecting) return;
+        _setStatus(HarnessStatus.reconnecting);
+        _scheduleReconnect();
+      });
     });
   }
 
@@ -319,7 +353,7 @@ class HarnessClient {
     _userClosed = true;
     _reconnectTimer?.cancel();
     final socket = _socket;
-    _handleClosed();
+    _detachSocket();
     await socket?.close();
     await _statusController.close();
     await _notificationController.close();

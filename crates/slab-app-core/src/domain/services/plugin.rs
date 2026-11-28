@@ -16,7 +16,9 @@ use crate::infra::plugin_runtime::{
     PluginEventBus, PluginSidecarRuntimeClient, PluginSidecarRuntimeKind, PluginSidecarTransport,
 };
 use slab_config::{PluginJsRuntimeTransport, PluginPythonRuntimeTransport};
-use slab_plugin::{PluginCallRequest, PluginRegistry, PluginRuntime};
+use slab_plugin::{
+    PluginCallRequest, PluginRegistry, PluginRuntime, has_node_package_language_server,
+};
 use slab_types::{DESKTOP_API_ORIGIN, PluginRuntimeCallRequest, PluginRuntimeFileGrant};
 
 mod assets;
@@ -154,8 +156,22 @@ impl PluginService {
         })?;
 
         let source = self.resolve_install_source(&command).await?;
+        // A package from a URL is verified against packageSha256. The one
+        // exception is the update path, which reinstalls the very source the
+        // plugin is recorded to have been installed from.
+        let hash = source.package_sha256.as_deref().map(str::trim).filter(|hash| !hash.is_empty());
+        if hash.is_none()
+            && !self.is_recorded_package_source(&command.plugin_id, &source.package_url).await?
+        {
+            return Err(AppCoreError::BadRequest(format!(
+                "plugin '{}' requires packageSha256 when it is installed from '{}'; \
+                 it is only optional for the packageUrl the plugin was installed from",
+                command.plugin_id, source.package_url
+            )));
+        }
+
         let package_bytes = load_package_bytes(&source.package_url).await?;
-        if let Some(expected_hash) = source.package_sha256.as_deref() {
+        if let Some(expected_hash) = hash {
             let actual = sha256_hex_bytes(&package_bytes);
             if verify_sha256_hex_expected(&actual, expected_hash).is_err() {
                 return Err(AppCoreError::BadRequest(format!(
@@ -250,7 +266,9 @@ impl PluginService {
             safe_remove_dir(&staging_root)?;
         }
 
-        if final_dir.join("package.json").exists() {
+        // Only a plugin that ships a NodePackage language server needs `node_modules`.
+        // No other `package.json` a pack may carry leads to anything being run.
+        if has_node_package_language_server(manifest) && final_dir.join("package.json").is_file() {
             run_bun_install(&final_dir).await;
         }
 
@@ -676,6 +694,18 @@ impl PluginService {
         }
 
         Ok(scans)
+    }
+
+    /// Whether `plugin_id` is recorded as installed from exactly `package_url`.
+    async fn is_recorded_package_source(
+        &self,
+        plugin_id: &str,
+        package_url: &str,
+    ) -> Result<bool, AppCoreError> {
+        Ok(self.state.store().get_plugin_state(plugin_id).await?.is_some_and(|record| {
+            record.source_kind == SOURCE_KIND_PACKAGE_URL
+                && record.source_ref.as_deref() == Some(package_url)
+        }))
     }
 
     async fn resolve_install_source(

@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use reqwest::Url;
 use slab_utils::path::ensure_within_root_or_nearest;
@@ -9,63 +10,100 @@ use zip::ZipArchive;
 
 use crate::error::AppCoreError;
 
-pub(super) async fn load_package_bytes(source: &str) -> Result<Vec<u8>, AppCoreError> {
-    if let Ok(url) = Url::parse(source) {
-        match url.scheme() {
-            "http" | "https" => {
-                let response = reqwest::get(source).await.map_err(|error| {
-                    AppCoreError::Internal(format!("failed to download plugin package: {error}"))
-                })?;
-                let status = response.status();
-                if !status.is_success() {
-                    return Err(AppCoreError::BadRequest(format!(
-                        "plugin package download failed with HTTP {status}"
-                    )));
-                }
-                return response.bytes().await.map(|body| body.to_vec()).map_err(|error| {
-                    AppCoreError::Internal(format!(
-                        "failed to read downloaded plugin package bytes: {error}"
-                    ))
-                });
-            }
-            "file" => {
-                let path = url.to_file_path().map_err(|_| {
-                    AppCoreError::BadRequest(format!(
-                        "unsupported file URL for plugin package: {source}"
-                    ))
-                })?;
-                return fs::read(path).map_err(|error| {
-                    AppCoreError::Internal(format!(
-                        "failed to read plugin package from disk: {error}"
-                    ))
-                });
-            }
-            _ => {}
-        }
-    }
+/// Largest package accepted from a URL; the same limit the import endpoint names.
+const MAX_PACKAGE_BYTES: usize = 1024 * 1024 * 1024;
 
-    fs::read(source).map_err(|error| {
-        AppCoreError::Internal(format!("failed to read plugin package `{source}`: {error}"))
-    })
+/// Long enough for a large pack on a slow link, short enough to bound a stalled one.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Downloads a plugin package from an absolute http(s) URL.
+///
+/// Anything else — a `file://` URL, a local or UNC path — is refused: it would
+/// let whoever reaches the install endpoint read files on the server or point
+/// it at arbitrary hosts. The body is streamed and cut off at the limit rather
+/// than read whole and measured afterwards.
+pub(super) async fn load_package_bytes(source: &str) -> Result<Vec<u8>, AppCoreError> {
+    load_package_bytes_limited(source, MAX_PACKAGE_BYTES).await
 }
 
+pub(super) async fn load_package_bytes_limited(
+    source: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, AppCoreError> {
+    let url = Url::parse(source)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .ok_or_else(|| {
+            AppCoreError::BadRequest(format!(
+                "plugin packageUrl must be an absolute http(s) URL, got '{source}'"
+            ))
+        })?;
+    let client = reqwest::Client::builder().timeout(DOWNLOAD_TIMEOUT).build().map_err(|error| {
+        AppCoreError::Internal(format!("failed to build the plugin package HTTP client: {error}"))
+    })?;
+    let mut response = client.get(url).send().await.map_err(|error| {
+        AppCoreError::Internal(format!("failed to download plugin package: {error}"))
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(AppCoreError::BadRequest(format!(
+            "plugin package download failed with HTTP {status}"
+        )));
+    }
+    let too_large =
+        || AppCoreError::BadRequest(format!("plugin package exceeds the {max_bytes} byte limit"));
+
+    if response.content_length().is_some_and(|length| length > max_bytes as u64) {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        AppCoreError::Internal(format!("failed to read downloaded plugin package bytes: {error}"))
+    })? {
+        if body.len() + chunk.len() > max_bytes {
+            return Err(too_large());
+        }
+        body.try_reserve(chunk.len()).map_err(|error| {
+            AppCoreError::Internal(format!("plugin package does not fit in memory: {error}"))
+        })?;
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// How long `bun install` may take: it fetches the dependencies over the network.
+const BUN_INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Installs the production dependencies of a plugin that ships a NodePackage
+/// language server.
+///
+/// Lifecycle scripts never run (`--ignore-scripts`): `package.json` comes from
+/// the plugin pack, so `postinstall` and friends would be arbitrary code
+/// executed outside the plugin sandbox with the user's privileges, whatever
+/// the manifest declares.
 pub(super) async fn run_bun_install(dir: &Path) {
-    let result = tokio::process::Command::new("bun")
+    use tracing::{info, warn};
+
+    let install = tokio::process::Command::new("bun")
         .arg("install")
         .arg("--production")
+        .arg("--ignore-scripts")
         .current_dir(dir)
-        .output()
-        .await;
-    match result {
-        Ok(output) if output.status.success() => {
-            tracing::info!("bun install succeeded in {}", dir.display());
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(BUN_INSTALL_TIMEOUT, install).await {
+        Ok(Ok(output)) if output.status.success() => {
+            info!("bun install succeeded in {}", dir.display());
         }
-        Ok(output) => {
+        Ok(Ok(output)) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            tracing::warn!("bun install failed in {}: {stderr}", dir.display());
+            warn!("bun install failed in {}: {stderr}", dir.display());
         }
-        Err(error) => {
-            tracing::warn!("bun install could not be launched in {}: {error}", dir.display());
+        Ok(Err(error)) => {
+            warn!("bun install could not be launched in {}: {error}", dir.display());
+        }
+        Err(_) => {
+            warn!("bun install timed out in {} after {BUN_INSTALL_TIMEOUT:?}", dir.display());
         }
     }
 }

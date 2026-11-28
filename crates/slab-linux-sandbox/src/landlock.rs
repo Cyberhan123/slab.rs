@@ -12,7 +12,7 @@
 //! operations unhandled and leak them past the sandbox).
 
 use std::ffi::CString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use landlock::{ABI, AccessFs};
 
@@ -141,28 +141,51 @@ pub fn build_ruleset_fd(req: &SpawnRequest) -> Result<i32, LinuxSandboxError> {
         Ok(())
     };
 
-    match req.sandbox_policy {
-        SandboxPolicyMirror::DangerFullAccess => {
-            // Grant all access on "/" — matches bwrap --bind / /.
-            add_path(Path::new("/"), all)?;
-        }
-        SandboxPolicyMirror::WorkspaceWrite | SandboxPolicyMirror::ReadOnly => {
-            // Read everywhere.
-            add_path(Path::new("/"), read)?;
-            // Write on workspace + writable roots + temp dir. Protected metadata names cannot be
-            // excluded under landlock (union, most-permissive) — documented; the lexical guard
-            // remains defense-in-depth.
-            if let Some(ref root) = req.workspace_root {
-                add_path(root, write)?;
-            }
-            for w in &req.writable_roots {
-                add_path(w, write)?;
-            }
-            add_path(&std::env::temp_dir(), write)?;
-        }
+    for (path, grant) in path_grants(req, &std::env::temp_dir()) {
+        let access = match grant {
+            Grant::All => all,
+            Grant::Read => read,
+            Grant::Write => write,
+        };
+        add_path(&path, access)?;
     }
 
     Ok(ruleset_fd)
+}
+
+/// What a granted path may be used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Grant {
+    /// Every handled access: read and write.
+    All,
+    Read,
+    Write,
+}
+
+/// The paths `req`'s policy opens and how. Pure, so the policy → rules mapping
+/// is testable wherever the crate is built; the kernel's ABI only decides the
+/// numeric mask behind each [`Grant`].
+fn path_grants(req: &SpawnRequest, temp_dir: &Path) -> Vec<(PathBuf, Grant)> {
+    match req.sandbox_policy {
+        // Matches bwrap --bind / /.
+        SandboxPolicyMirror::DangerFullAccess => vec![(PathBuf::from("/"), Grant::All)],
+        SandboxPolicyMirror::WorkspaceWrite => {
+            // Read everywhere; write on workspace + writable roots + temp dir. Protected metadata
+            // names cannot be excluded under landlock (union, most-permissive) — documented; the
+            // lexical guard remains defense-in-depth.
+            let mut grants = vec![(PathBuf::from("/"), Grant::Read)];
+            if let Some(root) = &req.workspace_root {
+                grants.push((root.clone(), Grant::Write));
+            }
+            grants.extend(req.writable_roots.iter().cloned().map(|root| (root, Grant::Write)));
+            grants.push((temp_dir.to_path_buf(), Grant::Write));
+            grants
+        }
+        // Read-only baseline: the kernel denies every write, the workspace and temp dir included
+        // (matches bwrap --ro-bind). This arm used to be merged with `WorkspaceWrite`, which
+        // granted both of them write access under a read-only policy.
+        SandboxPolicyMirror::ReadOnly => vec![(PathBuf::from("/"), Grant::Read)],
+    }
 }
 
 /// Apply the ruleset to the calling thread (and all descendants). Raw syscall only — called from
@@ -180,12 +203,61 @@ pub(crate) unsafe fn restrict_self_raw(ruleset_fd: i32) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::{Path, PathBuf};
+
+    use super::{Grant, path_grants, probe_abi_version};
+    use crate::request::{SandboxPolicyMirror, SpawnRequest};
+
+    fn request(policy: SandboxPolicyMirror) -> SpawnRequest {
+        SpawnRequest {
+            argv: vec!["/bin/true".into()],
+            env: Default::default(),
+            cwd: None,
+            network_blocked: false,
+            managed_proxy_active: false,
+            sandbox_policy: policy,
+            workspace_root: Some(PathBuf::from("/work")),
+            writable_roots: vec![PathBuf::from("/extra")],
+            readable_roots: vec![],
+            denied_paths: vec![],
+            protected_path_names: vec![],
+        }
+    }
 
     #[test]
     fn probe_abi_version_returns_some_on_supported_kernels() {
         // On this host the probe either succeeds (Linux ≥ 5.13) or returns None (older/CI). Either
         // is valid; we only assert it does not panic.
         let _ = probe_abi_version();
+    }
+
+    #[test]
+    fn readonly_policy_grants_no_write_access() {
+        let grants = path_grants(&request(SandboxPolicyMirror::ReadOnly), Path::new("/tmp"));
+
+        assert_eq!(grants, vec![(PathBuf::from("/"), Grant::Read)]);
+    }
+
+    #[test]
+    fn workspace_write_policy_keeps_the_write_roots() {
+        let grants = path_grants(&request(SandboxPolicyMirror::WorkspaceWrite), Path::new("/tmp"));
+
+        assert_eq!(
+            grants,
+            vec![
+                (PathBuf::from("/"), Grant::Read),
+                (PathBuf::from("/work"), Grant::Write),
+                (PathBuf::from("/extra"), Grant::Write),
+                (PathBuf::from("/tmp"), Grant::Write),
+            ]
+        );
+    }
+
+    #[test]
+    fn full_access_policy_grants_everything() {
+        let grants =
+            path_grants(&request(SandboxPolicyMirror::DangerFullAccess), Path::new("/tmp"));
+
+        assert_eq!(grants, vec![(PathBuf::from("/"), Grant::All)]);
     }
 }

@@ -25,7 +25,7 @@ use slab_app_core::config::{
 };
 use slab_app_core::context::AppState;
 use slab_app_core::domain::services::PmidService;
-use slab_app_core::infra::db::{AnyStore, TaskStore};
+use slab_app_core::infra::db::{AnyStore, ModelDownloadStore, TaskStore};
 use slab_app_core::infra::rpc::gateway::GrpcGateway;
 use slab_app_core::infra::runtime::{ManagedRuntimeHost, ManagedRuntimeHostStartOptions};
 use slab_app_core::runtime_supervisor::RuntimeSupervisorStatus;
@@ -437,6 +437,9 @@ where
     let grpc = GrpcGateway::connect_from_config_best_effort(&cfg).await;
     info!(?grpc, "shared gRPC gateway services initialized");
 
+    // Before anything can serve or reuse a task.
+    reconcile_interrupted_tasks(&store).await;
+
     let grpc = Arc::new(grpc);
     let state = Arc::new(AppState::new(
         Arc::new(cfg.clone()),
@@ -457,15 +460,30 @@ where
     info!(%addr, "HTTP gateway listening");
     axum::serve(listener, app).with_graceful_shutdown(shutdown).await?;
 
-    if let Err(e) = store.interrupt_running_tasks().await {
-        warn!(
-            error = %e,
-            "failed to interrupt running tasks on shutdown"
-        );
-    }
-
     info!("slab-server gateway stopped");
     Ok(())
+}
+
+/// Marks the tasks a previous process left `pending` / `running` as
+/// interrupted, then lets the model download rows follow.
+///
+/// Only a graceful shutdown used to do this, after every connection had gone:
+/// a crash, a kill or the desktop host closing a window never got there, and
+/// the supervisor abandons the gateway after a few seconds anyway. The rows
+/// then stayed `running` forever, and a dead model download kept its source
+/// reserved, so the same model could not be downloaded again. The database
+/// belongs to this one gateway, so nothing else can be running when it starts.
+async fn reconcile_interrupted_tasks(store: &AnyStore) {
+    match store.interrupt_running_tasks().await {
+        Ok(0) => {}
+        Ok(count) => info!(count, "marked tasks interrupted that the previous run left active"),
+        Err(error) => {
+            warn!(error = %error, "failed to interrupt tasks left active by a previous run")
+        }
+    }
+    if let Err(error) = store.reconcile_model_downloads().await {
+        warn!(error = %error, "failed to reconcile model downloads after restart");
+    }
 }
 
 async fn run_supervisor(args: SupervisorArgs, mut gateway_cfg: Config) -> anyhow::Result<()> {
@@ -665,8 +683,92 @@ async fn shutdown_signal(listen_stdin: bool) {
 mod tests {
     use super::*;
     use slab_app_core::config::{Config, default_model_config_dir_for_settings_path};
+    use slab_app_core::domain::models::{
+        CURRENT_STORED_MODEL_CONFIG_POLICY_VERSION, CURRENT_STORED_MODEL_CONFIG_SCHEMA_VERSION,
+        TaskStatus, UnifiedModelKind, UnifiedModelStatus,
+    };
+    use slab_app_core::infra::db::{
+        ModelDownloadRecord, ModelStore, TaskRecord, UnifiedModelRecord,
+    };
     use slab_utils::app_home;
     use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn startup_reconciliation_interrupts_what_a_killed_process_left_running() {
+        let server = crate::api::test_support::TestServer::new().await;
+        let store = &server.store;
+        let now = chrono::Utc::now();
+        store
+            .upsert_model(UnifiedModelRecord {
+                id: "ghost-model".to_owned(),
+                display_name: "Ghost model".to_owned(),
+                kind: UnifiedModelKind::Local.as_str().to_owned(),
+                backend_id: None,
+                capabilities: "[]".to_owned(),
+                status: UnifiedModelStatus::NotDownloaded.as_str().to_owned(),
+                spec: "{}".to_owned(),
+                runtime_presets: None,
+                materialized_artifacts: "{}".to_owned(),
+                selected_download_source: None,
+                config_schema_version: CURRENT_STORED_MODEL_CONFIG_SCHEMA_VERSION as i64,
+                config_policy_version: CURRENT_STORED_MODEL_CONFIG_POLICY_VERSION as i64,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .expect("seed model");
+        let task = TaskRecord {
+            id: "ghost-download".to_owned(),
+            task_type: "model_download".to_owned(),
+            status: TaskStatus::Running,
+            model_id: Some("ghost-model".to_owned()),
+            input_data: None,
+            result_data: None,
+            error_msg: None,
+            core_task_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        // Inserts the task row together with the download row.
+        store
+            .insert_model_download_operation(
+                task,
+                ModelDownloadRecord {
+                    task_id: "ghost-download".to_owned(),
+                    model_id: "ghost-model".to_owned(),
+                    source_key: "hugging_face::repo/ghost::ghost.gguf".to_owned(),
+                    repo_id: "repo/ghost".to_owned(),
+                    filename: "ghost.gguf".to_owned(),
+                    hub_provider: Some("hf_hub".to_owned()),
+                    status: TaskStatus::Running,
+                    error_msg: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+            )
+            .await
+            .expect("seed the running download");
+
+        reconcile_interrupted_tasks(store).await;
+
+        let task = store
+            .get_task("ghost-download")
+            .await
+            .expect("load the task")
+            .expect("the task still exists");
+        assert_eq!(task.status, TaskStatus::Interrupted);
+        assert!(
+            store
+                .get_active_model_download_for_source(
+                    "ghost-model",
+                    "hugging_face::repo/ghost::ghost.gguf"
+                )
+                .await
+                .expect("look up the source")
+                .is_none(),
+            "the source is free to be downloaded again"
+        );
+    }
 
     #[test]
     fn bootstrap_args_accept_settings_and_database_parameters() {

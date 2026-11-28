@@ -1,5 +1,5 @@
 use serde_json::Value;
-use slab_utils::thinking_markers::parse_thinking_output;
+use slab_utils::thinking_markers::{parse_thinking_output, trailing_partial_stop_len};
 
 use crate::domain::models::{
     ChatReasoningEffort, ChatVerbosity, ConversationMessage as DomainConversationMessage,
@@ -29,17 +29,6 @@ pub(super) struct StreamDeltaRouting {
 
 pub(super) fn reasoning_content_from_metadata(metadata: &JsonOptions) -> Option<&str> {
     metadata.get(REASONING_CONTENT_METADATA_KEY).and_then(Value::as_str)
-}
-
-fn trailing_partial_stop_len(raw: &str, stop: &[String]) -> usize {
-    stop.iter()
-        .filter(|value| value.len() > 1)
-        .map(|value| {
-            let max = raw.len().min(value.len().saturating_sub(1));
-            (1..=max).rev().find(|len| raw.ends_with(&value[..*len])).unwrap_or(0)
-        })
-        .max()
-        .unwrap_or(0)
 }
 
 fn stable_stop_boundary(raw: &str, stop: &[String], complete: bool) -> (usize, bool) {
@@ -289,7 +278,7 @@ mod tests {
         ContentStopState, StopEmission, apply_local_reasoning_controls,
         apply_local_reasoning_controls_to_prompt, attach_reasoning_metadata,
         local_reasoning_guidance, reasoning_content_from_metadata, route_stream_delta,
-        suppress_reasoning_output, trim_trailing_stop_markers,
+        suppress_reasoning_output, trailing_partial_stop_len, trim_trailing_stop_markers,
     };
     use crate::domain::models::{
         ChatReasoningEffort, ChatVerbosity, ConversationMessage as DomainConversationMessage,
@@ -513,5 +502,32 @@ mod tests {
             trim_trailing_stop_markers("answer<|endoftext|>", &["<|endoftext|>".to_owned()]);
 
         assert_eq!(trimmed, "answer");
+    }
+
+    #[test]
+    fn trailing_partial_stop_len_only_returns_char_boundary_lengths() {
+        // "我是" shares its first character with the tail of the generated text.
+        let generated = " <think>\n我";
+
+        let hold = trailing_partial_stop_len(generated, &["我是".to_owned()]);
+
+        assert_eq!(hold, "我".len());
+        assert!(generated.is_char_boundary(generated.len() - hold));
+        // No multi-byte character of the stop sequence starts the tail.
+        assert_eq!(trailing_partial_stop_len("好的", &["回答：".to_owned()]), 0);
+    }
+
+    #[test]
+    fn content_stop_state_holds_back_a_partial_multibyte_stop() {
+        let stop = vec!["回答：".to_owned()];
+        let trailing = Vec::new();
+        let mut state = ContentStopState::default();
+
+        // "回答" is the start of the stop sequence: hold it back, emit what precedes it.
+        let first = state.ingest("好的，回答", &stop, &trailing);
+        let second = state.ingest("：完成", &stop, &trailing);
+
+        assert_eq!(first, StopEmission { text: "好的，".to_owned(), matched: false });
+        assert_eq!(second, StopEmission { text: String::new(), matched: true });
     }
 }

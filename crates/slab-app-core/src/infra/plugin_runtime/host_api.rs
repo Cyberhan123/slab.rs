@@ -35,19 +35,36 @@ pub(crate) async fn execute_plugin_api_request(
         builder = builder.body(body.clone());
     }
 
-    let response =
+    let mut response =
         builder.send().await.map_err(|error| format!("failed to request local API: {error}"))?;
     let status = response.status().as_u16();
     let headers = collect_response_headers(response.headers());
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| format!("failed to read API response body: {error}"))?;
-    if bytes.len() > MAX_API_RESPONSE_BYTES {
-        return Err(format!("API response body exceeds {MAX_API_RESPONSE_BYTES} bytes limit"));
+    let body = read_body_limited(&mut response).await?;
+
+    Ok(PluginApiResponse { status, headers, body })
+}
+
+/// Reads an API response body and stops as soon as it is larger than
+/// [`MAX_API_RESPONSE_BYTES`], instead of buffering all of it and measuring
+/// afterwards.
+async fn read_body_limited(response: &mut reqwest::Response) -> Result<String, String> {
+    let too_large = || format!("API response body exceeds {MAX_API_RESPONSE_BYTES} bytes limit");
+    if response.content_length().is_some_and(|length| length > MAX_API_RESPONSE_BYTES as u64) {
+        return Err(too_large());
     }
 
-    Ok(PluginApiResponse { status, headers, body: String::from_utf8_lossy(&bytes).to_string() })
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("failed to read API response body: {error}"))?
+    {
+        if body.len() + chunk.len() > MAX_API_RESPONSE_BYTES {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).to_string())
 }
 
 fn build_upstream_url(base_url: &str, path: &str) -> Result<String, String> {
@@ -96,7 +113,7 @@ mod tests {
 
     use slab_types::PluginApiRequest;
 
-    use super::authorize_slab_api_request;
+    use super::{authorize_slab_api_request, execute_plugin_api_request};
 
     fn request(method: &str, path: &str) -> PluginApiRequest {
         PluginApiRequest {
@@ -106,6 +123,35 @@ mod tests {
             body: None,
             timeout_ms: None,
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_api_responses_are_rejected_while_reading() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            // Streams without a declared length until the client goes away:
+            // only the byte limit can end the read.
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("response head");
+            let chunk = [b'x'; 64 * 1024];
+            while socket.write_all(&chunk).await.is_ok() {}
+        });
+
+        let error =
+            execute_plugin_api_request(&format!("http://{addr}"), &request("GET", "/v1/models"))
+                .await
+                .err()
+                .expect("an oversized response must be rejected");
+
+        assert!(error.contains("exceeds"), "{error}");
     }
 
     #[test]

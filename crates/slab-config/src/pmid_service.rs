@@ -106,7 +106,7 @@ impl PmidService {
                 let current_value = self.settings.value(pmid).await?;
                 UpdateSettingCommand {
                     op: UpdateSettingOperation::Set,
-                    value: Some(restore_secret_placeholders(pmid, value, Some(&current_value))),
+                    value: Some(restore_secret_placeholders(pmid, value, Some(&current_value))?),
                 }
             }
             (op, value) => UpdateSettingCommand { op, value },
@@ -1177,21 +1177,35 @@ fn restore_secret_placeholders(
     path: &str,
     requested: SettingValue,
     current: Option<&SettingValue>,
-) -> SettingValue {
+) -> Result<SettingValue, ConfigError> {
     json_schema(path)
         .as_ref()
         .map(|schema| {
             restore_secret_placeholders_by_schema(requested.clone(), current, schema, schema)
         })
-        .unwrap_or(requested)
+        .unwrap_or(Ok(requested))
 }
 
-fn restore_secret_leaf(requested: SettingValue, current: Option<&SettingValue>) -> SettingValue {
+/// Put the stored secret back where the request echoes the placeholder the read
+/// handed out. A placeholder with nothing to restore it from (`current` is
+/// absent: an array entry whose id matches no saved one) is an error rather
+/// than an empty value: the entry is new or was renamed, and its secret has to
+/// be entered again.
+fn restore_secret_leaf(
+    requested: SettingValue,
+    current: Option<&SettingValue>,
+) -> Result<SettingValue, ConfigError> {
     match requested {
         SettingValue::String(value) if value == SECRET_PLACEHOLDER => {
-            current.cloned().unwrap_or(SettingValue::Null)
+            current.cloned().ok_or_else(|| {
+                ConfigError::BadRequest(
+                    "request echoes a redacted secret placeholder for an entry that is not saved; \
+                 enter the secret again for new or renamed entries"
+                        .to_owned(),
+                )
+            })
         }
-        other => other,
+        other => Ok(other),
     }
 }
 
@@ -1288,7 +1302,7 @@ fn restore_secret_placeholders_by_schema(
     current: Option<&SettingValue>,
     schema: &Value,
     root: &Value,
-) -> SettingValue {
+) -> Result<SettingValue, ConfigError> {
     let schema = dereference_schema(schema, root);
     if schema.get("writeOnly").and_then(Value::as_bool).unwrap_or(false) {
         return restore_secret_leaf(requested, current);
@@ -1297,12 +1311,11 @@ fn restore_secret_placeholders_by_schema(
     match requested {
         SettingValue::Array(values) => {
             let item_schema = schema.get("items").filter(|value| value.is_object());
-            SettingValue::Array(
+            Ok(SettingValue::Array(
                 values
                     .into_iter()
-                    .enumerate()
-                    .map(|(index, value)| {
-                        let current_item = current_array_item_for_request(current, index, &value);
+                    .map(|value| {
+                        let current_item = current_array_item_for_request(current, &value);
                         item_schema
                             .map(|schema| {
                                 restore_secret_placeholders_by_schema(
@@ -1312,14 +1325,14 @@ fn restore_secret_placeholders_by_schema(
                                     root,
                                 )
                             })
-                            .unwrap_or(value)
+                            .unwrap_or(Ok(value))
                     })
-                    .collect(),
-            )
+                    .collect::<Result<_, _>>()?,
+            ))
         }
         SettingValue::Object(values) => {
             let properties = schema.get("properties").and_then(Value::as_object);
-            SettingValue::Object(
+            Ok(SettingValue::Object(
                 values
                     .into_iter()
                     .map(|(key, value)| {
@@ -1334,13 +1347,13 @@ fn restore_secret_placeholders_by_schema(
                                     root,
                                 )
                             })
-                            .unwrap_or(value);
-                        (key, value)
+                            .unwrap_or(Ok(value))?;
+                        Ok::<_, ConfigError>((key, value))
                     })
-                    .collect(),
-            )
+                    .collect::<Result<_, _>>()?,
+            ))
         }
-        other => other,
+        other => Ok(other),
     }
 }
 
@@ -1365,9 +1378,12 @@ fn current_object_child<'a>(
     }
 }
 
+/// The saved array entry a request entry refers to: the one with the same `id`.
+/// Entries are matched by identity only. Falling back to the entry at the same
+/// index used to hand a new or renamed entry the secret of whichever entry
+/// happened to sit there.
 fn current_array_item_for_request<'a>(
     current: Option<&'a SettingValue>,
-    index: usize,
     requested: &SettingValue,
 ) -> Option<&'a SettingValue> {
     let Some(SettingValue::Array(values)) = current else {
@@ -1376,7 +1392,6 @@ fn current_array_item_for_request<'a>(
 
     setting_object_string(requested, "id")
         .and_then(|id| values.iter().find(|value| setting_object_string(value, "id") == Some(id)))
-        .or_else(|| values.get(index))
 }
 
 fn setting_object_string<'a>(value: &'a SettingValue, key: &str) -> Option<&'a str> {
@@ -2202,6 +2217,64 @@ mod tests {
                 .into_json_value()
                 .to_string()
                 .contains("provider-secret-token")
+        );
+
+        let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[tokio::test]
+    async fn update_setting_rejects_placeholders_that_match_no_saved_entry() {
+        let path = temp_settings_path();
+        fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        let mut document = SettingsDocument::default();
+        document.providers.registry.push(ProviderRegistryEntry {
+            id: "vendor-a".to_owned(),
+            api_base: "https://api.vendor-a.example/v1".to_owned(),
+            ..openai_provider(Some("key-of-vendor-a"), None)
+        });
+        fs::write(&path, serde_json::to_string_pretty(&document).expect("serialize"))
+            .expect("write");
+
+        let service = PmidService::load_from_path(path.clone()).await.expect("pmid service");
+        let registry = service.property("providers.registry").await.expect("provider registry");
+        let with_new_entry = {
+            let mut value = registry.effective_value.clone().into_json_value();
+            assert_eq!(value[0]["auth"]["api_key"], json!(SECRET_PLACEHOLDER));
+            // A second entry with a brand-new id; its key box still shows the placeholder.
+            let mut new_entry = value[0].clone();
+            new_entry["id"] = json!("vendor-c");
+            new_entry["api_base"] = json!("https://api.vendor-c.example/v1");
+            value.as_array_mut().expect("registry array").push(new_entry);
+            value
+        };
+        let with_renamed_entry = {
+            // The first entry pointed at another service; its key box is untouched.
+            let mut value = registry.effective_value.into_json_value();
+            value[0]["id"] = json!("vendor-b");
+            value[0]["api_base"] = json!("https://api.vendor-b.example/v1");
+            value
+        };
+
+        for value in [with_new_entry, with_renamed_entry] {
+            let error = service
+                .update_setting(
+                    "providers.registry",
+                    UpdateSettingCommand {
+                        op: crate::UpdateSettingOperation::Set,
+                        value: Some(value.into()),
+                    },
+                )
+                .await
+                .expect_err("a placeholder that matches no saved entry must be rejected");
+            assert!(matches!(error, ConfigError::BadRequest(_)), "{error}");
+        }
+
+        let persisted: SettingsDocument =
+            serde_json::from_str(&fs::read_to_string(&path).expect("file")).expect("json");
+        assert_eq!(persisted.providers.registry.len(), 1);
+        assert_eq!(
+            persisted.providers.registry[0].auth.api_key.as_deref(),
+            Some("key-of-vendor-a")
         );
 
         let _ = fs::remove_dir_all(path.parent().expect("parent"));

@@ -1,14 +1,23 @@
+use reqwest::Url;
 use serde_json::json;
 use slab_utils::hash::sha256_hex_bytes as hash_bytes_hex;
 use std::fs;
+use std::path::PathBuf;
 
-use super::package::{ensure_path_within, locate_plugin_root};
+use super::package::{
+    ensure_path_within, load_package_bytes, load_package_bytes_limited, locate_plugin_root,
+};
 use super::plugin_api_base_url_from_bind_address;
 use super::scan::{scan_plugin_dir, scan_plugins};
 use super::validation::normalize_relative_path;
 use super::view::build_plugin_view;
-use super::{RUNTIME_STATUS_STOPPED, SOURCE_KIND_IMPORT_PACK, SOURCE_KIND_PACKAGE_URL};
-use crate::infra::db::PluginStateRecord;
+use super::{
+    PluginService, RUNTIME_STATUS_STOPPED, SOURCE_KIND_IMPORT_PACK, SOURCE_KIND_PACKAGE_URL,
+};
+use crate::domain::models::InstallPluginCommand;
+use crate::error::AppCoreError;
+use crate::infra::db::{PluginStateRecord, PluginStateStore};
+use crate::test_support::{TestAppCore, build_pack_bytes};
 use chrono::Utc;
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -531,4 +540,272 @@ fn scan_plugins_ignores_non_plugin_directories() {
     let rows = scan_plugins(&root).expect("scan plugins");
 
     assert!(rows.is_empty());
+}
+
+// ── Install sources and package scripts ──────────────────────────────────────
+
+/// `postinstall` writes this file next to `package.json` if anything executes it.
+const POSTINSTALL_MARKER: &str = "postinstall-ran.txt";
+const POSTINSTALL_SCRIPT: &str =
+    "bun -e \"require('fs').writeFileSync('postinstall-ran.txt', 'yes')\"";
+
+/// A `.plugin.slab` whose `integrity.filesSha256` covers every file it ships.
+/// The plugin sits in a folder named after it, the way the validator expects.
+/// `manifest_extra` replaces top-level manifest keys of the same name.
+fn install_pack(id: &str, manifest_extra: serde_json::Value, files: &[(&str, &str)]) -> Vec<u8> {
+    let mut manifest = json!({
+        "manifestVersion": 1,
+        "id": id,
+        "name": "Scripted Plugin",
+        "version": "0.1.0",
+        "runtime": { "ui": { "entry": "ui/index.html" } },
+        "permissions": { "network": { "mode": "blocked", "allowHosts": [] } }
+    });
+    for (key, value) in manifest_extra.as_object().expect("manifest extra object") {
+        manifest[key] = value.clone();
+    }
+    let mut integrity = serde_json::Map::new();
+    let mut entries = vec![(format!("{id}/plugin.json"), manifest.to_string())];
+    for (path, content) in files {
+        integrity.insert((*path).to_owned(), json!(hash_bytes_hex(content.as_bytes())));
+        entries.push((format!("{id}/{path}"), (*content).to_owned()));
+    }
+    manifest["integrity"] = json!({ "filesSha256": integrity });
+    entries[0].1 = manifest.to_string();
+    let entries = entries.iter().map(|(path, content)| (path.as_str(), content.clone())).collect();
+    build_pack_bytes(entries)
+}
+
+fn scripted_package_json() -> String {
+    json!({
+        "name": "scripted-plugin",
+        "version": "1.0.0",
+        "private": true,
+        "scripts": { "postinstall": POSTINSTALL_SCRIPT }
+    })
+    .to_string()
+}
+
+/// Installs a pack that ships a `package.json` with a `postinstall` script and
+/// returns the app (which owns the install directory) and the install root.
+async fn install_scripted_pack(language_server: bool) -> (TestAppCore, PathBuf) {
+    let app = TestAppCore::new().await;
+    let service = PluginService::new(app.model_state.clone());
+    let manifest_extra = if language_server {
+        json!({
+            "permissions": {
+                "network": { "mode": "blocked", "allowHosts": [] },
+                "lsp": ["languageServer:declare"]
+            },
+            "contributes": {
+                "languageServers": [{
+                    "id": "scripted-plugin.typescript",
+                    "languages": ["typescript"],
+                    "transport": { "type": "nodePackage", "package": "typescript-language-server" }
+                }]
+            }
+        })
+    } else {
+        json!({})
+    };
+    let package_json = scripted_package_json();
+    let pack = install_pack(
+        "scripted-plugin",
+        manifest_extra,
+        &[("ui/index.html", "<html></html>"), ("package.json", package_json.as_str())],
+    );
+
+    let view = service.import_plugin_pack_bytes(&pack, None).await.expect("install pack");
+
+    (app, PathBuf::from(view.install_root.expect("install root")))
+}
+
+#[tokio::test]
+async fn installing_a_pack_does_not_run_its_package_scripts() {
+    let (_app, install_root) = install_scripted_pack(false).await;
+
+    assert!(
+        !install_root.join(POSTINSTALL_MARKER).exists(),
+        "a package script ran while installing the plugin"
+    );
+    assert!(
+        !install_root.join("node_modules").exists(),
+        "no dependency install without a NodePackage language server"
+    );
+}
+
+#[tokio::test]
+async fn node_package_language_server_packs_install_dependencies_without_scripts() {
+    let (_app, install_root) = install_scripted_pack(true).await;
+
+    assert!(
+        !install_root.join(POSTINSTALL_MARKER).exists(),
+        "a package script ran while installing the plugin"
+    );
+}
+
+#[tokio::test]
+async fn package_sources_other_than_http_are_rejected() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let path = root.path().join("example.plugin.slab");
+    fs::write(&path, b"not a real pack").expect("write file");
+    let sources = [
+        path.to_string_lossy().into_owned(),
+        Url::from_file_path(&path).expect("file URL").to_string(),
+        r"\\server\share\example.plugin.slab".to_owned(),
+        "ftp://example.com/example.plugin.slab".to_owned(),
+    ];
+
+    for source in sources {
+        let error =
+            load_package_bytes(&source).await.err().expect("only http(s) sources are accepted");
+        assert!(matches!(error, AppCoreError::BadRequest(_)), "{source}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn package_downloads_stop_at_the_size_limit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        // No declared length, and it streams until the client goes away: only
+        // the byte limit can end the read.
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut request = [0u8; 1024];
+        let _ = socket.read(&mut request).await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("response head");
+        let chunk = vec![b'x'; 16 * 1024];
+        while socket.write_all(&chunk).await.is_ok() {}
+    });
+
+    let error =
+        load_package_bytes_limited(&format!("http://{addr}/example.plugin.slab"), 64 * 1024)
+            .await
+            .err()
+            .expect("an oversized package must be rejected");
+
+    assert!(
+        matches!(&error, AppCoreError::BadRequest(message) if message.contains("exceeds")),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_declared_length_above_the_limit_is_rejected_before_reading() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut request = [0u8; 1024];
+        let _ = socket.read(&mut request).await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2147483648\r\n\r\n")
+            .await
+            .expect("response head");
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    });
+
+    let started = std::time::Instant::now();
+    let error = load_package_bytes(&format!("http://{addr}/example.plugin.slab"))
+        .await
+        .err()
+        .expect("an oversized package must be rejected");
+
+    assert!(
+        matches!(&error, AppCoreError::BadRequest(message) if message.contains("exceeds")),
+        "{error}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "the declared length alone must be enough to reject the package"
+    );
+}
+
+/// Answers every request with the same `body` and returns the base URL.
+async fn serve_body(body: Vec<u8>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let base_url = format!("http://{}", listener.local_addr().expect("address"));
+    tokio::spawn(async move {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let head = head.clone();
+            let body = body.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request).await;
+                if socket.write_all(head.as_bytes()).await.is_ok() {
+                    let _ = socket.write_all(&body).await;
+                }
+            });
+        }
+    });
+    base_url
+}
+
+#[tokio::test]
+async fn url_installs_require_a_hash_unless_they_reinstall_the_recorded_source() {
+    let app = TestAppCore::new().await;
+    let service = PluginService::new(app.model_state.clone());
+    let pack = install_pack("recorded-plugin", json!({}), &[("ui/index.html", "<html></html>")]);
+    let base_url = serve_body(pack).await;
+    let recorded = format!("{base_url}/example.plugin.slab");
+    let changed = format!("{base_url}/moved/example.plugin.slab");
+    let now = Utc::now();
+    app.store
+        .upsert_plugin_state(PluginStateRecord {
+            plugin_id: "recorded-plugin".to_owned(),
+            source_kind: SOURCE_KIND_PACKAGE_URL.to_owned(),
+            source_ref: Some(recorded.clone()),
+            install_root: None,
+            installed_version: None,
+            manifest_hash: None,
+            enabled: true,
+            runtime_status: RUNTIME_STATUS_STOPPED.to_owned(),
+            last_error: None,
+            installed_at: now,
+            updated_at: now,
+            last_seen_at: None,
+            last_started_at: None,
+            last_stopped_at: None,
+        })
+        .await
+        .expect("seed plugin state");
+    let install = |plugin_id: &str, url: &str, sha256: Option<&str>| InstallPluginCommand {
+        plugin_id: plugin_id.to_owned(),
+        source_id: None,
+        version: None,
+        package_url: Some(url.to_owned()),
+        package_sha256: sha256.map(str::to_owned),
+    };
+
+    // The update path: the very source the plugin was installed from.
+    service
+        .install_plugin(install("recorded-plugin", &recorded, None))
+        .await
+        .expect("reinstalling the recorded source needs no hash");
+
+    let cases = [
+        ("a new plugin", install("recorded-plugin-2", &recorded, None)),
+        ("a changed source", install("recorded-plugin", &changed, None)),
+        ("a wrong hash", install("recorded-plugin", &recorded, Some(&"0".repeat(64)))),
+    ];
+    for (label, command) in cases {
+        let error = service.install_plugin(command).await.err().expect(label);
+        assert!(matches!(error, AppCoreError::BadRequest(_)), "{label}: {error}");
+    }
 }
