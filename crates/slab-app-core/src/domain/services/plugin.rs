@@ -16,7 +16,9 @@ use crate::infra::plugin_runtime::{
     PluginEventBus, PluginSidecarRuntimeClient, PluginSidecarRuntimeKind, PluginSidecarTransport,
 };
 use slab_config::{PluginJsRuntimeTransport, PluginPythonRuntimeTransport};
-use slab_plugin::{PluginCallRequest, PluginRegistry, PluginRuntime};
+use slab_plugin::{
+    PluginCallRequest, PluginRegistry, PluginRuntime, has_node_package_language_server,
+};
 use slab_types::{DESKTOP_API_ORIGIN, PluginRuntimeCallRequest, PluginRuntimeFileGrant};
 
 mod assets;
@@ -250,7 +252,9 @@ impl PluginService {
             safe_remove_dir(&staging_root)?;
         }
 
-        if final_dir.join("package.json").exists() {
+        // Only a plugin that ships a NodePackage language server needs `node_modules`.
+        // No other `package.json` a pack may carry leads to anything being run.
+        if has_node_package_language_server(manifest) && final_dir.join("package.json").is_file() {
             run_bun_install(&final_dir).await;
         }
 

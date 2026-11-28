@@ -1,14 +1,19 @@
 use serde_json::json;
 use slab_utils::hash::sha256_hex_bytes as hash_bytes_hex;
 use std::fs;
+use std::path::PathBuf;
 
 use super::package::{ensure_path_within, locate_plugin_root};
 use super::plugin_api_base_url_from_bind_address;
 use super::scan::{scan_plugin_dir, scan_plugins};
 use super::validation::normalize_relative_path;
 use super::view::build_plugin_view;
-use super::{RUNTIME_STATUS_STOPPED, SOURCE_KIND_IMPORT_PACK, SOURCE_KIND_PACKAGE_URL};
+use super::{
+    PluginService, RUNTIME_STATUS_STOPPED, SOURCE_KIND_IMPORT_PACK, SOURCE_KIND_PACKAGE_URL,
+};
+
 use crate::infra::db::PluginStateRecord;
+use crate::test_support::{TestAppCore, build_pack_bytes};
 use chrono::Utc;
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -531,4 +536,106 @@ fn scan_plugins_ignores_non_plugin_directories() {
     let rows = scan_plugins(&root).expect("scan plugins");
 
     assert!(rows.is_empty());
+}
+
+// ── Install sources and package scripts ──────────────────────────────────────
+
+/// `postinstall` writes this file next to `package.json` if anything executes it.
+const POSTINSTALL_MARKER: &str = "postinstall-ran.txt";
+const POSTINSTALL_SCRIPT: &str =
+    "bun -e \"require('fs').writeFileSync('postinstall-ran.txt', 'yes')\"";
+
+/// A `.plugin.slab` whose `integrity.filesSha256` covers every file it ships.
+/// The plugin sits in a folder named after it, the way the validator expects.
+/// `manifest_extra` replaces top-level manifest keys of the same name.
+fn install_pack(id: &str, manifest_extra: serde_json::Value, files: &[(&str, &str)]) -> Vec<u8> {
+    let mut manifest = json!({
+        "manifestVersion": 1,
+        "id": id,
+        "name": "Scripted Plugin",
+        "version": "0.1.0",
+        "runtime": { "ui": { "entry": "ui/index.html" } },
+        "permissions": { "network": { "mode": "blocked", "allowHosts": [] } }
+    });
+    for (key, value) in manifest_extra.as_object().expect("manifest extra object") {
+        manifest[key] = value.clone();
+    }
+    let mut integrity = serde_json::Map::new();
+    let mut entries = vec![(format!("{id}/plugin.json"), manifest.to_string())];
+    for (path, content) in files {
+        integrity.insert((*path).to_owned(), json!(hash_bytes_hex(content.as_bytes())));
+        entries.push((format!("{id}/{path}"), (*content).to_owned()));
+    }
+    manifest["integrity"] = json!({ "filesSha256": integrity });
+    entries[0].1 = manifest.to_string();
+    let entries = entries.iter().map(|(path, content)| (path.as_str(), content.clone())).collect();
+    build_pack_bytes(entries)
+}
+
+fn scripted_package_json() -> String {
+    json!({
+        "name": "scripted-plugin",
+        "version": "1.0.0",
+        "private": true,
+        "scripts": { "postinstall": POSTINSTALL_SCRIPT }
+    })
+    .to_string()
+}
+
+/// Installs a pack that ships a `package.json` with a `postinstall` script and
+/// returns the app (which owns the install directory) and the install root.
+async fn install_scripted_pack(language_server: bool) -> (TestAppCore, PathBuf) {
+    let app = TestAppCore::new().await;
+    let service = PluginService::new(app.model_state.clone());
+    let manifest_extra = if language_server {
+        json!({
+            "permissions": {
+                "network": { "mode": "blocked", "allowHosts": [] },
+                "lsp": ["languageServer:declare"]
+            },
+            "contributes": {
+                "languageServers": [{
+                    "id": "scripted-plugin.typescript",
+                    "languages": ["typescript"],
+                    "transport": { "type": "nodePackage", "package": "typescript-language-server" }
+                }]
+            }
+        })
+    } else {
+        json!({})
+    };
+    let package_json = scripted_package_json();
+    let pack = install_pack(
+        "scripted-plugin",
+        manifest_extra,
+        &[("ui/index.html", "<html></html>"), ("package.json", package_json.as_str())],
+    );
+
+    let view = service.import_plugin_pack_bytes(&pack, None).await.expect("install pack");
+
+    (app, PathBuf::from(view.install_root.expect("install root")))
+}
+
+#[tokio::test]
+async fn installing_a_pack_does_not_run_its_package_scripts() {
+    let (_app, install_root) = install_scripted_pack(false).await;
+
+    assert!(
+        !install_root.join(POSTINSTALL_MARKER).exists(),
+        "a package script ran while installing the plugin"
+    );
+    assert!(
+        !install_root.join("node_modules").exists(),
+        "no dependency install without a NodePackage language server"
+    );
+}
+
+#[tokio::test]
+async fn node_package_language_server_packs_install_dependencies_without_scripts() {
+    let (_app, install_root) = install_scripted_pack(true).await;
+
+    assert!(
+        !install_root.join(POSTINSTALL_MARKER).exists(),
+        "a package script ran while installing the plugin"
+    );
 }

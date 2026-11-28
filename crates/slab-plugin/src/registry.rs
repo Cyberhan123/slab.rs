@@ -436,7 +436,9 @@ fn collect_directory_files_inner(
     Ok(())
 }
 
-fn has_node_package_language_server(manifest: &PluginManifest) -> bool {
+/// Whether the plugin ships a language server that runs out of its own
+/// `node_modules`, i.e. the only case in which its npm dependencies are needed.
+pub fn has_node_package_language_server(manifest: &PluginManifest) -> bool {
     manifest.contributes.language_servers.iter().any(|provider| {
         matches!(&provider.transport, PluginLanguageServerTransport::NodePackage { .. })
     })

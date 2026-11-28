@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use reqwest::Url;
 use slab_utils::path::ensure_within_root_or_nearest;
@@ -49,23 +50,39 @@ pub(super) async fn load_package_bytes(source: &str) -> Result<Vec<u8>, AppCoreE
     })
 }
 
+/// How long `bun install` may take: it fetches the dependencies over the network.
+const BUN_INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Installs the production dependencies of a plugin that ships a NodePackage
+/// language server.
+///
+/// Lifecycle scripts never run (`--ignore-scripts`): `package.json` comes from
+/// the plugin pack, so `postinstall` and friends would be arbitrary code
+/// executed outside the plugin sandbox with the user's privileges, whatever
+/// the manifest declares.
 pub(super) async fn run_bun_install(dir: &Path) {
-    let result = tokio::process::Command::new("bun")
+    use tracing::{info, warn};
+
+    let install = tokio::process::Command::new("bun")
         .arg("install")
         .arg("--production")
+        .arg("--ignore-scripts")
         .current_dir(dir)
-        .output()
-        .await;
-    match result {
-        Ok(output) if output.status.success() => {
-            tracing::info!("bun install succeeded in {}", dir.display());
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(BUN_INSTALL_TIMEOUT, install).await {
+        Ok(Ok(output)) if output.status.success() => {
+            info!("bun install succeeded in {}", dir.display());
         }
-        Ok(output) => {
+        Ok(Ok(output)) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            tracing::warn!("bun install failed in {}: {stderr}", dir.display());
+            warn!("bun install failed in {}: {stderr}", dir.display());
         }
-        Err(error) => {
-            tracing::warn!("bun install could not be launched in {}: {error}", dir.display());
+        Ok(Err(error)) => {
+            warn!("bun install could not be launched in {}: {error}", dir.display());
+        }
+        Err(_) => {
+            warn!("bun install timed out in {} after {BUN_INSTALL_TIMEOUT:?}", dir.display());
         }
     }
 }
