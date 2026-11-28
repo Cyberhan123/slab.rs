@@ -1,4 +1,7 @@
 
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:slab_mobile/data/harness/harness_client.dart';
 import 'package:slab_mobile/data/harness/harness_methods.dart';
@@ -127,4 +130,84 @@ void main() {
     await sub.cancel();
     await client.close();
   });
+
+  test('a reconnect keeps retrying when the dial itself times out', () async {
+    final socket1 = FakeSlabSocket();
+    final socket3 = FakeSlabSocket(onRequest: (method, params) => {'ok': true});
+    var dials = 0;
+    final client = HarnessClient(
+      baseUrl: Uri.parse(baseUrl),
+      sessionId: 's1',
+      socketFactory: (uri) {
+        dials += 1;
+        // The second dial never completes, the way a slow network times out.
+        return switch (dials) {
+          1 => Future<SlabSocket>.value(socket1),
+          2 => Completer<SlabSocket>().future,
+          _ => Future<SlabSocket>.value(socket3),
+        };
+      },
+      backoffBase: const Duration(milliseconds: 1),
+      wsOpenTimeout: const Duration(milliseconds: 50),
+    );
+    await client.open();
+    socket1.drop();
+    await pumpEventQueue();
+
+    // The dial timeout elapses for the hanging dial, then the backoff fires.
+    final deadline = DateTime.now().add(const Duration(seconds: 3));
+    while (client.status != HarnessStatus.ready && DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+
+    expect(client.status, HarnessStatus.ready, reason: 'the retry chain must survive a failed dial');
+    expect(dials, 3);
+    await client.close();
+  });
+
+  test('a socket abandoned by a failed handshake cannot tear down its replacement', () async {
+    // The first socket never answers, so the `initialize` handshake times out
+    // on it while it stays open and listened to.
+    final socket1 = _SilentSocket();
+    // Answers the handshake and nothing else: `thread/list` stays pending on it.
+    final socket2 = FakeSlabSocket();
+    var dials = 0;
+    final client = HarnessClient(
+      baseUrl: Uri.parse(baseUrl),
+      sessionId: 's1',
+      socketFactory: (uri) {
+        dials += 1;
+        return Future<SlabSocket>.value(dials == 1 ? socket1 : socket2);
+      },
+      backoffBase: const Duration(milliseconds: 1),
+      requestTimeout: const Duration(milliseconds: 300),
+    );
+    await expectLater(client.open(), throwsA(isA<TimeoutException>()));
+    await client.open();
+    expect(client.status, HarnessStatus.ready);
+
+    final pending = client.sendRequest('thread/list');
+    var rejected = false;
+    pending.then((_) => null, onError: (Object _) {
+      rejected = true;
+      return null;
+    });
+    await Future<void>.delayed(Duration.zero);
+    socket1.drop(); // the abandoned socket closes late
+    await pumpEventQueue();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+
+    expect(dials, 2, reason: 'a replaced socket must not trigger a reconnect');
+    expect(rejected, isFalse, reason: 'requests on the live socket must survive');
+    await client.close();
+  });
+}
+
+/// A socket that records requests but never answers them.
+class _SilentSocket extends FakeSlabSocket {
+  @override
+  void send(String data) {
+    final frame = jsonDecode(data);
+    if (frame is Map<String, Object?>) requests.add(frame);
+  }
 }
