@@ -28,13 +28,20 @@ const MAX_SESSIONS_PER_MODEL: usize = 16;
 
 /// Stable identity for a loaded model, used as the top-level kv-cache directory.
 ///
-/// Composed from the model path string + parameter count + byte size and
-/// reduced to a short hex digest. A collision only ever causes a cache miss.
+/// Composed from the model path string + parameter count + byte size + the
+/// context size and attention mode it was loaded with, reduced to a short hex
+/// digest. A collision only ever causes a cache miss.
 #[derive(Debug, Clone)]
 pub(crate) struct ModelFingerprint(String);
 
 impl ModelFingerprint {
-    pub(crate) fn compute(model_path: &str, n_params: u64, model_size: u64) -> Self {
+    pub(crate) fn compute(
+        model_path: &str,
+        n_params: u64,
+        model_size: u64,
+        n_ctx: u32,
+        flash_attn: bool,
+    ) -> Self {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
 
@@ -42,6 +49,10 @@ impl ModelFingerprint {
         model_path.hash(&mut hasher);
         n_params.hash(&mut hasher);
         model_size.hash(&mut hasher);
+        // A snapshot only loads into a context laid out the same way, and `auto`
+        // sizing can resolve a different `n_ctx` on every load.
+        n_ctx.hash(&mut hasher);
+        flash_attn.hash(&mut hasher);
         Self(format!("{:016x}", hasher.finish()))
     }
 
@@ -152,6 +163,17 @@ impl KvCacheStore {
         self.evict_lru(model_fp);
     }
 
+    /// Best-effort: delete the stored snapshot. A snapshot the context refuses
+    /// to load must not be restored again on the next turn.
+    pub(crate) fn remove(&self, model_fp: &ModelFingerprint, session_key: &str) {
+        let dir = self.session_dir(model_fp, session_key);
+        if let Err(error) = fs::remove_dir_all(&dir)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            warn!(%error, dir = %dir.display(), "kv-cache: remove failed");
+        }
+    }
+
     /// Best-effort per-model LRU eviction: keep the newest `MAX_SESSIONS_PER_MODEL`
     /// sessions (by modification time), remove the rest.
     fn evict_lru(&self, model_fp: &ModelFingerprint) {
@@ -235,17 +257,37 @@ mod tests {
 
     #[test]
     fn fingerprint_is_deterministic_and_sensitive() {
-        let a = ModelFingerprint::compute("/models/x.gguf", 1_000, 5_000);
-        let a2 = ModelFingerprint::compute("/models/x.gguf", 1_000, 5_000);
+        let a = ModelFingerprint::compute("/models/x.gguf", 1_000, 5_000, 4096, true);
+        let a2 = ModelFingerprint::compute("/models/x.gguf", 1_000, 5_000, 4096, true);
         assert_eq!(a.as_str(), a2.as_str(), "same inputs -> same fingerprint");
 
-        let b = ModelFingerprint::compute("/models/x.gguf", 1_001, 5_000);
+        let b = ModelFingerprint::compute("/models/x.gguf", 1_001, 5_000, 4096, true);
         assert_ne!(a.as_str(), b.as_str(), "n_params changes the fingerprint");
 
-        let c = ModelFingerprint::compute("/models/y.gguf", 1_000, 5_000);
+        let c = ModelFingerprint::compute("/models/y.gguf", 1_000, 5_000, 4096, true);
         assert_ne!(a.as_str(), c.as_str(), "path changes the fingerprint");
 
+        // A snapshot only loads into a context laid out the same way.
+        let d = ModelFingerprint::compute("/models/x.gguf", 1_000, 5_000, 8192, true);
+        assert_ne!(a.as_str(), d.as_str(), "n_ctx changes the fingerprint");
+        let e = ModelFingerprint::compute("/models/x.gguf", 1_000, 5_000, 4096, false);
+        assert_ne!(a.as_str(), e.as_str(), "flash attention changes the fingerprint");
+
         assert!(a.as_str().chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn remove_deletes_the_stored_snapshot() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = KvCacheStore::new(tmp.path().to_path_buf());
+        let fp = ModelFingerprint::compute("/models/x.gguf", 100, 500, 4096, true);
+        store.save(&fp, "agent:k", &snapshot(1, &[1]), "p", None);
+
+        store.remove(&fp, "agent:k");
+
+        assert!(store.load(&fp, "agent:k").is_none(), "a removed snapshot is a miss");
+        // Nothing left to remove is not an error.
+        store.remove(&fp, "agent:k");
     }
 
     #[test]
@@ -259,7 +301,7 @@ mod tests {
     fn save_and_load_round_trip() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = KvCacheStore::new(tmp.path().to_path_buf());
-        let fp = ModelFingerprint::compute("/models/x.gguf", 100, 500);
+        let fp = ModelFingerprint::compute("/models/x.gguf", 100, 500, 4096, true);
 
         assert!(store.load(&fp, "agent:thread-1").is_none(), "no snapshot before save");
 
@@ -283,7 +325,7 @@ mod tests {
     fn different_sessions_are_isolated() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = KvCacheStore::new(tmp.path().to_path_buf());
-        let fp = ModelFingerprint::compute("/models/x.gguf", 100, 500);
+        let fp = ModelFingerprint::compute("/models/x.gguf", 100, 500, 4096, true);
 
         store.save(&fp, "agent:a", &snapshot(1, &[1]), "pa", None);
         store.save(&fp, "agent:b", &snapshot(2, &[2, 2]), "pb", None);
@@ -298,8 +340,8 @@ mod tests {
     fn different_models_are_isolated() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = KvCacheStore::new(tmp.path().to_path_buf());
-        let fp1 = ModelFingerprint::compute("/models/a.gguf", 100, 500);
-        let fp2 = ModelFingerprint::compute("/models/b.gguf", 100, 500);
+        let fp1 = ModelFingerprint::compute("/models/a.gguf", 100, 500, 4096, true);
+        let fp2 = ModelFingerprint::compute("/models/b.gguf", 100, 500, 4096, true);
 
         store.save(&fp1, "agent:x", &snapshot(1, &[1]), "p", None);
         assert!(store.load(&fp2, "agent:x").is_none(), "different model -> miss");
@@ -310,7 +352,7 @@ mod tests {
     fn load_treats_corrupt_sidecar_as_miss() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = KvCacheStore::new(tmp.path().to_path_buf());
-        let fp = ModelFingerprint::compute("/models/x.gguf", 100, 500);
+        let fp = ModelFingerprint::compute("/models/x.gguf", 100, 500, 4096, true);
         let dir = store.session_dir(&fp, "agent:c");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(SNAPSHOT_FILE), b"bytes").unwrap();
@@ -323,7 +365,7 @@ mod tests {
     fn save_overwrites_previous_snapshot() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = KvCacheStore::new(tmp.path().to_path_buf());
-        let fp = ModelFingerprint::compute("/models/x.gguf", 100, 500);
+        let fp = ModelFingerprint::compute("/models/x.gguf", 100, 500, 4096, true);
 
         store.save(&fp, "agent:k", &snapshot(1, &[1]), "p1", None);
         store.save(&fp, "agent:k", &snapshot(9, &[9, 9, 9]), "p2", Some("g"));
@@ -338,7 +380,7 @@ mod tests {
     fn evict_lru_keeps_newest_sessions() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = KvCacheStore::new(tmp.path().to_path_buf());
-        let fp = ModelFingerprint::compute("/models/x.gguf", 100, 500);
+        let fp = ModelFingerprint::compute("/models/x.gguf", 100, 500, 4096, true);
 
         // Write MAX+2 sessions; each save triggers an eviction pass.
         for index in 0..(MAX_SESSIONS_PER_MODEL + 2) {

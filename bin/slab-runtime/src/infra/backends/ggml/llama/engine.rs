@@ -1,9 +1,10 @@
 use crate::infra::backends::ggml;
+use futures::{FutureExt, future::BoxFuture};
 use slab_agent_tracing::record_json_from_context;
 use slab_llama::{
     Llama, LlamaContextParams, LlamaFtype, LlamaInferenceOutput, LlamaLogitBias, LlamaModel,
     LlamaModelParams, LlamaQuantizeParams, LlamaRuntime, LlamaSamplingOptions,
-    LlamaSessionSnapshot, LlamaStopInfo, ThinkingBudget,
+    LlamaSessionSnapshot, LlamaStopInfo, ThinkingBudget, runtime::LlamaRuntimeError,
 };
 use slab_runtime_core::backend::{
     StreamChunk as BaseStreamChunk, StreamHandle as BaseStreamHandle,
@@ -283,6 +284,42 @@ fn plan_session_reuse(
     }
 }
 
+/// Outcome of starting a session from a snapshot.
+enum SnapshotStart {
+    Started(SessionId),
+    /// The context refused the snapshot (typically a reload with a different
+    /// `n_ctx` or attention layout). The next turn would restore the same
+    /// bytes and be refused again.
+    Rejected,
+    Failed(ggml::EngineError),
+}
+
+/// Restore a session from its snapshot, or create it from scratch when the
+/// snapshot does not fit the current context.
+///
+/// A refused snapshot is dropped through `discard_snapshot` and the full prompt
+/// is prefilled into a fresh session, so the thread keeps working instead of
+/// failing on every call. Any other failure (model not loaded, session capacity)
+/// says nothing about the snapshot and is returned unchanged.
+async fn restore_or_create_session<'a>(
+    full_prompt: &str,
+    delta_prompt: String,
+    cached_tokens: u32,
+    discard_snapshot: impl FnOnce(),
+    restore: SnapshotStart,
+    create_session: impl FnOnce() -> BoxFuture<'a, Result<SessionId, ggml::EngineError>>,
+) -> Result<(SessionId, String, u32), ggml::EngineError> {
+    match restore {
+        SnapshotStart::Started(sid) => Ok((sid, delta_prompt, cached_tokens)),
+        SnapshotStart::Rejected => {
+            warn!("kv-cache snapshot does not fit the current context; recreating the session");
+            discard_snapshot();
+            Ok((create_session().await?, full_prompt.to_owned(), 0))
+        }
+        SnapshotStart::Failed(error) => Err(error),
+    }
+}
+
 #[derive(Debug)]
 pub struct GGMLLlamaEngine {
     instance: Arc<Llama>,
@@ -404,6 +441,14 @@ impl GGMLLlamaEngine {
         store.load(&fp, session_key)
     }
 
+    /// Best-effort: delete the on-disk snapshot for `session_key`, used when the
+    /// snapshot turned out to be unloadable.
+    fn discard_disk_session(&self, session_key: &str) {
+        if let Some((store, fp)) = self.disk_cache_handle() {
+            store.remove(&fp, session_key);
+        }
+    }
+
     /// Best-effort: mirror a committed snapshot to disk (fire-and-forget, off the
     /// async hot path). Never fails the turn.
     fn persist_disk_session(
@@ -508,14 +553,23 @@ impl GGMLLlamaEngine {
             ctx_params.n_ubatch = ctx_params.n_ctx;
         }
 
+        let (n_ctx, flash_attn) = (ctx_params.n_ctx, ctx_params.flash_attn);
         let engine = LlamaRuntime::start(num_workers, Arc::clone(&model), ctx_params)
             .map_err(GGMLLlamaEngineError::from)?;
         let loaded_context_length = engine.context_length();
         let context_length = (loaded_context_length > 0).then_some(loaded_context_length);
 
         // Compute the model fingerprint before `model` is moved into the slot —
-        // it keys the on-disk kv-cache.
-        let model_fp = ModelFingerprint::compute(path, model.n_params(), model.model_size());
+        // it keys the on-disk kv-cache. The context size and the attention mode
+        // are part of it: a snapshot only loads into a context laid out the same
+        // way, and `auto` sizing can pick a different size on every load.
+        let model_fp = ModelFingerprint::compute(
+            path,
+            model.n_params(),
+            model.model_size(),
+            n_ctx,
+            flash_attn,
+        );
         if let Ok(mut guard) = self.model_fp.lock() {
             *guard = Some(model_fp);
         }
@@ -813,8 +867,20 @@ impl GGMLLlamaEngine {
                 }
             }
             SessionReusePlan::RestoreSnapshot { snapshot, delta_prompt, cached_tokens } => {
-                match self.create_session_from_snapshot(snapshot, options).await {
-                    Ok(sid) => (Some(sid), delta_prompt, cached_tokens),
+                let restore = self.restore_session(snapshot, options.clone()).await;
+                match restore_or_create_session(
+                    &full_prompt,
+                    delta_prompt,
+                    cached_tokens,
+                    || self.discard_disk_session(&key),
+                    restore,
+                    || self.create_session_with_options(options).boxed(),
+                )
+                .await
+                {
+                    Ok((sid, delta_prompt, cached_tokens)) => {
+                        (Some(sid), delta_prompt, cached_tokens)
+                    }
                     Err(error) => {
                         self.lock_session_bindings()?.remove(&key);
                         return Err(error);
@@ -1444,17 +1510,23 @@ impl GGMLLlamaEngine {
             .map_err(Into::into)
     }
 
-    async fn create_session_from_snapshot(
+    /// Restores a session from `snapshot`. A snapshot the context refuses is
+    /// reported as its own outcome: it is the one failure a caller can recover
+    /// from, and the engine error it is folded into later no longer tells.
+    async fn restore_session(
         &self,
         snapshot: LlamaSessionSnapshot,
         options: LlamaSamplingOptions,
-    ) -> Result<SessionId, ggml::EngineError> {
-        let engine = self.require_engine()?;
-        engine
-            .create_session_from_snapshot(snapshot, options)
-            .await
-            .map_err(GGMLLlamaEngineError::from)
-            .map_err(Into::into)
+    ) -> SnapshotStart {
+        let engine = match self.require_engine() {
+            Ok(engine) => engine,
+            Err(error) => return SnapshotStart::Failed(error),
+        };
+        match engine.create_session_from_snapshot(snapshot, options).await {
+            Ok(sid) => SnapshotStart::Started(sid),
+            Err(LlamaRuntimeError::RestoreState { .. }) => SnapshotStart::Rejected,
+            Err(error) => SnapshotStart::Failed(GGMLLlamaEngineError::Runtime(error).into()),
+        }
     }
 
     async fn snapshot_session(
@@ -1837,18 +1909,91 @@ fn reasoning_event_payload(reasoning: String) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        LlamaDispatchRequest, SESSION_BINDING_BUSY_TTL, SessionBinding, SessionReusePlan,
-        ThinkingDelta, ThinkingStreamState, llama_request_payload, parse_generated_thinking_output,
-        plan_session_reuse,
-    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use futures::FutureExt;
     use slab_llama::LlamaSessionSnapshot;
     use slab_utils::thinking_markers::{ParsedThinkingOutput, parse_thinking_output};
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
+
+    use super::{
+        GGMLLlamaEngineError, LlamaDispatchRequest, SESSION_BINDING_BUSY_TTL, SessionBinding,
+        SessionReusePlan, SnapshotStart, ThinkingDelta, ThinkingStreamState, llama_request_payload,
+        parse_generated_thinking_output, plan_session_reuse, restore_or_create_session,
+    };
+    use crate::infra::backends::ggml;
 
     fn snapshot() -> LlamaSessionSnapshot {
         LlamaSessionSnapshot { worker_id: 1, n_past: 12, state: Arc::from([1_u8, 2, 3, 4]) }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_snapshot_is_discarded_and_the_session_recreated() {
+        let discarded = AtomicBool::new(false);
+
+        let outcome = restore_or_create_session(
+            "hello world!!!",
+            "!!!".to_owned(),
+            12,
+            || discarded.store(true, Ordering::SeqCst),
+            SnapshotStart::Rejected,
+            || async { Ok(7_u64) }.boxed(),
+        )
+        .await
+        .expect("the turn must continue on a fresh session");
+
+        assert_eq!(outcome, (7, "hello world!!!".to_owned(), 0));
+        assert!(discarded.load(Ordering::SeqCst), "the unloadable snapshot must be removed");
+    }
+
+    #[tokio::test]
+    async fn a_restored_snapshot_keeps_its_cached_prefix() {
+        let discarded = AtomicBool::new(false);
+        let created = AtomicBool::new(false);
+
+        let outcome = restore_or_create_session(
+            "hello world!!!",
+            "!!!".to_owned(),
+            12,
+            || discarded.store(true, Ordering::SeqCst),
+            SnapshotStart::Started(5),
+            || {
+                created.store(true, Ordering::SeqCst);
+                async { Ok(9_u64) }.boxed()
+            },
+        )
+        .await
+        .expect("the snapshot loads");
+
+        assert_eq!(outcome, (5, "!!!".to_owned(), 12));
+        assert!(!discarded.load(Ordering::SeqCst));
+        assert!(!created.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_failure_keeps_the_snapshot() {
+        let discarded = AtomicBool::new(false);
+        let not_loaded = ggml::EngineError::from(GGMLLlamaEngineError::ModelNotLoaded);
+
+        let outcome = restore_or_create_session(
+            "hello",
+            "!!!".to_owned(),
+            12,
+            || discarded.store(true, Ordering::SeqCst),
+            SnapshotStart::Failed(not_loaded),
+            || async { Ok(9_u64) }.boxed(),
+        )
+        .await;
+
+        assert!(
+            matches!(outcome, Err(ggml::EngineError::GGMLEngine { .. })),
+            "the failure is passed on: {outcome:?}"
+        );
+        assert!(
+            !discarded.load(Ordering::SeqCst),
+            "a failure unrelated to the snapshot must not drop it"
+        );
     }
 
     #[test]
