@@ -469,7 +469,14 @@ pub struct DenoPluginExecutor {
 impl DenoPluginExecutor {
     /// Creates a new executor bound to the provided runtime host.
     pub fn new(host: Arc<dyn RuntimeHost>) -> Self {
-        let http = reqwest::Client::builder().timeout(FETCH_TIMEOUT).build().unwrap_or_default();
+        let http = reqwest::Client::builder()
+            .timeout(FETCH_TIMEOUT)
+            // authorize_fetch only ever sees the URL the plugin passed in. A
+            // followed redirect would leave the allowlist and could reach the
+            // local API, so redirects are handed back to the plugin as answers.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("reqwest HTTP client for plugin fetch");
         Self { host, http }
     }
 }
@@ -1329,5 +1336,74 @@ mod tests {
             executor.execute(call_request(dir.path(), "plugin.ts", "run")).await.unwrap();
 
         assert_eq!(response.result["status"], json!(200));
+    }
+
+    /// A plugin whose only allowlisted host is `allowlisted` and whose body is `body`.
+    fn allowlisted_for(
+        dir: &std::path::Path,
+        allowlisted: std::net::SocketAddr,
+        body: String,
+    ) -> PluginRuntimeCallRequest {
+        std::fs::write(dir.join("plugin.ts"), format!("export async function run() {{ {body} }}"))
+            .unwrap();
+        let mut request = call_request(dir, "plugin.ts", "run");
+        request.permissions.network = PluginNetworkManifest {
+            mode: slab_types::PluginNetworkMode::Allowlist,
+            allow_hosts: vec![allowlisted.to_string()],
+        };
+        request
+    }
+
+    #[tokio::test]
+    async fn fetch_does_not_follow_redirects() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let redirector = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirector_addr = redirector.local_addr().unwrap();
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let target_hit = Arc::new(AtomicBool::new(false));
+        tokio::spawn({
+            let target_hit = Arc::clone(&target_hit);
+            async move {
+                // A host the plugin never declared: a local API, an intranet address, ...
+                let (mut socket, _) = target.accept().await.unwrap();
+                target_hit.store(true, Ordering::SeqCst);
+                let mut buffer = [0u8; 1024];
+                let _ = socket.read(&mut buffer).await.unwrap();
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nsecret!")
+                    .await
+                    .unwrap();
+            }
+        });
+        tokio::spawn(async move {
+            // The allowlisted host answers with a redirect to it.
+            let (mut socket, _) = redirector.accept().await.unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/v1/models\r\nContent-Length: 0\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let dir = tempdir().unwrap();
+        let request = allowlisted_for(
+            dir.path(),
+            redirector_addr,
+            format!(
+                "const r = await fetch('http://{redirector_addr}'); \
+                 return {{ status: r.status, location: r.headers['location'] ?? null }};"
+            ),
+        );
+        let executor = DenoPluginExecutor::new(Arc::new(TestHost));
+
+        let response = executor.execute(request).await.unwrap();
+
+        assert_eq!(response.result["status"], json!(302));
+        assert_eq!(response.result["location"], json!(format!("http://{target_addr}/v1/models")));
+        assert!(!target_hit.load(Ordering::SeqCst), "the redirect target must never be contacted");
     }
 }
