@@ -29,6 +29,20 @@ json_exp ::= [eE] [+-]? json_digits1
 ws ::= [ \t\n\r]*
 "#;
 
+/// Longest `minItems` / `maxItems` the compiler expands. Array bounds compile
+/// to one rule per item, so an unbounded value means an unbounded rule list
+/// and recursion depth.
+const MAX_ARRAY_ITEMS: usize = 256;
+
+/// Rules one schema may produce. Schemas nest, union and chain `$ref`s, so a
+/// per-array cap alone does not bound the total.
+const MAX_GENERATED_RULES: usize = 2048;
+
+/// `$ref`s a compile may follow in a row. Literal nesting is already capped by
+/// serde_json; a chain of definitions, each pointing at the next, is not, and
+/// every hop costs several stack frames.
+const MAX_REF_CHAIN_DEPTH: usize = 32;
+
 pub(super) fn resolve_effective_gbnf(
     request_gbnf: Option<&str>,
     structured_output: Option<&StructuredOutput>,
@@ -87,6 +101,8 @@ impl<'a> JsonSchemaGbnfCompiler<'a> {
 
     fn compile(&mut self) -> Result<String, AppCoreError> {
         let root_rule = self.compile_schema(self.root_schema)?;
+        // The array compilers add their rules after their last budget check.
+        self.check_rule_budget()?;
         let mut rendered = format!("root ::= ws {root_rule} ws\n");
         for (name, body) in &self.rules {
             rendered.push_str(name);
@@ -99,6 +115,7 @@ impl<'a> JsonSchemaGbnfCompiler<'a> {
     }
 
     fn compile_schema(&mut self, schema: &Value) -> Result<String, AppCoreError> {
+        self.check_rule_budget()?;
         if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
             return self.compile_ref(reference);
         }
@@ -142,6 +159,11 @@ impl<'a> JsonSchemaGbnfCompiler<'a> {
         if self.ref_stack.iter().any(|value| value == reference) {
             return Err(AppCoreError::BadRequest(format!(
                 "local structured output does not support recursive JSON Schema $ref '{reference}'"
+            )));
+        }
+        if self.ref_stack.len() >= MAX_REF_CHAIN_DEPTH {
+            return Err(AppCoreError::BadRequest(format!(
+                "local structured output does not support JSON Schema $ref chains deeper than {MAX_REF_CHAIN_DEPTH}"
             )));
         }
 
@@ -357,7 +379,7 @@ impl<'a> JsonSchemaGbnfCompiler<'a> {
             });
         }
 
-        let members_rule = self.compile_object_members(&fields, 0, false)?;
+        let members_rule = self.compile_object_members(&fields)?;
         Ok(self.add_rule("object", format!("\"{{\" ws {} ws \"}}\"", members_rule)))
     }
 
@@ -375,30 +397,35 @@ impl<'a> JsonSchemaGbnfCompiler<'a> {
         ))
     }
 
-    fn compile_object_members(
-        &mut self,
-        fields: &[ObjectField],
-        index: usize,
-        emitted_any: bool,
-    ) -> Result<String, AppCoreError> {
-        if index >= fields.len() {
+    /// Object members as an "ordered optional" chain: a member can only be
+    /// followed by later members, so each field costs a constant number of
+    /// rules. Branching on skip/include per field instead made the rule count
+    /// grow with 2^fields, required fields included.
+    fn compile_object_members(&mut self, fields: &[ObjectField]) -> Result<String, AppCoreError> {
+        // Built back to front. `later` is the rule for "at least one of the
+        // fields after the current one", `None` while on the last field.
+        let mut later = None;
+        for field in fields.iter().rev() {
+            let present = match &later {
+                None => field.pair_rule.clone(),
+                Some(later) => {
+                    // After this field: nothing, or a comma and a later field.
+                    let rest = self.add_rule("object_rest", format!("\"\" | \",\" ws {later}"));
+                    let mut present = format!("{} ws {rest}", field.pair_rule);
+                    if !field.required {
+                        present.push_str(&format!(" | {later}"));
+                    }
+                    present
+                }
+            };
+            later = Some(self.add_rule("object_members", present));
+        }
+        let Some(members) = later else {
             return Ok(self.empty_rule());
-        }
-
-        let field = &fields[index];
-        let next_skip = self.compile_object_members(fields, index + 1, emitted_any)?;
-        let next_include = self.compile_object_members(fields, index + 1, true)?;
-        let include = if emitted_any {
-            format!("\",\" ws {} ws {}", field.pair_rule, next_include)
-        } else {
-            format!("{} ws {}", field.pair_rule, next_include)
         };
-
-        if field.required {
-            Ok(self.add_rule("object_members", include))
-        } else {
-            Ok(self.add_rule("object_members", format!("{next_skip} | {include}")))
-        }
+        // An empty object is only valid when no field is required.
+        let all_optional = fields.iter().all(|field| !field.required);
+        Ok(if all_optional { format!("({members})?") } else { members })
     }
 
     fn compile_json_array_type(
@@ -438,8 +465,21 @@ impl<'a> JsonSchemaGbnfCompiler<'a> {
                     .into(),
             ));
         }
+        if min_items > MAX_ARRAY_ITEMS
+            || max_items.is_some_and(|max_items| max_items > MAX_ARRAY_ITEMS)
+        {
+            return Err(AppCoreError::BadRequest(format!(
+                "local structured output supports minItems and maxItems up to {MAX_ARRAY_ITEMS}"
+            )));
+        }
 
         if let Some(prefix_items) = schema.get("prefixItems").and_then(Value::as_array) {
+            // Compiled by one recursion level per item: bounded like the length bounds.
+            if prefix_items.len() > MAX_ARRAY_ITEMS {
+                return Err(AppCoreError::BadRequest(format!(
+                    "local structured output supports up to {MAX_ARRAY_ITEMS} prefixItems"
+                )));
+            }
             let prefix_rules = prefix_items
                 .iter()
                 .map(|item| self.compile_schema(item))
@@ -487,6 +527,7 @@ impl<'a> JsonSchemaGbnfCompiler<'a> {
         min_items: usize,
         max_items: Option<usize>,
     ) -> Result<String, AppCoreError> {
+        self.check_rule_budget()?;
         if max_items.is_some_and(|max_items| index >= max_items) {
             if index < min_items {
                 return Err(AppCoreError::BadRequest(
@@ -622,6 +663,17 @@ impl<'a> JsonSchemaGbnfCompiler<'a> {
         Ok(self.add_rule("array_items", include))
     }
 
+    /// Keeps a compile bounded. Checked wherever the compiler recurses: every
+    /// level of nesting, union, array item or `$ref` adds rules.
+    fn check_rule_budget(&self) -> Result<(), AppCoreError> {
+        if self.rules.len() > MAX_GENERATED_RULES {
+            return Err(AppCoreError::BadRequest(format!(
+                "local structured output schema compiles to more than {MAX_GENERATED_RULES} grammar rules"
+            )));
+        }
+        Ok(())
+    }
+
     fn add_rule(&mut self, prefix: &str, body: String) -> String {
         let rule_name = format!("{prefix}_{}", self.next_rule_id);
         self.next_rule_id += 1;
@@ -699,9 +751,37 @@ fn unsupported_schema_keyword(keyword: &str) -> AppCoreError {
 
 #[cfg(test)]
 mod tests {
-    use super::{compile_structured_output_to_gbnf, resolve_effective_gbnf};
+    use super::{
+        MAX_ARRAY_ITEMS, MAX_REF_CHAIN_DEPTH, compile_structured_output_to_gbnf,
+        resolve_effective_gbnf,
+    };
     use crate::domain::models::{StructuredOutput, StructuredOutputJsonSchema};
-    use serde_json::json;
+    use crate::error::AppCoreError;
+    use serde_json::{Map, json};
+
+    fn compile_strict(schema: serde_json::Value) -> Result<String, AppCoreError> {
+        compile_structured_output_to_gbnf(&StructuredOutput::JsonSchema(
+            StructuredOutputJsonSchema::new(None, None, Some(true), schema),
+        ))
+    }
+
+    fn is_bad_request(result: &Result<String, AppCoreError>) -> bool {
+        matches!(result, Err(AppCoreError::BadRequest(_)))
+    }
+
+    fn ref_chain(hops: usize) -> serde_json::Value {
+        // `#/$defs/step0` → … → `#/$defs/step{hops}`: distinct references, so the
+        // recursive-`$ref` check never fires, each one hopping to the next.
+        let mut steps = Map::new();
+        for index in 0..hops {
+            steps.insert(
+                format!("step{index}"),
+                json!({ "$ref": format!("#/$defs/step{}", index + 1) }),
+            );
+        }
+        steps.insert(format!("step{hops}"), json!({ "type": "string" }));
+        json!({ "$ref": "#/$defs/step0", "$defs": steps })
+    }
 
     #[test]
     fn request_gbnf_wins_over_structured_output_and_defaults() {
@@ -737,5 +817,127 @@ mod tests {
         .expect("gbnf");
 
         assert!(rendered.contains("\\\"ok\\\""));
+    }
+
+    #[test]
+    fn array_length_bounds_far_above_the_limit_are_rejected() {
+        assert!(is_bad_request(&compile_strict(json!({
+            "type": "array", "items": true, "maxItems": 1_000_000
+        }))));
+        assert!(is_bad_request(&compile_strict(json!({
+            "type": "array", "items": true, "minItems": 1_000_000
+        }))));
+    }
+
+    #[test]
+    fn wide_optional_objects_compile_to_a_linear_number_of_rules() {
+        let mut properties = Map::new();
+        for index in 0..18 {
+            properties.insert(format!("field{index}"), json!({ "type": "string" }));
+        }
+
+        let rendered = compile_strict(json!({
+            "type": "object", "properties": properties, "required": ["field0"]
+        }))
+        .expect("a wide object is a valid schema");
+
+        // `root` plus the 18 base rules; each field costs a value rule, its
+        // pair, its rest and its members rule; the object itself costs two.
+        let rules = rendered.lines().filter(|line| line.contains("::=")).count();
+        assert!(rules <= 19 + 18 * 4 + 2, "{rules} rules for 18 fields");
+    }
+
+    #[test]
+    fn total_rules_are_bounded_by_a_budget() {
+        // Eleven nested arrays of 100 items: each one is small, together they
+        // need more rules than the budget allows.
+        let mut schema = json!(true);
+        for _ in 0..11 {
+            schema = json!({ "type": "array", "items": schema, "maxItems": 100 });
+        }
+
+        assert!(is_bad_request(&compile_strict(schema)));
+    }
+
+    #[test]
+    fn ref_chains_are_bounded_in_depth() {
+        assert!(is_bad_request(&compile_strict(ref_chain(20_000))));
+        assert!(compile_strict(ref_chain(MAX_REF_CHAIN_DEPTH - 1)).is_ok());
+        assert!(is_bad_request(&compile_strict(ref_chain(MAX_REF_CHAIN_DEPTH))));
+    }
+
+    #[test]
+    fn array_length_bounds_at_the_cap_still_compile() {
+        assert!(
+            compile_strict(json!({
+                "type": "array", "items": true, "maxItems": MAX_ARRAY_ITEMS
+            }))
+            .is_ok()
+        );
+        assert!(is_bad_request(&compile_strict(json!({
+            "type": "array", "items": true, "maxItems": MAX_ARRAY_ITEMS + 1
+        }))));
+        assert!(is_bad_request(&compile_strict(json!({
+            "type": "array", "items": true, "minItems": MAX_ARRAY_ITEMS + 1
+        }))));
+    }
+
+    #[test]
+    fn the_deepest_allowed_schemas_compile_within_a_worker_thread_stack() {
+        // tokio gives a request a 2 MiB stack. The deepest schemas the caps
+        // still accept are compiled on a thread with exactly that stack, to
+        // prove the caps keep the recursion well inside it.
+        let deepest = Vec::from([
+            (
+                "maxItems at the cap",
+                json!({ "type": "array", "items": true, "maxItems": MAX_ARRAY_ITEMS }),
+            ),
+            (
+                "prefixItems at the cap",
+                json!({ "type": "array", "prefixItems": vec![json!(true); MAX_ARRAY_ITEMS] }),
+            ),
+            ("ref chain at the cap", ref_chain(MAX_REF_CHAIN_DEPTH - 1)),
+        ]);
+
+        for (label, schema) in deepest {
+            let outcome = std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(|| compile_strict(schema))
+                .expect("spawn compile thread")
+                .join();
+            let outcome = outcome.unwrap_or_else(|_| panic!("{label} overflowed the stack"));
+            if let Err(error) = outcome {
+                panic!("{label} must compile: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn optional_object_fields_form_an_ordered_chain() {
+        let rendered = compile_strict(json!({
+            "type": "object",
+            "properties": { "a": true, "b": true },
+            "required": ["a"]
+        }))
+        .expect("object schema");
+
+        // `a`, then optionally `, b`. `{}` is not offered because `a` is required.
+        assert!(rendered.contains("object_5 ::= \"{\" ws object_members_4 ws \"}\""));
+        assert!(rendered.contains("object_members_4 ::= object_field_0 ws object_rest_3"));
+        assert!(rendered.contains("object_rest_3 ::= \"\" | \",\" ws object_members_2"));
+        assert!(rendered.contains("object_members_2 ::= object_field_1\n"));
+
+        let all_optional = compile_strict(json!({
+            "type": "object",
+            "properties": { "a": true, "b": true }
+        }))
+        .expect("object schema");
+
+        assert!(all_optional.contains("object_5 ::= \"{\" ws (object_members_4)? ws \"}\""));
+        assert!(
+            all_optional.contains(
+                "object_members_4 ::= object_field_0 ws object_rest_3 | object_members_2"
+            )
+        );
     }
 }
