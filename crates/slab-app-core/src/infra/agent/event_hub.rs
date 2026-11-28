@@ -9,7 +9,9 @@
 //! - One replaying event channel per thread, stored in a [`DashMap`]. Calling
 //!   `subscribe_event_msgs()` returns recent events plus a live receiver. The
 //!   channel carries slab-agent's harness protocol [`EventMsg`] (turn lifecycle
-//!   / text / reasoning / tool items).
+//!   / text / reasoning / tool items). A channel is kept for a grace period
+//!   after its thread went idle so that a reconnecting client can still
+//!   replay the tail; once that has passed and nobody listens, it is dropped.
 //! - Pending approvals are stored as `oneshot::Sender<ApprovalDecision>` keyed
 //!   by `"approval:<call_id>"` (the entry carries the owning thread id for
 //!   cross-thread refusal and teardown clearing). The approve handler must
@@ -23,6 +25,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::Duration;
 
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -32,9 +35,16 @@ use slab_agent::{
     protocol::EventMsg,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 const CHANNEL_CAPACITY: usize = 256;
+
+/// How long a thread's channel outlives its last activity before it is dropped
+/// with its replay history, provided nobody is subscribed by then. Every
+/// subagent is a thread of its own, so without this the hub keeps one history
+/// per thread for the life of the process.
+const IDLE_CHANNEL_GRACE: Duration = Duration::from_secs(600);
 
 /// Accumulation caps for the live catch-up snapshot: per-item text and patch
 /// depth. Past the cap the snapshot stops growing (the completed item carries
@@ -162,6 +172,10 @@ struct EventChannelState {
     live_items: HashMap<String, LiveItemAccumulation>,
     /// Turn id of the most recent delta/turn-start seen, for the snapshot.
     last_turn_id: Option<String>,
+    /// When the thread last went idle (a turn ended or its status left the
+    /// running states). `None` while a turn may be in progress, and until the
+    /// channel has seen any lifecycle event at all.
+    idle_since: Option<Instant>,
 }
 
 /// Which stream an item's accumulated text belongs to.
@@ -241,14 +255,24 @@ fn accumulate_live(state: &mut EventChannelState, msg: &EventMsg) {
         EventMsg::TurnStarted(p) => {
             state.live_items.clear();
             state.last_turn_id = Some(p.turn.id.clone());
+            state.idle_since = None;
         }
         // Terminal events close every in-flight item (interrupted items get
         // no ItemCompleted of their own).
         EventMsg::TurnCompleted(_) | EventMsg::TurnAborted(_) => {
             state.live_items.clear();
+            state.idle_since = Some(Instant::now());
+        }
+        EventMsg::ThreadStatusChanged(p) => {
+            state.idle_since = (!is_thread_active(&p.status)).then(Instant::now);
         }
         _ => {}
     }
+}
+
+/// Thread statuses during which more events may still arrive.
+fn is_thread_active(status: &str) -> bool {
+    matches!(status, "pending" | "running" | "interrupting")
 }
 
 fn accumulate_text(
@@ -327,6 +351,15 @@ impl EventChannel {
         state.msg_history.push(envelope.clone());
         let _ = self.msg_sender.send(envelope);
     }
+
+    /// Whether the thread has been idle past [`IDLE_CHANNEL_GRACE`] and nobody
+    /// is subscribed any more.
+    fn is_reclaimable(&self) -> bool {
+        let idle_since =
+            self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).idle_since;
+        self.msg_sender.receiver_count() == 0
+            && idle_since.is_some_and(|since| since.elapsed() >= IDLE_CHANNEL_GRACE)
+    }
 }
 
 impl AgentEventHub {
@@ -339,7 +372,7 @@ impl AgentEventHub {
     /// Creates the channel on first call. The returned subscription includes
     /// recent events emitted before the subscription and all later live events.
     pub fn subscribe_event_msgs(&self, thread_id: &str) -> AgentEventMsgSubscription {
-        self.channel(thread_id).subscribe_msgs_since(None)
+        self.subscribe(thread_id, None)
     }
 
     /// [`Self::subscribe_event_msgs`] with a watermark: only events with an
@@ -351,7 +384,25 @@ impl AgentEventHub {
         thread_id: &str,
         since: u64,
     ) -> AgentEventMsgSubscription {
-        self.channel(thread_id).subscribe_msgs_since(Some(since))
+        self.subscribe(thread_id, Some(since))
+    }
+
+    /// Registers a receiver on the thread's channel and makes sure it is the
+    /// channel events are still routed to: an idle channel may be reclaimed
+    /// concurrently, in which case the subscription is taken out on its
+    /// replacement instead.
+    fn subscribe(&self, thread_id: &str, since: Option<u64>) -> AgentEventMsgSubscription {
+        loop {
+            let channel = self.channel(thread_id);
+            let subscription = channel.subscribe_msgs_since(since);
+            if self
+                .channels
+                .get(thread_id)
+                .is_some_and(|current| Arc::ptr_eq(&current.state, &channel.state))
+            {
+                return subscription;
+            }
+        }
     }
 
     /// Live catch-up snapshot for a RUNNING thread: the accumulated output of
@@ -359,7 +410,9 @@ impl AgentEventHub {
     /// when the thread has no open items (idle or terminal). The public
     /// surface is `HarnessService::live_state` (wire type + watermark).
     pub(crate) fn live_snapshot(&self, thread_id: &str) -> Option<ThreadLiveSnapshot> {
-        self.channel(thread_id).live_snapshot()
+        // A thread that has no channel has nothing in flight; polling an idle
+        // thread must not allocate one.
+        self.channels.get(thread_id).and_then(|channel| channel.live_snapshot())
     }
 
     /// Send an approval decision for a pending tool call.
@@ -636,7 +689,28 @@ impl AgentEventHub {
     }
 
     fn channel(&self, thread_id: &str) -> EventChannel {
-        self.channels.entry(thread_id.to_owned()).or_insert_with(EventChannel::new).clone()
+        let mut created = false;
+        let channel = self
+            .channels
+            .entry(thread_id.to_owned())
+            .or_insert_with(|| {
+                created = true;
+                EventChannel::new()
+            })
+            .clone();
+        // Every thread that shows up is a chance to drop what finished ones
+        // left behind: nothing else revisits a thread that is done.
+        if created {
+            self.reclaim_idle_channels();
+        }
+        channel
+    }
+
+    /// Removes the channels of threads that have been idle for longer than
+    /// [`IDLE_CHANNEL_GRACE`] with no subscriber left, together with their
+    /// replay history.
+    fn reclaim_idle_channels(&self) {
+        self.channels.retain(|_, channel| !channel.is_reclaimable());
     }
 }
 
@@ -1482,6 +1556,15 @@ mod tests {
         hub.broadcast_msg("child-new", turn_ended("child-new"));
 
         assert_eq!(hub.channels.len(), 1, "only the thread that just arrived keeps a channel");
+
+        // A reclaimed thread simply gets a new channel when it comes back.
+        let mut revived = hub.subscribe_event_msgs("child-0");
+        hub.broadcast_msg("child-0", text_delta("child-0", "1", "a1", "again"));
+        let envelope = revived.receiver.recv().await.expect("the revived thread");
+        assert!(
+            matches!(envelope.msg, EventMsg::AgentMessageDelta(ref params) if params.delta == "again"),
+            "events after the thread returns reach its new subscription"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1496,11 +1579,19 @@ mod tests {
 
         // The listener stays attached to the channel later events are routed to.
         hub.broadcast_msg("thread-1", text_delta("thread-1", "1", "a2", "next turn"));
-        let envelope = subscription.receiver.recv().await.expect("still attached");
-        assert!(matches!(
-            envelope.msg,
-            EventMsg::AgentMessageDelta(params) if params.delta == "next turn"
-        ));
+        // The subscription predates the `TurnCompleted`, which arrives first.
+        let mut saw_next_turn = false;
+        for _ in 0..4 {
+            let envelope = subscription.receiver.recv().await.expect("still attached");
+            if matches!(
+                envelope.msg,
+                EventMsg::AgentMessageDelta(ref params) if params.delta == "next turn"
+            ) {
+                saw_next_turn = true;
+                break;
+            }
+        }
+        assert!(saw_next_turn, "the event after the sweep must reach the listener");
     }
 
     #[tokio::test(start_paused = true)]
