@@ -1448,4 +1448,66 @@ mod tests {
             &serde_json::json!({"status": "answered", "selected": []})
         ));
     }
+
+    fn turn_ended(thread: &str) -> EventMsg {
+        EventMsg::TurnCompleted(slab_agent::protocol::TurnCompletedParams {
+            thread_id: thread.to_owned(),
+            turn: Turn::default(),
+            usage: None,
+            reason: None,
+        })
+    }
+
+    // A finished thread nobody listens to must not keep its replay history
+    // forever: every subagent is a new thread, so a long session would grow
+    // without bound.
+    #[tokio::test(start_paused = true)]
+    async fn idle_channels_without_listeners_are_reclaimed() {
+        let hub = AgentEventHub::new();
+        for index in 0..32 {
+            let thread = format!("child-{index}");
+            // A relay subscribes, the child runs and finishes, the relay goes away.
+            let relay = hub.subscribe_event_msgs(&thread);
+            hub.broadcast_msg(&thread, text_delta(&thread, "0", "a1", "output"));
+            hub.broadcast_msg(&thread, turn_ended(&thread));
+            drop(relay);
+        }
+
+        // A thread that only just finished may still be resumed.
+        hub.broadcast_msg("child-late", turn_ended("child-late"));
+        assert_eq!(hub.channels.len(), 33);
+
+        tokio::time::advance(std::time::Duration::from_secs(600)).await;
+        // The next thread that shows up sweeps the expired ones.
+        hub.broadcast_msg("child-new", turn_ended("child-new"));
+
+        assert_eq!(hub.channels.len(), 1, "only the thread that just arrived keeps a channel");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_channel_with_a_live_listener_is_never_reclaimed() {
+        let hub = AgentEventHub::new();
+        let mut subscription = hub.subscribe_event_msgs("thread-1");
+        hub.broadcast_msg("thread-1", turn_ended("thread-1"));
+
+        tokio::time::advance(std::time::Duration::from_secs(600)).await;
+        hub.broadcast_msg("thread-2", turn_ended("thread-2"));
+        assert!(hub.channels.contains_key("thread-1"));
+
+        // The listener stays attached to the channel later events are routed to.
+        hub.broadcast_msg("thread-1", text_delta("thread-1", "1", "a2", "next turn"));
+        let envelope = subscription.receiver.recv().await.expect("still attached");
+        assert!(matches!(
+            envelope.msg,
+            EventMsg::AgentMessageDelta(params) if params.delta == "next turn"
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_snapshot_of_an_unknown_thread_does_not_allocate_a_channel() {
+        let hub = AgentEventHub::new();
+
+        assert!(hub.live_snapshot("never-seen").is_none());
+        assert!(hub.channels.is_empty());
+    }
 }
