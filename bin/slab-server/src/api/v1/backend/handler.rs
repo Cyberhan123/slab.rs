@@ -2,10 +2,9 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::routing::get;
-use axum::{Json, Router, middleware};
+use axum::{Json, Router};
 use utoipa::OpenApi;
 
-use crate::api::middleware::auth;
 use crate::api::v1::backend::schema::{
     BackendListResponse, BackendStatusResponse, BackendTypeQuery,
 };
@@ -25,7 +24,6 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/backends", get(list_backends))
         .route("/backends/status", get(backend_status))
-        .route_layer(middleware::from_fn_with_state(state.clone(), auth::auth_middleware))
         .with_state(state)
 }
 

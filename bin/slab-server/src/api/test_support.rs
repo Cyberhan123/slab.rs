@@ -240,6 +240,28 @@ pub(crate) fn get_request(uri: &str, headers: &[(&str, &str)]) -> Request<Body> 
     builder.body(Body::empty()).expect("GET request")
 }
 
+/// A request for `uri` in `method`, with an empty JSON body when the method
+/// takes one and the admin token as a Bearer header when `token` is given.
+pub(crate) fn json_request(method: Method, uri: &str, token: Option<&str>) -> Request<Body> {
+    let with_body = !(method == Method::GET || method == Method::HEAD || method == Method::OPTIONS);
+    let mut builder =
+        Request::builder().method(method).uri(uri).header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let body = if with_body { Body::from("{}") } else { Body::empty() };
+    builder.body(body).expect("request")
+}
+
+/// A gateway test server that requires the admin token `secret-token`.
+pub(crate) async fn token_protected_server() -> TestServer {
+    TestServer::new_with(TestServerOptions {
+        admin_api_token: Some("secret-token".to_owned()),
+        ..TestServerOptions::default()
+    })
+    .await
+}
+
 /// A WebSocket handshake for `uri`, carrying `extra` on top of the upgrade headers.
 pub(crate) fn websocket_upgrade(uri: &str, extra: &[(&str, &str)]) -> Request<Body> {
     const UPGRADE: &[(&str, &str)] = &[
@@ -257,6 +279,54 @@ pub(crate) fn websocket_upgrade(uri: &str, extra: &[(&str, &str)]) -> Request<Bo
 /// handler does nothing before the upgrade.
 pub(crate) const HARNESS_ROUTE: &str = "/v1/agents/harness";
 pub(crate) const HEALTH_ROUTE: &str = "/health";
+pub(crate) const SETUP_STATUS_ROUTE: &str = "/v1/setup/status";
+/// The admin token `token_protected_server` requires.
+pub(crate) const TEST_ADMIN_TOKEN: &str = "secret-token";
+
+/// Every operation under `/v1`: those the OpenAPI document lists, with path
+/// parameters replaced by `x`, plus the WebSocket routes the document leaves out.
+pub(crate) fn v1_operations() -> Vec<(Method, String)> {
+    let docs = crate::api::doc::get_docs();
+    let mut operations = Vec::new();
+    for (path, item) in &docs.paths.paths {
+        if !path.starts_with("/v1/") {
+            continue;
+        }
+        for (method, operation) in [
+            (Method::GET, &item.get),
+            (Method::PUT, &item.put),
+            (Method::POST, &item.post),
+            (Method::DELETE, &item.delete),
+            (Method::PATCH, &item.patch),
+        ] {
+            if operation.is_some() {
+                operations.push((method.clone(), with_dummy_path_parameters(path)));
+            }
+        }
+    }
+    for path in ["/v1/workspace/terminal", "/v1/workspace/lsp/{language}"] {
+        operations.push((Method::GET, with_dummy_path_parameters(path)));
+    }
+    operations
+}
+
+/// `{parameter}` segments replaced by `x`.
+fn with_dummy_path_parameters(path: &str) -> String {
+    let mut concrete = String::with_capacity(path.len());
+    let mut in_parameter = false;
+    for character in path.chars() {
+        match character {
+            '{' => {
+                in_parameter = true;
+                concrete.push('x');
+            }
+            '}' => in_parameter = false,
+            _ if !in_parameter => concrete.push(character),
+            _ => {}
+        }
+    }
+    concrete
+}
 
 /// What a WebSocket handshake the gateway lets through answers when the router
 /// is driven through `oneshot`: there is no hyper, so axum's `WebSocketUpgrade`

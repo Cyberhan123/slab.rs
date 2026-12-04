@@ -39,10 +39,16 @@ carries the desktop app's WebSockets.
 
 ## Admin token
 
-Clients present `server.admin.token` as `Authorization: Bearer <token>`. A
-browser cannot put a header on a WebSocket handshake, so on a WebSocket the
-Slab apps instead offer two subprotocols — `slab` and `slab.auth.<token>`, the
-token as unpadded base64url — and the gateway answers `101` with
+With `server.admin.token` set, every route under `/v1` demands the token. The
+gate is one layer on the whole tree (`api/mod.rs::build`), so a route added
+later is behind it by default; the only way out is `auth::TOKENLESS_ROUTES`,
+which names `/v1/setup/status` — the one call a client makes before it has
+the token. `/health` sits outside `/v1` and is never gated.
+
+Clients present the token as `Authorization: Bearer <token>`. A browser
+cannot put a header on a WebSocket handshake, so on a WebSocket the Slab apps
+instead offer two subprotocols — `slab` and `slab.auth.<token>`, the token as
+unpadded base64url — and the gateway answers `101` with
 `Sec-WebSocket-Protocol: slab` (see `api/middleware/auth.rs`). The token never
 goes into the URL, which the trace middleware logs.
 

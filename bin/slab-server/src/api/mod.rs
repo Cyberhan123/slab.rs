@@ -14,7 +14,7 @@ pub(crate) mod middleware;
 pub(crate) mod test_support;
 pub(crate) mod v1;
 pub mod validation;
-use crate::api::middleware::{cors, origin, trace};
+use crate::api::middleware::{auth, cors, origin, trace};
 use axum::{Router, middleware as axum_middleware};
 use slab_app_core::context::AppState;
 use std::sync::Arc;
@@ -24,7 +24,11 @@ use utoipa_swagger_ui::SwaggerUi;
 
 /// Build the HTTP gateway router used by supervisor mode.
 pub fn build(state: Arc<AppState>) -> Router {
-    let api_router = Router::new().merge(health::router()).nest("/v1", v1::router(state.clone()));
+    // One token gate for the whole `/v1` tree: a route added below is behind
+    // it by default and has to be listed in `auth::TOKENLESS_ROUTES` to opt out.
+    let v1 = v1::router(state.clone())
+        .layer(axum_middleware::from_fn_with_state(state.clone(), auth::auth_middleware));
+    let api_router = Router::new().merge(health::router()).nest("/v1", v1);
 
     let mut app = Router::new().merge(api_router);
     let api_doc = doc::get_docs();
@@ -45,16 +49,27 @@ pub fn build(state: Arc<AppState>) -> Router {
 #[cfg(test)]
 mod tests {
     use axum::http::StatusCode;
+    use tokio::time::{Duration, timeout};
 
     use crate::api::test_support::{
-        HARNESS_ROUTE, HEALTH_ROUTE, REACHED_WEBSOCKET_EXTRACTOR, TestServer, TestServerOptions,
-        get_request, websocket_upgrade,
+        HARNESS_ROUTE, HEALTH_ROUTE, REACHED_WEBSOCKET_EXTRACTOR, SETUP_STATUS_ROUTE,
+        TEST_ADMIN_TOKEN, TestServer, TestServerOptions, get_request, json_request,
+        token_protected_server, v1_operations, websocket_upgrade,
     };
 
     async fn harness_upgrade_status(server: &TestServer, origin: Option<&str>) -> StatusCode {
         let headers: Vec<(&str, &str)> =
             origin.map(|origin| vec![("origin", origin)]).unwrap_or_default();
         server.status_of(websocket_upgrade(HARNESS_ROUTE, &headers)).await
+    }
+
+    /// Status of one request, `None` when it gets no answer in time, so a
+    /// route that never answers fails the test instead of hanging it.
+    async fn bounded_status_of(
+        server: &TestServer,
+        request: axum::extract::Request,
+    ) -> Option<StatusCode> {
+        timeout(Duration::from_secs(10), server.status_of(request)).await.ok()
     }
 
     #[tokio::test]
@@ -131,6 +146,75 @@ mod tests {
         for host in hosts {
             let request = get_request(HEALTH_ROUTE, &[("host", host)]);
             assert_eq!(server.status_of(request).await, StatusCode::OK, "host {host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn with_a_token_configured_every_v1_route_demands_it_but_setup_status() {
+        let server = token_protected_server().await;
+
+        let operations = v1_operations();
+        assert!(operations.len() > 50, "only {} operations found", operations.len());
+
+        let mut answered_without_token = Vec::new();
+        for (method, uri) in operations.iter().filter(|(_, uri)| uri != SETUP_STATUS_ROUTE) {
+            let status = bounded_status_of(&server, json_request(method.clone(), uri, None)).await;
+            if status != Some(StatusCode::UNAUTHORIZED) {
+                answered_without_token.push(format!(
+                    "{method} {uri} -> {}",
+                    status.map_or("no answer".to_owned(), |status| status.to_string())
+                ));
+            }
+        }
+
+        assert!(
+            answered_without_token.is_empty(),
+            "routes that answer without the token:\n{}",
+            answered_without_token.join("\n")
+        );
+
+        // The one route a client needs before it can be authorized at all.
+        let status = bounded_status_of(&server, get_request(SETUP_STATUS_ROUTE, &[])).await;
+        assert_eq!(status, Some(StatusCode::OK));
+    }
+
+    #[tokio::test]
+    async fn the_token_opens_the_routes_that_used_to_be_open() {
+        let server = token_protected_server().await;
+        let bearer = format!("Bearer {TEST_ADMIN_TOKEN}");
+
+        for uri in [
+            "/v1/models",
+            "/v1/plugins",
+            "/v1/sessions",
+            "/v1/system/diagnostics",
+            "/v1/backends/status",
+        ] {
+            let request = get_request(uri, &[("authorization", bearer.as_str())]);
+            let status = bounded_status_of(&server, request).await;
+            assert_ne!(status, Some(StatusCode::UNAUTHORIZED), "{uri}");
+            assert_ne!(status, Some(StatusCode::NOT_FOUND), "{uri} is not a route");
+        }
+
+        for uri in ["/v1/workspace/terminal", "/v1/workspace/lsp/typescript", "/v1/plugins/rpc"] {
+            let request = websocket_upgrade(uri, &[("authorization", bearer.as_str())]);
+            let status = bounded_status_of(&server, request).await;
+            assert_eq!(status, Some(REACHED_WEBSOCKET_EXTRACTOR), "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_token_configured_the_v1_tree_stays_open_on_loopback() {
+        let server = TestServer::new().await;
+
+        // Routes from the groups that used to be gated and from those that
+        // were not, on the tokenless loopback server the desktop and the smoke
+        // suite run against.
+        for uri in
+            ["/v1/settings", "/v1/backends/status", "/v1/models", "/v1/plugins", SETUP_STATUS_ROUTE]
+        {
+            let status = server.status_of(get_request(uri, &[])).await;
+            assert_ne!(status, StatusCode::UNAUTHORIZED, "{uri}");
         }
     }
 }

@@ -1183,7 +1183,7 @@
   "server.modelConfig.sections.source.label": "来源 / 产物",
   "server.modelConfig.sections.summary.description": "",
   "server.modelConfig.sections.summary.label": "摘要",
-  "server.settings.properties.description.adminToken": "管理端点要求的可选 Bearer token。",
+  "server.settings.properties.description.adminToken": "每个 /v1 请求都要出示的 Bearer token。请在每个客户端里填入同一个值。绑定到 loopback 以外的地址时必须设置。",
   "server.settings.properties.description.agentDebugTrace": "启用 Agent 诊断：写入完整的逐会话 Agent trace 文件，并按根线程生成 trace bundle（位于 logs/agent_trace/）。与 telemetry.enabled 相互独立。",
   "server.settings.properties.description.agentMemories": "启用内置 Agent 记忆指令和整理流水线。",
   "server.settings.properties.description.agentMemoryModel": "Agent 记忆流水线使用的可选模型覆盖项。",

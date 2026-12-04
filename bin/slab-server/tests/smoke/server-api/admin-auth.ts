@@ -43,6 +43,29 @@ export function registerAdminAuthSmoke(): void {
       expect(Array.isArray(authorized.body.sections)).toBe(true);
     });
 
+    it.skipIf(Boolean(externalBaseUrl))("gates the routes that used to be open, setup status and health excepted", async () => {
+      // Model deletion, plugin install, session history and inference used to
+      // answer anyone while a token was configured.
+      const refused = await Promise.all(
+        ["/v1/models", "/v1/plugins", "/v1/sessions", "/v1/chat/completions"].map((path) =>
+          server!.request(path)
+        )
+      );
+      expect(refused.map((response) => response.status)).toEqual([401, 401, 401, 401]);
+
+      const models = await expectJson<unknown[]>(server!, "/v1/models", {
+        headers: { Authorization: `Bearer ${ADMIN_TOKEN}` }
+      });
+      expect(models.response.status).toBe(200);
+
+      // The two routes a client needs before it holds the token.
+      const [setupStatus, health] = await Promise.all([
+        server!.request("/v1/setup/status"),
+        server!.request("/health")
+      ]);
+      expect([setupStatus.status, health.status]).toEqual([200, 200]);
+    });
+
     it.skipIf(Boolean(externalBaseUrl))("accepts the admin token as a WebSocket subprotocol", async () => {
       // Browsers cannot put a header on a WebSocket handshake: this is how the
       // desktop, web and mobile apps present the token.

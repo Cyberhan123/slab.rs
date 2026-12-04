@@ -1183,7 +1183,7 @@
   "server.modelConfig.sections.source.label": "Source / Artifacts",
   "server.modelConfig.sections.summary.description": "",
   "server.modelConfig.sections.summary.label": "Summary",
-  "server.settings.properties.description.adminToken": "Optional bearer token required for management endpoints.",
+  "server.settings.properties.description.adminToken": "Bearer token required by every /v1 request. Enter the same value in every client. A bind address outside loopback requires it.",
   "server.settings.properties.description.agentDebugTrace": "Enable agent diagnostics: full-fidelity per-session agent trace files plus the per-root-thread trace bundle written under logs/agent_trace/. Independent of telemetry.enabled.",
   "server.settings.properties.description.agentMemories": "Enable the built-in agent memory instruction and consolidation pipeline.",
   "server.settings.properties.description.agentMemoryModel": "Optional model override used by the agent memory pipeline.",

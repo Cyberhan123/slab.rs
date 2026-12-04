@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::routing::{delete, get, post, put};
-use axum::{Json, Router, middleware};
+use axum::{Json, Router};
 use notify::event::{ModifyKind, RenameMode};
 use notify::{Event as NotifyEvent, EventKind as NotifyEventKind, RecursiveMode, Watcher};
 use serde::Deserialize;
@@ -19,7 +19,6 @@ use tokio_stream::wrappers::ReceiverStream;
 use utoipa::OpenApi;
 
 use super::terminal::upgrade_workspace_terminal;
-use crate::api::middleware::auth;
 use crate::api::v1::workspace::schema::{
     RecentWorkspaceResponse, WorkspaceConfigResponse, WorkspaceConsoleOutput,
     WorkspaceConsoleRunCommand, WorkspaceCreateDirectoryCommand, WorkspaceCreateFileCommand,
@@ -150,7 +149,6 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/workspace/git/diff", post(git_diff))
         .route("/workspace/console/run", post(console_run))
         .route("/workspace/plugins/{plugin_id}/preference", put(update_plugin_preference))
-        .route_layer(middleware::from_fn_with_state(state.clone(), auth::auth_middleware))
         .with_state(state)
 }
 

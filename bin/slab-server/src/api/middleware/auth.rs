@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Request, State},
+    extract::{MatchedPath, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -14,11 +14,26 @@ pub const SLAB_WS_PROTOCOL: &str = "slab";
 /// Prefix of the subprotocol entry that carries the admin token as unpadded base64url.
 const WS_TOKEN_PROTOCOL_PREFIX: &str = "slab.auth.";
 
+/// The `/v1` routes that answer without the token, named by the pattern the
+/// router matched. A client asks for the setup status before there is anything
+/// to authorize against. `/health` sits outside `/v1` and is not gated either.
+const TOKENLESS_ROUTES: &[&str] = &["/v1/setup/status"];
+
 pub async fn auth_middleware(
     State(state): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Response {
+    // Judged by the matched route, so no spelling of a request path can
+    // let another route out.
+    let tokenless = req
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|path| TOKENLESS_ROUTES.contains(&path.as_str()));
+    if tokenless {
+        return next.run(req).await;
+    }
+
     let websocket_token = websocket_token(req.headers());
     let provided = bearer_token(req.headers()).or(websocket_token.as_deref());
 
@@ -126,8 +141,7 @@ mod tests {
 
     use super::{is_authorized, token_required_off_loopback, websocket_token};
     use crate::api::test_support::{
-        HARNESS_ROUTE, REACHED_WEBSOCKET_EXTRACTOR, TestServer, TestServerOptions,
-        websocket_upgrade,
+        HARNESS_ROUTE, REACHED_WEBSOCKET_EXTRACTOR, token_protected_server, websocket_upgrade,
     };
 
     #[test]
@@ -204,14 +218,6 @@ mod tests {
         for none in ["", "slab", "slab.auth", "slab.auth.", "slab.auth.%%%"] {
             assert_eq!(websocket_token(&protocols(none)), None, "protocols {none:?}");
         }
-    }
-
-    async fn token_protected_server() -> TestServer {
-        TestServer::new_with(TestServerOptions {
-            admin_api_token: Some("secret-token".to_owned()),
-            ..TestServerOptions::default()
-        })
-        .await
     }
 
     #[tokio::test]
