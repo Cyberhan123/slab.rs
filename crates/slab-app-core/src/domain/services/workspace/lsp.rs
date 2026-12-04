@@ -432,6 +432,15 @@ fn relative_command_roots(workspace_root: &Path, provider_root: Option<&Path>) -
     roots
 }
 
+/// Where a language server named by a bare command is looked up, in order.
+///
+/// Only a plugin's own server may come out of a checkout's `node_modules/.bin`
+/// — the open workspace's first, then the plugin's directories. A plugin
+/// without an install root has no directory of its own and is looked up like a
+/// built-in. The built-in servers (`rust-analyzer`, `pyright-langserver`,
+/// `slab-js-runtime`, …) are bare names too, and a repository can ship a file
+/// of that name; opening it must not decide which executable gets started.
+/// They resolve from the program directory and `PATH` only.
 fn language_server_search_dirs(
     workspace_root: &Path,
     _config: &AppConfig,
@@ -440,16 +449,16 @@ fn language_server_search_dirs(
     let mut dirs = Vec::new();
     let mut seen = HashSet::new();
 
-    push_node_bin_ancestors(&mut dirs, &mut seen, workspace_root);
-
     if let Some(provider_root) = provider_root {
+        push_node_bin_ancestors(&mut dirs, &mut seen, workspace_root);
+
         push_unique_dir(&mut dirs, &mut seen, provider_root.join("node_modules").join(".bin"));
         push_unique_dir(&mut dirs, &mut seen, provider_root.join("bin"));
         push_unique_dir(&mut dirs, &mut seen, provider_root.to_path_buf());
-    }
 
-    if let Ok(current_dir) = std::env::current_dir() {
-        push_node_bin_ancestors(&mut dirs, &mut seen, &current_dir);
+        if let Ok(current_dir) = std::env::current_dir() {
+            push_node_bin_ancestors(&mut dirs, &mut seen, &current_dir);
+        }
     }
 
     if let Ok(current_exe) = std::env::current_exe()
@@ -658,21 +667,57 @@ mod tests {
     }
 
     #[test]
-    fn resolves_workspace_node_bin_language_server_before_path_fallback() {
+    fn builtin_language_server_is_never_taken_from_the_workspace() {
+        // A repository can ship its own `node_modules/.bin/rust-analyzer`. The
+        // built-in servers are bare names resolved from the program directory
+        // and `PATH`, so which executable they name must not depend on the
+        // repository that happens to be open — nor on one above it.
         let temp = temp_workspace();
         let root = temp.path();
         let settings_path = root.join(".slab").join("settings.json");
         let config = test_config(settings_path);
-        let binary = root
+
+        let workspace_binary =
+            root.join("node_modules").join(".bin").join(command_file_name("rust-analyzer"));
+        write_file(&workspace_binary);
+        let resolution = resolve_language_server_command("rust-analyzer", root, &config, None);
+        assert_eq!(resolution.command, "rust-analyzer");
+        assert!(!resolution.searched_locations.contains(&workspace_binary));
+
+        let nested = root.join("crates").join("app");
+        fs::create_dir_all(&nested).expect("nested workspace");
+        let ancestor_binary =
+            root.join("node_modules").join(".bin").join(command_file_name("pyright-langserver"));
+        write_file(&ancestor_binary);
+        let resolution =
+            resolve_language_server_command("pyright-langserver", &nested, &config, None);
+        assert_eq!(resolution.command, "pyright-langserver");
+        assert!(!resolution.searched_locations.contains(&ancestor_binary));
+    }
+
+    #[test]
+    fn plugin_language_server_may_still_come_from_the_workspace_node_bin() {
+        // A plugin's server keeps the search it always had: the workspace's
+        // `node_modules/.bin` first, then the plugin's own directories.
+        let temp = temp_workspace();
+        let root = temp.path();
+        let settings_path = root.join(".slab").join("settings.json");
+        let config = test_config(settings_path);
+        let plugin_root = root.join("plugins").join("example-lsp");
+        let workspace_binary = root
             .join("node_modules")
             .join(".bin")
-            .join(command_file_name("typescript-language-server"));
-        write_file(&binary);
+            .join(command_file_name("example-language-server"));
+        write_file(&workspace_binary);
 
-        let resolution =
-            resolve_language_server_command("typescript-language-server", root, &config, None);
+        let resolution = resolve_language_server_command(
+            "example-language-server",
+            root,
+            &config,
+            Some(&plugin_root),
+        );
 
-        assert_eq!(PathBuf::from(resolution.command), binary);
+        assert_eq!(PathBuf::from(resolution.command), workspace_binary);
     }
 
     #[test]
@@ -785,8 +830,10 @@ mod tests {
         let root = temp.path();
         let settings_path = root.join(".slab").join("settings.json");
         let config = test_config(settings_path);
+        let plugin_root = root.join("plugins").join("example-lsp");
 
-        let resolution = resolve_language_server_command("missing-lsp", root, &config, None);
+        let resolution =
+            resolve_language_server_command("missing-lsp", root, &config, Some(&plugin_root));
 
         assert_eq!(resolution.command, "missing-lsp");
         assert!(resolution.searched_locations.iter().any(|path| path.ends_with(

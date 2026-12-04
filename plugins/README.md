@@ -46,8 +46,9 @@ support.
 
 `plugins/native-language-servers` is not packaged or shown as a plugin. Native
 workspace LSP providers are declared in `slab-app-core` and resolve tools such
-as `rust-analyzer`, `gopls`, and `pyright-langserver` from the existing process
-search paths or `PATH`. Those binaries are not shipped in plugin packs or the
+as `rust-analyzer`, `gopls`, and `pyright-langserver` from the program directory
+or `PATH` — never from the opened repository's `node_modules`, which a
+repository can populate. Those binaries are not shipped in plugin packs or the
 installer payload.
 
 Third-party plugins may still contribute workspace LSP providers through
