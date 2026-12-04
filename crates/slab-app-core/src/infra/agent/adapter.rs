@@ -592,6 +592,9 @@ fn chat_command_from_agent_config(
             // The agent context hook already injects a reasoning-effort fragment,
             // so the local path must not inject its inline policy a second time.
             reasoning_guidance_in_context: true,
+            // The thread's history carries the local image paths the desktop
+            // app picked over the harness; nothing here came off an HTTP body.
+            allow_local_image_paths: true,
         },
         cloud: CloudChatParams {
             reasoning_effort: config.reasoning_effort,

@@ -842,6 +842,7 @@ async fn chat_json_messages(
             structured_output: Some(StructuredOutput::JsonObject),
             session_key: None,
             reasoning_guidance_in_context: false,
+            allow_local_image_paths: false,
         },
         cloud: CloudChatParams {
             reasoning_effort: None,

@@ -19,6 +19,7 @@ import { useHeader } from '@slab/ui/hooks/use-header';
 import { useUiStatePersistenceStatus } from '@slab/ui/store/ui-state-storage';
 import api, { getErrorMessage } from '@slab/api';
 
+import { ClientAdminTokenCard } from './components/client-admin-token-card';
 import { SettingFieldCard } from './components/setting-field-card';
 import { SettingsNavigation } from './components/settings-navigation';
 import { PluginPermissionsCard } from '../plugins/components/plugin-permissions-card';
@@ -167,8 +168,11 @@ export default function SettingsPage() {
   }
 
   if (!data) {
+    // Without the admin token the server requires, the document above is out
+    // of reach; the card is how this device gets back in.
     return (
       <div className="mx-auto flex max-w-3xl flex-col gap-4 py-10">
+        <ClientAdminTokenCard onSaved={() => void refetch()} />
         <Alert variant="destructive">
           <TriangleAlert className="h-4 w-4" />
           <AlertTitle>{t('pages.settings.page.failedLoadTitle')}</AlertTitle>
@@ -236,6 +240,7 @@ export default function SettingsPage() {
             </Alert>
           ) : null}
 
+          <ClientAdminTokenCard />
           <PluginPermissionsCard />
 
           {!activeSection ? (

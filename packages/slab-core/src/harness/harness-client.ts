@@ -13,6 +13,7 @@
  * `"closed"` and emits, leaving re-`open()` + re-resume to the owning hook.
  */
 
+import { slabWebSocketProtocols } from "@slab/api/admin-token"
 import { SERVER_BASE_URL } from "@slab/api/config"
 import { HARNESS_METHOD } from "@slab/api/harness"
 import type {
@@ -167,7 +168,10 @@ export class HarnessClient {
 
   private async runOpen(): Promise<void> {
     this.setStatus("opening")
-    const socket = new this.WebSocketCtor(harnessWebSocketUrl(this.baseURL, this.sessionId))
+    const socket = new this.WebSocketCtor(
+      harnessWebSocketUrl(this.baseURL, this.sessionId),
+      slabWebSocketProtocols(),
+    )
     this.socket = socket
     await this.awaitOpen(socket)
     socket.addEventListener("message", this.handleMessage)

@@ -60,6 +60,8 @@ export const plugins = {
       pluginId: "Plugin ID",
       packageUrl: "Package URL",
       packageSha256: "Package SHA256",
+      packageSha256Hint:
+        "Required. The server refuses the install unless the downloaded pack's SHA-256 matches this value.",
       version: "Version",
       submit: "Install plugin",
     },

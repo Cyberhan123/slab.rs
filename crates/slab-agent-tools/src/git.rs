@@ -9,6 +9,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use slab_agent::{AgentError, ToolContext, ToolOutput, TypedTool};
 use slab_git::GitRepository;
+#[cfg(test)]
+use slab_sandboxing::PassThroughDriver;
 use slab_sandboxing::SandboxDriver;
 
 /// Arguments for the `git_diff` tool.
@@ -234,7 +236,8 @@ mod tests {
     #[tokio::test]
     async fn git_status_tool_returns_json_for_non_repository() {
         let root = temp_root("status_non_repo");
-        let tool = GitStatusTool::new(root.clone(), None);
+        // The driver a session with a sandbox hands the tool; `None` is refused.
+        let tool = GitStatusTool::new(root.clone(), Some(Arc::new(PassThroughDriver)));
 
         let output = ToolHandler::execute(&tool, &ctx(), &json!({})).await.expect("status output");
         let value: Value = serde_json::from_str(&output.content).expect("json output");
@@ -247,6 +250,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn git_tools_refuse_to_run_without_a_sandbox_driver() {
+        // `None` is what the agent bootstrap hands out when no sandbox is bound
+        // to the session. It used to mean "run unsandboxed"; git must not start.
+        let root = temp_root("status_no_sandbox");
+        let tool = GitStatusTool::new(root.clone(), None);
+
+        let error = ToolHandler::execute(&tool, &ctx(), &json!({}))
+            .await
+            .expect_err("refused without a sandbox driver");
+
+        assert!(error.to_string().contains("no sandbox is bound"), "{error}");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn git_diff_tool_reports_untracked_file_diff_when_git_is_available() {
         let root = temp_root("diff_untracked");
         if run_git(&root, &["init"]).is_none() {
@@ -254,7 +273,7 @@ mod tests {
             return;
         }
         fs::write(root.join("note.txt"), "hello\n").expect("write untracked file");
-        let tool = GitDiffTool::new(root.clone(), None);
+        let tool = GitDiffTool::new(root.clone(), Some(Arc::new(PassThroughDriver)));
 
         let output =
             ToolHandler::execute(&tool, &ctx(), &json!({"path": "note.txt", "staged": false}))

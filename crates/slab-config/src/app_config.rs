@@ -72,12 +72,14 @@ pub struct Config {
     /// When `None`, slab-server falls back to the built-in desktop/dev allowlist.
     pub cors_allowed_origins: Option<String>,
 
-    /// Optional bearer token required for management endpoints (`/v1/settings*`, `/v1/backends/*`).
+    /// Optional bearer token required by every `/v1` request (`/health` and
+    /// `/v1/setup/status` excepted).
     ///
     /// Set `SLAB_ADMIN_TOKEN=<secret>` to require an
-    /// `Authorization: Bearer <secret>` header on those routes.
-    /// When `None`, unauthenticated management access is allowed only on
-    /// loopback bind addresses.
+    /// `Authorization: Bearer <secret>` header — or the `slab.auth.<token>`
+    /// WebSocket subprotocol — on those routes.
+    /// When `None`, unauthenticated access is allowed only on loopback bind
+    /// addresses, and a gateway bound elsewhere refuses to start.
     pub admin_api_token: Option<String>,
 
     /// Runtime transport mode between slab-server and slab-runtime:

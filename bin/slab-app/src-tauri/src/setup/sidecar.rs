@@ -61,6 +61,8 @@ pub fn run_server_sidecar(
     config: ServerSidecarConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _ = app.manage(ServerSidecarState::default());
+    // Kept so the host can read the admin token from the same files the server reads.
+    let _ = app.manage(super::admin_token::ServerSettings::new(&config));
     start_server_sidecar(app.handle(), config).map_err(std::io::Error::other)?;
     Ok(())
 }

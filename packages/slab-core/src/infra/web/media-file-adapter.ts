@@ -1,3 +1,4 @@
+import { adminAuthHeaders } from "@slab/api/admin-token"
 import { SERVER_BASE_URL } from "@slab/api/config"
 
 import type { MediaFilePort } from "../../ports"
@@ -12,7 +13,9 @@ export const webMediaFile: MediaFilePort = {
     if (!path.startsWith("/v1/")) {
       throw new Error(`cannot read local file '${path}' on the web`)
     }
-    const response = await fetch(`${SERVER_BASE_URL}${path}`)
+    const response = await fetch(`${SERVER_BASE_URL}${path}`, {
+      headers: adminAuthHeaders(),
+    })
     if (!response.ok) {
       throw new Error(`failed to read '${path}': ${response.status}`)
     }

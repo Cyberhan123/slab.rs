@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::driver::PassThroughDriver;
 use crate::driver::{SandboxDriver, SandboxedCommand, SandboxedOutput};
 use crate::error::SandboxError;
 
@@ -71,11 +70,18 @@ pub async fn spawn_sandboxed(
     }
 }
 
+/// Why a command is refused when no sandbox driver is bound.
+///
+/// `None` on an agent tool means the session has no sandbox: no workspace is
+/// open, or the platform sandbox is unavailable or not set up. The gate that
+/// hands out `None` promises to block the shell, so nothing may run.
+pub const NO_SANDBOX_DRIVER_MESSAGE: &str = "commands are refused: no sandbox is bound to this session. Open a workspace, then run the command again";
+
 /// Like [`spawn_sandboxed`], but accepts an optional driver.
 ///
-/// `None` falls back to [`PassThroughDriver`] (no isolation) — the current
-/// pre-sandbox behavior. This is the uniform call site for agent tools that hold
-/// `Option<Arc<dyn SandboxDriver>>`.
+/// `None` refuses the command (see [`NO_SANDBOX_DRIVER_MESSAGE`]): running it
+/// unsandboxed instead would turn that gate into a fail-open. This is the
+/// uniform call site for agent tools that hold `Option<Arc<dyn SandboxDriver>>`.
 pub async fn spawn_sandboxed_option(
     driver: Option<&Arc<dyn SandboxDriver>>,
     argv: Vec<String>,
@@ -83,6 +89,6 @@ pub async fn spawn_sandboxed_option(
 ) -> Result<SandboxedOutput, SandboxError> {
     match driver {
         Some(handle) => spawn_sandboxed(handle.as_ref(), argv, cwd).await,
-        None => spawn_sandboxed(&PassThroughDriver, argv, cwd).await,
+        None => Err(SandboxError::PermissionDenied(NO_SANDBOX_DRIVER_MESSAGE.to_owned())),
     }
 }

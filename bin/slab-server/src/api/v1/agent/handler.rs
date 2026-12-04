@@ -22,6 +22,7 @@ use slab_app_core::schemas::chat::{OpenAiError, OpenAiErrorResponse};
 use slab_proto::openai::{ResponseCompletedEvent, ResponseCompletedType, ResponsesServerEvent};
 use utoipa::OpenApi;
 
+use crate::api::middleware::auth::SLAB_WS_PROTOCOL;
 use crate::api::v1::agent::schema::{
     AgentConfigInput, MessageInput, OpenAICreateRequest, OpenAIReasoningInput, OpenAITextInput,
 };
@@ -52,19 +53,14 @@ use slab_app_core::domain::services::agent::response::stream::{
 )]
 pub struct AgentApi;
 
-pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
+pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/agents/responses", get(agent_responses_get).post(agent_responses_post))
         .route("/agents/harness", get(crate::api::v1::agent::harness::agent_harness))
         .merge(crate::api::v1::agent::rollouts::router())
-        // Same gate as workspace/settings: without a configured admin token
-        // loopback binds stay open (dev/e2e); with one, `Authorization:
-        // Bearer` must carry the ADMIN token — which is exactly why the slab
-        // session id moved OUT of the Bearer header into `?session=` below.
-        .route_layer(axum::middleware::from_fn_with_state(
-            state,
-            crate::api::middleware::auth::auth_middleware,
-        ))
+    // The admin token gate is applied to the whole `/v1` tree in `api::build`.
+    // It is exactly why the slab session id is carried in `?session=` rather
+    // than in the Bearer header.
 }
 
 #[derive(Debug, Deserialize)]
@@ -264,7 +260,9 @@ async fn agent_responses_get(
         // Keep accepting the historical `slab.responses` subprotocol as a
         // handshake signal; all websocket payloads are canonical Responses events.
         let is_canonical = is_canonical_ws_request(&headers);
-        let ws = if is_canonical { ws.protocols(["slab.responses"]) } else { ws };
+        // `slab` comes first: it is what carries the admin token (and what every
+        // Slab client negotiates); axum picks the first one the client offered.
+        let ws = ws.protocols([SLAB_WS_PROTOCOL, "slab.responses"]);
         let session_id = query.session_id();
         return Ok(ws
             .on_upgrade(move |socket| {

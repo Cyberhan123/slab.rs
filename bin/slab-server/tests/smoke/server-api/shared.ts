@@ -1,5 +1,6 @@
 import type { components, paths } from "@slab/api";
 import { createHash } from "node:crypto";
+import { request as httpRequest } from "node:http";
 import { pathToFileURL } from "node:url";
 import { expect } from "vitest";
 
@@ -8,6 +9,69 @@ import type {
   RecordedRequest,
   SlabServerTestHarness
 } from "../../support/slab-server";
+
+export type RawResponse = { status: number; protocol: string | undefined };
+
+/**
+ * Sends one HTTP request with arbitrary headers — the browser-facing `fetch`
+ * and `WebSocket` types refuse `Host`, `Origin` and `Sec-WebSocket-Protocol` —
+ * and reports the status the server answered with. A WebSocket handshake the
+ * server accepts comes back as 101, with the subprotocol it selected.
+ */
+export function sendRaw(
+  baseUrl: string,
+  path: string,
+  headers: Record<string, string>,
+  upgrade = false
+): Promise<RawResponse> {
+  const url = new URL(path, baseUrl);
+  return new Promise((resolveRaw, reject) => {
+    const request = httpRequest(
+      url,
+      {
+        method: "GET",
+        headers: upgrade
+          ? {
+              Connection: "Upgrade",
+              Upgrade: "websocket",
+              "Sec-WebSocket-Version": "13",
+              "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+              ...headers
+            }
+          : headers
+      },
+      (response) => {
+        response.resume();
+        resolveRaw({ status: response.statusCode ?? 0, protocol: undefined });
+      }
+    );
+    request.on("upgrade", (response, socket) => {
+      socket.destroy();
+      const protocol = response.headers["sec-websocket-protocol"];
+      resolveRaw({
+        status: 101,
+        protocol: Array.isArray(protocol) ? protocol.join(",") : protocol
+      });
+    });
+    request.on("error", reject);
+    request.setTimeout(10_000, () => {
+      request.destroy(new Error(`request to ${path} timed out`));
+    });
+    request.end();
+  });
+}
+
+/**
+ * The subprotocols a Slab browser client offers on a WebSocket: `slab`, plus
+ * the admin token — browsers cannot put it in a header — as unpadded base64url.
+ */
+export function slabWebSocketProtocols(adminToken?: string): string {
+  const protocols = ["slab"];
+  if (adminToken) {
+    protocols.push(`slab.auth.${Buffer.from(adminToken, "utf8").toString("base64url")}`);
+  }
+  return protocols.join(", ");
+}
 
 export type ApiPath = keyof paths;
 export type HttpMethod = "delete" | "get" | "patch" | "post" | "put";

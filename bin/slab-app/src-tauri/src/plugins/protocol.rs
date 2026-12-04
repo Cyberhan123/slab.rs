@@ -271,8 +271,16 @@ fn is_api_endpoint_origin(candidate: &str, api_endpoint: &ApiEndpointConfig) -> 
         return false;
     };
 
-    hosts_match_local_api(candidate_host, api_host)
-        && candidate_url.port_or_known_default() == api_url.port_or_known_default()
+    if candidate_url.port_or_known_default() != api_url.port_or_known_default() {
+        return false;
+    }
+    // On the API's port any host name may stand for this machine — one that
+    // resolves to 127.0.0.1, or the IPv4-mapped loopback address — so there the
+    // host is not trusted and everything is refused. Ports 80 and 443 are the
+    // web's own: refusing them would refuse most of the web, so on those the
+    // host name is all that can be checked.
+    !matches!(api_url.port_or_known_default(), Some(80 | 443))
+        || hosts_match_local_api(candidate_host, api_host)
 }
 
 fn hosts_match_local_api(candidate_host: &str, api_host: &str) -> bool {
@@ -321,5 +329,49 @@ mod tests {
         assert!(!csp.contains("https://127.0.0.1:3000"));
         assert!(!csp.contains("http://localhost:3000"));
         assert!(!csp.contains("https://localhost:3000"));
+    }
+
+    #[test]
+    fn csp_drops_every_host_on_the_api_port_not_only_the_literal_loopback_ones() {
+        // Names that resolve to this machine, and the IPv4-mapped loopback
+        // address, reach the API as surely as `127.0.0.1` does.
+        let csp = build_plugin_csp(
+            &PluginNetworkManifest {
+                mode: PluginNetworkMode::Allowlist,
+                allow_hosts: vec![
+                    "127.0.0.1.nip.io:3000".to_string(),
+                    "[::ffff:127.0.0.1]:3000".to_string(),
+                    "example.com:3000".to_string(),
+                    "example.com".to_string(),
+                ],
+            },
+            &ApiEndpointConfig::desktop(),
+        );
+
+        assert!(!csp.contains(":3000"), "{csp}");
+        assert!(csp.contains("https://example.com"), "{csp}");
+        assert!(csp.contains("http://example.com"), "{csp}");
+    }
+
+    #[test]
+    fn csp_keeps_the_web_when_the_api_sits_on_a_default_port() {
+        // Banning port 80 would ban most of the web; there the host name is all
+        // that can be checked.
+        let api_endpoint = ApiEndpointConfig {
+            gateway_bind: String::new(),
+            api_origin: "http://192.168.0.42:80".to_owned(),
+            connect_src: Vec::new(),
+        };
+        let csp = build_plugin_csp(
+            &PluginNetworkManifest {
+                mode: PluginNetworkMode::Allowlist,
+                allow_hosts: vec!["example.com".to_string(), "192.168.0.42".to_string()],
+            },
+            &api_endpoint,
+        );
+
+        assert!(csp.contains("http://example.com"), "{csp}");
+        assert!(csp.contains("https://example.com"), "{csp}");
+        assert!(!csp.contains("http://192.168.0.42"), "{csp}");
     }
 }

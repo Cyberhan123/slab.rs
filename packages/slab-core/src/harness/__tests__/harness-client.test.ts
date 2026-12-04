@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest"
 
+import { setLocalAdminToken } from "@slab/api/admin-token"
 import { FakeWebSocket } from "../testing/fake-websocket"
 import { HarnessClient } from "../harness-client"
 import { HARNESS_METHOD } from "@slab/api/harness"
@@ -118,5 +119,28 @@ describe("HarnessClient", () => {
     await expect(result).rejects.toThrow("harness socket closed")
     expect(client.getStatus()).toBe("closed")
     expect(statuses).toContain("closed")
+  })
+
+  it("negotiates the slab protocol and offers the admin token saved on this client", async () => {
+    setLocalAdminToken("secret-token")
+    try {
+      const tokenClient = makeClient("abc")
+      const tokenOpened = tokenClient.open()
+      await flush()
+      expect(FakeWebSocket.last?.protocols).toEqual(["slab", "slab.auth.c2VjcmV0LXRva2Vu"])
+      await driveInitialize()
+      await tokenOpened
+      tokenClient.close()
+    } finally {
+      setLocalAdminToken(null)
+    }
+
+    const plainClient = makeClient("abc")
+    const plainOpened = plainClient.open()
+    await flush()
+    expect(FakeWebSocket.last?.protocols).toEqual(["slab"])
+    await driveInitialize()
+    await plainOpened
+    plainClient.close()
   })
 })

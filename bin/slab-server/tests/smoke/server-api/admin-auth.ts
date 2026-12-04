@@ -4,7 +4,10 @@ import {
   startSlabServerHarness,
   type SlabServerTestHarness
 } from "../../support/slab-server";
-import { externalBaseUrl, expectJson, type Schema } from "./shared";
+import { externalBaseUrl, expectJson, sendRaw, slabWebSocketProtocols, type Schema } from "./shared";
+
+const ADMIN_TOKEN = "vitest-admin-token";
+const HARNESS = "/v1/agents/harness?session=admin-auth";
 
 export function registerAdminAuthSmoke(): void {
   describe("slab-server admin authentication smoke", () => {
@@ -16,7 +19,7 @@ export function registerAdminAuthSmoke(): void {
       }
 
       server = await startSlabServerHarness({
-        adminToken: "vitest-admin-token"
+        adminToken: ADMIN_TOKEN
       });
     });
 
@@ -33,11 +36,69 @@ export function registerAdminAuthSmoke(): void {
 
       const authorized = await expectJson<Schema["SettingsDocumentView"]>(server!, "/v1/settings", {
         headers: {
-          Authorization: "Bearer vitest-admin-token"
+          Authorization: `Bearer ${ADMIN_TOKEN}`
         }
       });
       expect(authorized.response.ok).toBe(true);
       expect(Array.isArray(authorized.body.sections)).toBe(true);
+    });
+
+    it.skipIf(Boolean(externalBaseUrl))("gates the routes that used to be open, setup status and health excepted", async () => {
+      // Model deletion, plugin install, session history and inference used to
+      // answer anyone while a token was configured.
+      const refused = await Promise.all(
+        ["/v1/models", "/v1/plugins", "/v1/sessions", "/v1/chat/completions"].map((path) =>
+          server!.request(path)
+        )
+      );
+      expect(refused.map((response) => response.status)).toEqual([401, 401, 401, 401]);
+
+      const models = await expectJson<unknown[]>(server!, "/v1/models", {
+        headers: { Authorization: `Bearer ${ADMIN_TOKEN}` }
+      });
+      expect(models.response.status).toBe(200);
+
+      // The two routes a client needs before it holds the token.
+      const [setupStatus, health] = await Promise.all([
+        server!.request("/v1/setup/status"),
+        server!.request("/health")
+      ]);
+      expect([setupStatus.status, health.status]).toEqual([200, 200]);
+    });
+
+    it.skipIf(Boolean(externalBaseUrl))("accepts the admin token as a WebSocket subprotocol", async () => {
+      // Browsers cannot put a header on a WebSocket handshake: this is how the
+      // desktop, web and mobile apps present the token.
+      const accepted = await sendRaw(
+        server!.baseUrl,
+        HARNESS,
+        { "Sec-WebSocket-Protocol": slabWebSocketProtocols(ADMIN_TOKEN) },
+        true
+      );
+      expect(accepted.status).toBe(101);
+      expect(accepted.protocol).toBe("slab");
+
+      const refused = [
+        await sendRaw(server!.baseUrl, HARNESS, { "Sec-WebSocket-Protocol": "slab" }, true),
+        await sendRaw(
+          server!.baseUrl,
+          HARNESS,
+          { "Sec-WebSocket-Protocol": slabWebSocketProtocols("wrong-token") },
+          true
+        )
+      ];
+      expect(refused.map((handshake) => handshake.status)).toEqual([401, 401]);
+    });
+
+    it.skipIf(Boolean(externalBaseUrl))("accepts the admin token as a Bearer header on a WebSocket", async () => {
+      // Clients that can set headers — the desktop host, curl — need no subprotocol.
+      const accepted = await sendRaw(
+        server!.baseUrl,
+        HARNESS,
+        { Authorization: `Bearer ${ADMIN_TOKEN}` },
+        true
+      );
+      expect(accepted.status).toBe(101);
     });
   });
 }

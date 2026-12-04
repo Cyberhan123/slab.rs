@@ -1632,7 +1632,10 @@ fn property_description(path: &str) -> String {
                 .to_owned()
         }
         "server.address" => "Bind address for the slab-server HTTP gateway.".to_owned(),
-        "server.admin.token" => "Optional bearer token required for management endpoints.".to_owned(),
+        "server.admin.token" => {
+            "Bearer token required by every /v1 request. Enter the same value in every client. A bind address outside loopback requires it."
+                .to_owned()
+        }
         "server.cors.allowed_origins" => "List of allowed browser origins for API requests.".to_owned(),
         "server.swagger.enabled" => "Expose the OpenAPI document and Swagger UI.".to_owned(),
         "server.cloud_http_trace" => "Log redacted cloud request and response payloads for debugging.".to_owned(),

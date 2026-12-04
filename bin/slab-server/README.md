@@ -19,6 +19,43 @@ HTTP gateway for the Slab inference stack, built with [axum](https://github.com/
 
 Rust binary (axum HTTP server).
 
+## Who may call the gateway
+
+Every request — the WebSocket upgrades included — passes the checks in
+`api/middleware/origin.rs` before it reaches a route:
+
+- A request that carries an `Origin` (any browser page) must name a Slab app
+  origin: the desktop dev shell (`http://localhost:1420`), the web dev shell
+  (`http://localhost:1430`), or an entry of `server.cors.allowed_origins`.
+  Any other page gets `403`, whatever CORS allows it to read. Clients that send
+  no `Origin` at all (the desktop host, the Flutter app, `curl`) are not
+  affected.
+- The `Host` must be `localhost` or an IP address. A DNS name is refused even
+  when it resolves to this machine; that is what closes DNS rebinding.
+
+`server.cors.allowed_origins` still *replaces* the built-in list as far as CORS
+is concerned. For this gate it is added to the list, because the gate also
+carries the desktop app's WebSockets.
+
+## Admin token
+
+With `server.admin.token` set, every route under `/v1` demands the token. The
+gate is one layer on the whole tree (`api/mod.rs::build`), so a route added
+later is behind it by default; the only way out is `auth::TOKENLESS_ROUTES`,
+which names `/v1/setup/status` — the one call a client makes before it has
+the token. `/health` sits outside `/v1` and is never gated.
+
+Clients present the token as `Authorization: Bearer <token>`. A browser
+cannot put a header on a WebSocket handshake, so on a WebSocket the Slab apps
+instead offer two subprotocols — `slab` and `slab.auth.<token>`, the token as
+unpadded base64url — and the gateway answers `101` with
+`Sec-WebSocket-Protocol: slab` (see `api/middleware/auth.rs`). The token never
+goes into the URL, which the trace middleware logs.
+
+Without a token the gateway only serves a loopback bind. Bound to any other
+address it refuses to start and says why in the log, instead of coming up to
+answer `401` to everything.
+
 ## Local Validation
 
 ```sh

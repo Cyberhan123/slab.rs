@@ -45,8 +45,8 @@ pub use common::{Id, JsonOptions, Timestamp};
 pub use context_length::ContextLengthSpec;
 pub use desktop_api::{
     DESKTOP_API_BIND, DESKTOP_API_HOST, DESKTOP_API_ORIGIN, DESKTOP_API_PORT,
-    DESKTOP_DEV_ALLOWED_ORIGINS, desktop_api_bind, desktop_api_host, desktop_api_origin,
-    desktop_api_port, desktop_dev_allowed_origins,
+    DESKTOP_DEV_ALLOWED_ORIGINS, WEB_DEV_ALLOWED_ORIGINS, desktop_api_bind, desktop_api_host,
+    desktop_api_origin, desktop_api_port, desktop_dev_allowed_origins, web_dev_allowed_origins,
 };
 pub use device::RuntimeDevicePreference;
 pub use error::{SlabTypeError, ValidationError};

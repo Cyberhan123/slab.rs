@@ -79,9 +79,10 @@ pub trait WorkspaceVerifier: Send + Sync {
 
 /// Default verifier that maps each target to a fixed host command.
 ///
-/// Spawns through the sandbox driver (falling back to `PassThroughDriver` when
-/// `None`) so `cargo check` / `git status` respect workspace containment and
-/// isolation instead of bypassing the sandbox with a bare `Command::new`.
+/// Spawns through the sandbox driver so `cargo check` / `git status` respect
+/// workspace containment and isolation instead of bypassing the sandbox with a
+/// bare `Command::new`. With no driver bound the command is refused, like every
+/// other agent tool.
 pub struct CommandWorkspaceVerifier {
     driver: Option<Arc<dyn SandboxDriver>>,
 }

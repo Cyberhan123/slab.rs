@@ -33,6 +33,8 @@ pub(crate) struct TestServer {
 pub(crate) struct TestServerOptions {
     pub(crate) bind_address: Option<String>,
     pub(crate) admin_api_token: Option<String>,
+    /// Seeds `server.cors.allowed_origins` in the settings document the gateway reads.
+    pub(crate) cors_allowed_origins: Vec<String>,
     pub(crate) workspace_root: Option<std::path::PathBuf>,
     /// Additional providers appended to the settings `providers.registry` seed (e.g. a
     /// curated-catalog family for cloud-activation route tests).
@@ -95,15 +97,14 @@ impl TestServer {
         }
 
         let settings_path = settings_dir.join("settings.json");
-        let bind_address = options.bind_address.unwrap_or_else(|| "127.0.0.1:0".to_owned());
+        let bind_address = options.bind_address.clone().unwrap_or_else(|| "127.0.0.1:0".to_owned());
         write_test_settings(
             &settings_path,
             &model_cache_dir,
             &model_config_dir,
             &plugins_dir,
             &bind_address,
-            options.admin_api_token.as_deref(),
-            &options.extra_providers,
+            &options,
         );
 
         let database_url = sqlite_url_for_path(&root.join("slab.db"));
@@ -204,6 +205,12 @@ impl TestServer {
         self.app().oneshot(request).await.expect("route response")
     }
 
+    /// Status of one gateway-level request: what the middleware stack and the
+    /// route answered, with the body left unread.
+    pub(crate) async fn status_of(&self, request: Request<Body>) -> StatusCode {
+        self.raw(request).await.status()
+    }
+
     async fn send_json(
         &self,
         method: Method,
@@ -223,6 +230,109 @@ impl TestServer {
         response_json(response).await
     }
 }
+
+/// A `GET` request for `uri` carrying `headers` as given.
+pub(crate) fn get_request(uri: &str, headers: &[(&str, &str)]) -> Request<Body> {
+    let mut builder = Request::builder().method(Method::GET).uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder.body(Body::empty()).expect("GET request")
+}
+
+/// A request for `uri` in `method`, with an empty JSON body when the method
+/// takes one and the admin token as a Bearer header when `token` is given.
+pub(crate) fn json_request(method: Method, uri: &str, token: Option<&str>) -> Request<Body> {
+    let with_body = !(method == Method::GET || method == Method::HEAD || method == Method::OPTIONS);
+    let mut builder =
+        Request::builder().method(method).uri(uri).header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let body = if with_body { Body::from("{}") } else { Body::empty() };
+    builder.body(body).expect("request")
+}
+
+/// A gateway test server that requires the admin token `secret-token`.
+pub(crate) async fn token_protected_server() -> TestServer {
+    TestServer::new_with(TestServerOptions {
+        admin_api_token: Some("secret-token".to_owned()),
+        ..TestServerOptions::default()
+    })
+    .await
+}
+
+/// A WebSocket handshake for `uri`, carrying `extra` on top of the upgrade headers.
+pub(crate) fn websocket_upgrade(uri: &str, extra: &[(&str, &str)]) -> Request<Body> {
+    const UPGRADE: &[(&str, &str)] = &[
+        ("connection", "upgrade"),
+        ("upgrade", "websocket"),
+        ("sec-websocket-version", "13"),
+        ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+    ];
+    let mut headers = UPGRADE.to_vec();
+    headers.extend_from_slice(extra);
+    get_request(uri, &headers)
+}
+
+/// The harness WebSocket: the gateway-level test route of choice, since its
+/// handler does nothing before the upgrade.
+pub(crate) const HARNESS_ROUTE: &str = "/v1/agents/harness";
+pub(crate) const HEALTH_ROUTE: &str = "/health";
+pub(crate) const SETUP_STATUS_ROUTE: &str = "/v1/setup/status";
+/// The admin token `token_protected_server` requires.
+pub(crate) const TEST_ADMIN_TOKEN: &str = "secret-token";
+
+/// Every operation under `/v1`: those the OpenAPI document lists, with path
+/// parameters replaced by `x`, plus the WebSocket routes the document leaves out.
+pub(crate) fn v1_operations() -> Vec<(Method, String)> {
+    let docs = crate::api::doc::get_docs();
+    let mut operations = Vec::new();
+    for (path, item) in &docs.paths.paths {
+        if !path.starts_with("/v1/") {
+            continue;
+        }
+        for (method, operation) in [
+            (Method::GET, &item.get),
+            (Method::PUT, &item.put),
+            (Method::POST, &item.post),
+            (Method::DELETE, &item.delete),
+            (Method::PATCH, &item.patch),
+        ] {
+            if operation.is_some() {
+                operations.push((method.clone(), with_dummy_path_parameters(path)));
+            }
+        }
+    }
+    for path in ["/v1/workspace/terminal", "/v1/workspace/lsp/{language}"] {
+        operations.push((Method::GET, with_dummy_path_parameters(path)));
+    }
+    operations
+}
+
+/// `{parameter}` segments replaced by `x`.
+fn with_dummy_path_parameters(path: &str) -> String {
+    let mut concrete = String::with_capacity(path.len());
+    let mut in_parameter = false;
+    for character in path.chars() {
+        match character {
+            '{' => {
+                in_parameter = true;
+                concrete.push('x');
+            }
+            '}' => in_parameter = false,
+            _ if !in_parameter => concrete.push(character),
+            _ => {}
+        }
+    }
+    concrete
+}
+
+/// What a WebSocket handshake the gateway lets through answers when the router
+/// is driven through `oneshot`: there is no hyper, so axum's `WebSocketUpgrade`
+/// extractor refuses it for want of the upgrade hook. Any other status means
+/// the gateway itself turned the handshake away.
+pub(crate) const REACHED_WEBSOCKET_EXTRACTOR: StatusCode = StatusCode::UPGRADE_REQUIRED;
 
 pub(crate) async fn response_json(response: axum::http::Response<Body>) -> TestResponse {
     let status = response.status();
@@ -272,12 +382,12 @@ fn write_test_settings(
     model_config_dir: &std::path::Path,
     plugins_dir: &std::path::Path,
     bind_address: &str,
-    admin_api_token: Option<&str>,
-    extra_providers: &[ProviderRegistryEntry],
+    options: &TestServerOptions,
 ) {
     let mut document = SettingsDocument::default();
     document.server.address = bind_address.to_owned();
-    document.server.admin.token = admin_api_token.map(ToOwned::to_owned);
+    document.server.admin.token = options.admin_api_token.clone();
+    document.server.cors.allowed_origins = options.cors_allowed_origins.clone();
     document.models.cache_dir = Some(model_cache_dir.to_string_lossy().into_owned());
     document.models.config_dir = Some(model_config_dir.to_string_lossy().into_owned());
     document.plugin.install_dir = Some(plugins_dir.to_string_lossy().into_owned());
@@ -291,7 +401,7 @@ fn write_test_settings(
         api_style: Default::default(),
         auth: Default::default(),
     });
-    document.providers.registry.extend(extra_providers.iter().cloned());
+    document.providers.registry.extend(options.extra_providers.iter().cloned());
 
     let raw = serde_json::to_string_pretty(&document).expect("serialize test settings");
     std::fs::write(settings_path, format!("{raw}\n")).expect("write test settings");

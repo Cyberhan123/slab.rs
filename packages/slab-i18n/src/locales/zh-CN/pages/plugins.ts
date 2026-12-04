@@ -58,6 +58,7 @@ export const plugins = {
       pluginId: "插件 ID",
       packageUrl: "包地址",
       packageSha256: "包 SHA256",
+      packageSha256Hint: "必填。下载到的插件包的 SHA-256 与这里填写的不一致时，服务端会拒绝安装。",
       version: "版本",
       submit: "安装插件",
     },

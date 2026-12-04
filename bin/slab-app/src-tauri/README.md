@@ -11,6 +11,7 @@ This crate is the native host process for the Slab desktop shell. It:
 - Bundles built-in web workspace LSP assets under `resources/libs/language-servers/web`; native LSP tools are resolved from the user's machine and are not bundled.
 - Mounts local plugin webviews from the repo `plugins/` directory in development, and reads installed plugins from the writable app-data `plugins/` directory in packaged apps.
 - Listens to `slab-server` plugin event WebSocket messages and emits `plugin://{id}/event` to the desktop UI.
+- Presents the admin token on its own requests to `slab-server` (plugin RPC and events, the diagnostics export). It reads `server.admin.token` from the same settings files it started the server with — the workspace overlay first — on every request, so a token changed in the settings page applies at once (`src/setup/admin_token.rs`).
 - Keeps product API traffic on HTTP; Tauri commands are reserved for host-only features such as plugin runtime integration.
 - Enforces Tauri capability and permission boundaries defined in `tauri.conf.json`.
 

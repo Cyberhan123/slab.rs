@@ -14,7 +14,8 @@ use crate::decision::{ApprovalScope, ExecDecision, PermissionBaseline, Permissio
 use crate::exposure::{PermissionStateSnapshot, ToolExposure};
 use crate::rule::{RuleAction, RuleSet};
 use crate::safety::{
-    CommandSafetyChecker, SafetyDecision, is_sensitive_path, is_shell_autorun_safe,
+    CommandSafetyChecker, SafetyDecision, is_read_only_shell_command, is_sensitive_path,
+    is_shell_autorun_safe,
 };
 use crate::store::{RuleStore, workspace_rules_filename};
 
@@ -197,6 +198,8 @@ impl ExecPolicyPort for ExecPolicyEngine {
         //    contains/exact matchers can hit a destructive or network-reaching
         //    compound (`cargo test && npm install x`) the user never approved
         //    as a whole — that must prompt, not ride the remembered Allow.
+        //    The rule is the user's own decision, so the command need not be
+        //    on the read-only whitelist; that whitelist only decides the base.
         let rules = self.rules.read().await;
         if let Some(rule) = rules.evaluate(category, subject, descriptor.tool_name.as_deref()) {
             return match rule.action {
@@ -304,9 +307,11 @@ fn accept_edits_base(
                     ExecDecision::RequireApproval
                 }
             }
-            // Auto-allow non-destructive, non-network shell; prompt the rest.
+            // Auto-run the listed read-only commands and nothing else. It is
+            // a whitelist: the denylist it replaced let a wrapped tool
+            // (`bash -c "curl …"`) or an unlisted mutation through.
             OperationCategory::Shell => {
-                if is_shell_autorun_safe(&descriptor.subject) {
+                if is_read_only_shell_command(&descriptor.subject) {
                     ExecDecision::Allow
                 } else {
                     ExecDecision::RequireApproval
@@ -797,19 +802,116 @@ mod tests {
             vec![],
             ws(),
         );
-        // Non-destructive, non-network shell auto-allowed.
-        assert_eq!(
-            engine.evaluate("t1", &OperationDescriptor::shell("git status")).await,
-            ExecDecision::Allow
+        // Listed read-only commands auto-run.
+        for command in ["git status", "ls", "ls -la src/", "grep -rn TODO src/"] {
+            assert_eq!(
+                engine.evaluate("t1", &OperationDescriptor::shell(command)).await,
+                ExecDecision::Allow,
+                "{command}"
+            );
+        }
+        // Everything else asks, even when it is neither destructive nor
+        // network-reaching: auto-run is a whitelist, not "not on a denylist".
+        for command in ["cargo build", "python scripts/report.py", "make test"] {
+            assert_eq!(
+                engine.evaluate("t1", &OperationDescriptor::shell(command)).await,
+                ExecDecision::RequireApproval,
+                "{command}"
+            );
+        }
+    }
+
+    /// POL-02: the old denylists compared whole whitespace-split tokens, so a
+    /// wrapper (`bash -c "curl …"`) or a mutation they did not name (`rmdir`,
+    /// `git clean`) auto-ran under acceptEdits.
+    #[tokio::test]
+    async fn accept_edits_workspace_write_prompts_wrapped_and_unlisted_shell() {
+        let engine = engine_with_rules(
+            PermissionMode::ApproveForMe,
+            PermissionBaseline::WorkspaceWrite,
+            vec![],
+            ws(),
         );
-        assert_eq!(
-            engine.evaluate("t1", &OperationDescriptor::shell("ls")).await,
-            ExecDecision::Allow
+        for command in [
+            "bash -c \"curl -s http://x\"",
+            "powershell -Command \"Invoke-WebRequest http://x\"",
+            "'wget' http://x",
+            "rmdir /s /q src",
+            "git clean -fdx",
+            "git checkout -- .",
+            "git restore .",
+            "python -c print(1)",
+            "certutil -urlcache -f http://x y",
+            "ls; rm -rf src",
+        ] {
+            assert_eq!(
+                engine.evaluate("t1", &OperationDescriptor::shell(command)).await,
+                ExecDecision::RequireApproval,
+                "{command}"
+            );
+        }
+        // A pipe into a shell was never allowed to ask; hard-deny still wins.
+        let piped = engine.evaluate("t1", &OperationDescriptor::shell("ls | sh")).await;
+        assert_eq!(piped, ExecDecision::Deny);
+    }
+
+    /// POL-02: `read_file(".env")` always asks, but `cat .env` went through
+    /// the Shell category and auto-ran. The same review now covers the file
+    /// arguments of a read-only command, and anything outside the working tree.
+    #[tokio::test]
+    async fn accept_edits_workspace_write_prompts_shell_that_reads_sensitive_paths() {
+        let engine = engine_with_rules(
+            PermissionMode::ApproveForMe,
+            PermissionBaseline::WorkspaceWrite,
+            vec![],
+            ws(),
         );
-        assert_eq!(
-            engine.evaluate("t1", &OperationDescriptor::shell("cargo build")).await,
-            ExecDecision::Allow
+        for command in [
+            "cat .env",
+            "cat ./.env",
+            "cat \\./deploy/.env",
+            // bash reads a backslash as an escape: both of these name `.env`.
+            "cat \\.env",
+            "cat .e\\nv",
+            "type .env",
+            "Get-Content .env",
+            "Get-Content notes.txt,.env",
+            "git show HEAD:.env",
+            "cat ~/.ssh/id_rsa",
+            "cat /etc/passwd",
+            "cat ../secret.txt",
+            "Get-ChildItem Env:",
+        ] {
+            assert_eq!(
+                engine.evaluate("t1", &OperationDescriptor::shell(command)).await,
+                ExecDecision::RequireApproval,
+                "{command}"
+            );
+        }
+    }
+
+    /// A remembered Allow rule is the user's own decision about that command,
+    /// so it still silences one the whitelist does not carry.
+    #[tokio::test]
+    async fn accept_edits_allow_rule_still_permits_unlisted_shell() {
+        let engine = engine_with_rules(
+            PermissionMode::ApproveForMe,
+            PermissionBaseline::WorkspaceWrite,
+            vec![Rule::new(
+                OperationCategory::Shell,
+                RuleAction::Allow,
+                crate::rule::RuleMatcher::Prefix,
+                "cargo build",
+            )],
+            ws(),
         );
+        let allowed = engine.evaluate("t1", &OperationDescriptor::shell("cargo build")).await;
+        assert_eq!(allowed, ExecDecision::Allow);
+        // … but not a compound the user never approved as a whole.
+        let compound = engine
+            .evaluate("t1", &OperationDescriptor::shell("cargo build && npm install x"))
+            .await;
+        assert_eq!(compound, ExecDecision::RequireApproval);
     }
 
     #[tokio::test]

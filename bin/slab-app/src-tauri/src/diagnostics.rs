@@ -34,11 +34,14 @@ const SERVER_FETCH_TIMEOUT_SECS: u64 = 5;
 #[tauri::command]
 pub fn export_diagnostics(
     api_endpoint: tauri::State<'_, ApiEndpointConfig>,
+    app_handle: tauri::AppHandle,
 ) -> Result<Value, String> {
     let log_tail = read_log_tail(LOG_TAIL_BYTES).unwrap_or_default();
-    let plugins_response = fetch_json(&api_endpoint, "v1/plugins");
-    let models_response = fetch_json(&api_endpoint, "v1/models");
-    let agent_stats_response = fetch_json(&api_endpoint, "v1/system/diagnostics/agent-stats");
+    let admin_token = crate::setup::server_admin_token(&app_handle);
+    let plugins_response = fetch_json(&api_endpoint, "v1/plugins", admin_token.as_deref());
+    let models_response = fetch_json(&api_endpoint, "v1/models", admin_token.as_deref());
+    let agent_stats_response =
+        fetch_json(&api_endpoint, "v1/system/diagnostics/agent-stats", admin_token.as_deref());
 
     let active_plugins =
         plugins_response.as_ref().map(extract_active_plugin_ids).unwrap_or_default();
@@ -65,16 +68,24 @@ pub fn export_diagnostics(
     Ok(build_diagnostics_snapshot(&input))
 }
 
-/// Fetch JSON from the server. Returns `None` if the server is unreachable or the
-/// response is not valid JSON — diagnostics must never fail just because the
-/// server is down.
-fn fetch_json(api_endpoint: &ApiEndpointConfig, path: &str) -> Option<Value> {
+/// Fetch JSON from the server, presenting `admin_token` when the server
+/// requires one. Returns `None` if the server is unreachable or the response is
+/// not valid JSON — diagnostics must never fail just because the server is down.
+fn fetch_json(
+    api_endpoint: &ApiEndpointConfig,
+    path: &str,
+    admin_token: Option<&str>,
+) -> Option<Value> {
     let url = format!("{}{path}", api_endpoint.api_base_url());
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(SERVER_FETCH_TIMEOUT_SECS))
         .build()
         .ok()?;
-    let response = client.get(&url).send().ok()?;
+    let mut request = client.get(&url);
+    if let Some(admin_token) = admin_token {
+        request = request.bearer_auth(admin_token);
+    }
+    let response = request.send().ok()?;
     response.json::<Value>().ok()
 }
 

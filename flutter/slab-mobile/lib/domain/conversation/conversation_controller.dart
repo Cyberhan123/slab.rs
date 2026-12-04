@@ -201,9 +201,10 @@ class ConversationController implements Listenable {
   ConversationController({
     required this.sessionId,
     required this.baseUrl,
+    String? adminToken,
     HarnessClient? client,
     this.model = 'slab-llama',
-  }) : client = client ?? HarnessClient(baseUrl: baseUrl, sessionId: sessionId);
+  }) : client = client ?? HarnessClient(baseUrl: baseUrl, sessionId: sessionId, adminToken: adminToken);
 
   /// Slab session id; also the harness WS `?token=`.
   final String sessionId;

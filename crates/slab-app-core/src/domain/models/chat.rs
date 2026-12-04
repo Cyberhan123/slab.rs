@@ -124,6 +124,12 @@ pub struct LocalChatParams {
     /// isn't guided twice. The raw `/v1/chat/completions` and `/responses`
     /// paths leave this `false` (no context hook runs for them).
     pub reasoning_guidance_in_context: bool,
+    /// Whether an `image_url` may name a file on this machine. Only the agent
+    /// runtime sets it, for the local image paths the desktop app sends over
+    /// the harness. A request that arrived over HTTP leaves it `false`, so a
+    /// caller of `/v1/chat/completions` or `/v1/agents/responses` cannot make
+    /// the server read one of its own files.
+    pub allow_local_image_paths: bool,
 }
 
 #[derive(Debug, Clone, Default)]

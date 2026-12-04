@@ -10,8 +10,10 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use slab_exec_policy::{CommandSafetyChecker, SafetyDecision};
+#[cfg(test)]
+use slab_sandboxing::PassThroughDriver;
 use slab_sandboxing::{
-    OutputSink, PassThroughDriver, SandboxDriver, SandboxError, SandboxedCommand,
+    NO_SANDBOX_DRIVER_MESSAGE, OutputSink, SandboxDriver, SandboxError, SandboxedCommand,
 };
 use slab_utils::string::decode_truncated_head_tail;
 use thiserror::Error;
@@ -109,6 +111,19 @@ impl ShellExecutor {
         self
     }
 
+    /// The sandbox driver to run through, or the refusal for a session that has
+    /// none. `None` means the agent bootstrap found no sandbox to bind (no
+    /// workspace, or the platform sandbox unavailable); running unsandboxed in
+    /// its place is what made that gate a fail-open.
+    fn driver(&self) -> Result<Arc<dyn SandboxDriver>, ShellError> {
+        self.sandbox_driver.clone().ok_or_else(|| {
+            warn!("refusing shell command: no sandbox driver is bound");
+            ShellError::Sandbox(SandboxError::PermissionDenied(
+                NO_SANDBOX_DRIVER_MESSAGE.to_owned(),
+            ))
+        })
+    }
+
     pub async fn execute(&self, command: ShellCommand) -> Result<ShellOutput, ShellError> {
         self.execute_with_sink(command, None).await
     }
@@ -130,10 +145,8 @@ impl ShellExecutor {
         }
 
         let argv = self.shell.argv(&command.command);
-        // Route through the configured sandbox driver, or a pass-through driver
-        // when no workspace/sandbox is bound — both honor `output_sink`.
-        let driver: Arc<dyn SandboxDriver> =
-            self.sandbox_driver.clone().unwrap_or_else(|| Arc::new(PassThroughDriver));
+        // Only ever the configured driver: with none bound, the command is refused.
+        let driver = self.driver()?;
         debug!(driver = driver.name(), "executing shell command");
         tracing::info!(command = %command.command, driver = driver.name(), argv0 = ?argv.first(), "execute_with_sink: enter");
         let output = driver
@@ -183,8 +196,7 @@ impl ShellExecutor {
         }
 
         let argv = self.shell.argv(&command.command);
-        let driver: Arc<dyn SandboxDriver> =
-            self.sandbox_driver.clone().unwrap_or_else(|| Arc::new(PassThroughDriver));
+        let driver = self.driver()?;
         debug!(driver = driver.name(), "spawning background shell command");
         Ok(driver
             .spawn_background(
@@ -375,6 +387,12 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    /// An executor that runs for real, unsandboxed — the driver a `FullAccess`
+    /// baseline is handed explicitly. `None` would be refused.
+    fn unsandboxed(launcher: ShellLauncher) -> ShellExecutor {
+        ShellExecutor::new(None, Some(Arc::new(PassThroughDriver)), launcher, None)
+    }
+
     #[derive(Clone)]
     struct RecordingDriver {
         seen: Arc<Mutex<Option<SandboxedCommand>>>,
@@ -538,10 +556,8 @@ mod tests {
         #[cfg(not(windows))]
         let (launcher, command) = (ShellLauncher::Bash, "seq 1 100000");
 
-        let output = ShellExecutor::new(None, None, launcher, None)
-            .execute(ShellCommand::new(command))
-            .await
-            .expect("live output");
+        let output =
+            unsandboxed(launcher).execute(ShellCommand::new(command)).await.expect("live output");
 
         assert_eq!(output.exit_code, 0);
         assert!(output.stdout.contains("1\r\n") || output.stdout.contains("1\n"), "head missing");
@@ -563,6 +579,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shell_executor_refuses_to_run_without_a_sandbox_driver() {
+        // `None` means no sandbox is bound to this session. Running the command
+        // unsandboxed instead is the fail-open the gate in the agent bootstrap
+        // promises not to do, so the command is refused and nothing starts.
+        let executor = ShellExecutor::new(None, None, ShellLauncher::default(), None);
+
+        let error = executor
+            .execute(ShellCommand::new("echo should not run"))
+            .await
+            .expect_err("refused without a sandbox driver");
+        assert!(
+            matches!(error, ShellError::Sandbox(SandboxError::PermissionDenied(_))),
+            "{error:?}"
+        );
+
+        let log =
+            std::env::temp_dir().join(format!("slab-shell-command-{}.log", std::process::id()));
+        let (stdout, stderr) = (
+            std::fs::File::create(&log).expect("stdout log"),
+            std::fs::File::create(&log).expect("stderr log"),
+        );
+        let refused = executor
+            .execute_background(ShellCommand::new("echo should not run"), stdout, stderr)
+            .await
+            .err()
+            .expect("refused without a sandbox driver");
+        let _ = std::fs::remove_file(&log);
+        assert!(
+            matches!(refused, ShellError::Sandbox(SandboxError::PermissionDenied(_))),
+            "{refused:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn direct_execution_reports_timeout() {
         // Match the launcher to the platform's command syntax so the process
         // actually runs long enough to hit the timeout.
@@ -571,7 +621,7 @@ mod tests {
         #[cfg(not(windows))]
         let (launcher, command) = (ShellLauncher::Bash, "sleep 2");
 
-        let output = ShellExecutor::new(None, None, launcher, None)
+        let output = unsandboxed(launcher)
             .execute(ShellCommand {
                 command: command.to_string(),
                 timeout_secs: 1,
@@ -686,8 +736,8 @@ mod tests {
         let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let sink: Arc<dyn slab_sandboxing::OutputSink> =
             Arc::new(CapturingSink(Arc::clone(&captured)));
-        // No sandbox driver → PassThroughDriver path, which forwards via read_stream.
-        let executor = ShellExecutor::new(None, None, ShellLauncher::Auto, None);
+        // `PassThroughDriver`, which forwards via read_stream.
+        let executor = unsandboxed(ShellLauncher::Auto);
         let output = executor
             .execute_with_sink(
                 ShellCommand {

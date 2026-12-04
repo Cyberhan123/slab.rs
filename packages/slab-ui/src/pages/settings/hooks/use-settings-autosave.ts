@@ -7,13 +7,14 @@ import {
   isAppLanguagePreference,
   useTranslation,
 } from '@slab/i18n';
-import api, { getErrorMessage } from '@slab/api';
+import api, { getErrorMessage, setLocalAdminToken } from '@slab/api';
 
 import type {
   DraftValue,
   FieldErrorState,
   FieldStatusState,
   SettingResponse,
+  UpdateSettingRequest,
 } from '../types';
 import { settingsPropertyLabel } from '../display';
 import { autoSaveDelay, buildRequestBody, extractStructuredError } from '../utils';
@@ -161,6 +162,7 @@ export function useSettingsAutosave({
         pmid,
         body.op === 'set' ? body.value : property.schema.default_value,
       );
+      syncLocalAdminToken(pmid, body);
 
       // Race-free consume check: compare the snapshot to the LATEST draft. If a
       // newer edit landed during the await, draftsRef no longer points at the
@@ -251,6 +253,7 @@ export function useSettingsAutosave({
       });
 
       await syncLanguagePreferenceSetting(property.pmid, property.schema.default_value);
+      syncLocalAdminToken(property.pmid, { op: 'unset' });
 
       setDrafts((current) => {
         if (!(property.pmid in current)) {
@@ -300,6 +303,19 @@ export function useSettingsAutosave({
     setDraftValue,
     resetSetting,
   };
+}
+
+/**
+ * The server takes only the token it was last given, so a client that just
+ * changed it starts presenting the new one; removing it clears the client's
+ * copy. Every other setting leaves the client's token alone.
+ */
+function syncLocalAdminToken(pmid: string, body: UpdateSettingRequest) {
+  if (pmid !== 'server.admin.token') {
+    return;
+  }
+
+  setLocalAdminToken(body.op === 'set' && typeof body.value === 'string' ? body.value : null);
 }
 
 async function syncLanguagePreferenceSetting(pmid: string, value: unknown) {

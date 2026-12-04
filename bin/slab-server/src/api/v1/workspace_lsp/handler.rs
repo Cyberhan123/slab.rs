@@ -17,6 +17,8 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
 use tracing::{debug, warn};
 
+use crate::api::middleware::auth::SLAB_WS_PROTOCOL;
+
 pub fn router() -> Router<Arc<AppState>> {
     Router::new().route("/workspace/lsp/{language}", get(upgrade_workspace_lsp))
 }
@@ -26,7 +28,9 @@ async fn upgrade_workspace_lsp(
     Path(language): Path<String>,
     upgrade: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    upgrade.on_upgrade(move |socket| handle_workspace_lsp_socket(state, language, socket))
+    upgrade
+        .protocols([SLAB_WS_PROTOCOL])
+        .on_upgrade(move |socket| handle_workspace_lsp_socket(state, language, socket))
 }
 
 async fn handle_workspace_lsp_socket(state: Arc<AppState>, language: String, socket: WebSocket) {

@@ -438,6 +438,7 @@ fn build_command(
             structured_output: config.structured_output.clone(),
             session_key: None,
             reasoning_guidance_in_context: false,
+            allow_local_image_paths: false,
         },
         cloud: CloudChatParams {
             reasoning_effort: config.reasoning_effort,
@@ -687,6 +688,8 @@ fn local_stream_config(
         verbosity: config.verbosity,
         thinking_budget: sampling.thinking_budget,
         reasoning_guidance_in_context: false,
+        // `/v1/agents/responses` takes its input from an HTTP body.
+        allow_local_image_paths: false,
         gbnf: None,
         structured_output: config.structured_output.clone(),
         tools: req.function_tools(),

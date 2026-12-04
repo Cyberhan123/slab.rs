@@ -97,10 +97,13 @@ class FakeSocketFactory {
   FakeSocketFactory(this._sockets);
   final List<FakeSlabSocket> _sockets;
   final List<FakeSlabSocket> created = [];
+  /// Subprotocols offered on each dial, in dial order.
+  final List<List<String>?> offeredProtocols = [];
   int _next = 0;
 
-  Future<SlabSocket> call(Uri uri) async {
+  Future<SlabSocket> call(Uri uri, {List<String>? protocols}) async {
     if (_next >= _sockets.length) throw StateError('no more fake sockets');
+    offeredProtocols.add(protocols);
     final socket = _sockets[_next++];
     created.add(socket);
     return socket;

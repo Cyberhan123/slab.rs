@@ -11,6 +11,7 @@ use utoipa::{OpenApi, ToSchema};
 
 const MAX_PLUGIN_PACK_SIZE: usize = 1024 * 1024 * 1024; // 1GB
 
+use crate::api::middleware::auth::SLAB_WS_PROTOCOL;
 use crate::api::validation::{ValidatedJson, validate};
 use crate::error::ServerError;
 use slab_app_core::context::AppState;
@@ -125,7 +126,7 @@ async fn plugin_rpc(
     ws: WebSocketUpgrade,
     State(service): State<PluginService>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| plugin_rpc_socket(socket, service))
+    ws.protocols([SLAB_WS_PROTOCOL]).on_upgrade(move |socket| plugin_rpc_socket(socket, service))
 }
 
 #[utoipa::path(
@@ -138,7 +139,7 @@ async fn plugin_events(
     ws: WebSocketUpgrade,
     State(service): State<PluginService>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| plugin_events_socket(socket, service))
+    ws.protocols([SLAB_WS_PROTOCOL]).on_upgrade(move |socket| plugin_events_socket(socket, service))
 }
 
 async fn plugin_events_socket(mut socket: WebSocket, service: PluginService) {

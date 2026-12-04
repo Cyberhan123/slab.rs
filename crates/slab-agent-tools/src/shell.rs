@@ -608,7 +608,13 @@ mod tests {
             }
         }
 
-        let tool = ShellTool::new(Some(PathBuf::from(".")), None, ShellLauncher::Auto, None);
+        // Runs for real, unsandboxed: the driver a `FullAccess` baseline is handed.
+        let tool = ShellTool::new(
+            Some(PathBuf::from(".")),
+            Some(Arc::new(slab_sandboxing::PassThroughDriver)),
+            ShellLauncher::Auto,
+            None,
+        );
         let args = json!({ "command": "echo join-drain-marker" });
         let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
@@ -723,8 +729,14 @@ mod tests {
     async fn shell_background_returns_handle_output_and_stops() {
         let (root, ctx) = temp_workspace_ctx("background", "bg-thread");
         let registry = Arc::new(crate::background::BackgroundTaskRegistry::default());
-        let tool = ShellTool::new(Some(root.clone()), None, ShellLauncher::default(), None)
-            .with_background(Arc::clone(&registry));
+        // Runs for real, unsandboxed: the driver a `FullAccess` baseline is handed.
+        let tool = ShellTool::new(
+            Some(root.clone()),
+            Some(Arc::new(slab_sandboxing::PassThroughDriver)),
+            ShellLauncher::default(),
+            None,
+        )
+        .with_background(Arc::clone(&registry));
 
         // Phase 0 — control: the same executor in the foreground must work.
         let output =

@@ -725,6 +725,7 @@ impl From<ChatCompletionRequest> for DomainChatCompletionCommand {
                 structured_output: structured_output.clone(),
                 session_key: None,
                 reasoning_guidance_in_context: false,
+                allow_local_image_paths: false,
             },
             cloud: DomainCloudChatParams { reasoning_effort, verbosity, structured_output },
         }
@@ -774,6 +775,7 @@ impl From<CompletionRequest> for DomainTextCompletionCommand {
                 structured_output: structured_output.clone(),
                 session_key: None,
                 reasoning_guidance_in_context: false,
+                allow_local_image_paths: false,
             },
             cloud: DomainCloudChatParams {
                 reasoning_effort: None,
@@ -1217,6 +1219,16 @@ mod tests {
         let command = DomainChatCompletionCommand::from(request);
 
         assert!(matches!(command.cloud.reasoning_effort, Some(DomainChatReasoningEffort::None)));
+    }
+
+    #[test]
+    fn a_request_off_the_wire_may_not_name_a_local_image_file() {
+        // A caller of `/v1/chat/completions` is not trusted with the server's
+        // own files: only the agent runtime, handing over the local image paths
+        // the desktop app picked, may ask for one to be read.
+        let command = DomainChatCompletionCommand::from(make_request());
+
+        assert!(!command.local.allow_local_image_paths);
     }
 
     #[test]

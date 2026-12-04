@@ -9,7 +9,7 @@ use anyhow::Context;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use similar::{ChangeTag, TextDiff};
-use slab_sandboxing::{SandboxDriver, SandboxedOutput, spawn_sandboxed_option};
+use slab_sandboxing::{PassThroughDriver, SandboxDriver, SandboxedOutput, spawn_sandboxed_option};
 use slab_utils::string::{decode_truncated_output, truncate_output_prefix};
 use tracing::debug;
 use walkdir::WalkDir;
@@ -30,13 +30,17 @@ pub struct GitRepository {
 }
 
 impl GitRepository {
+    /// A repository for the host's own use — the git actions of the workspace
+    /// page, run on the user's behalf. They always ran as the server process,
+    /// so they take the pass-through driver outright.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into(), driver: None }
+        Self { root: root.into(), driver: Some(Arc::new(PassThroughDriver)) }
     }
 
-    /// Construct with an explicit sandbox driver (agent-driven path). `None`
-    /// falls back to `PassThroughDriver` — the current host behavior (no
-    /// isolation, but spawn/timeout/tree-kill still owned by the driver).
+    /// Construct for the agent-driven path, which runs through the sandbox
+    /// driver the session is bound to. `None` — no sandbox — makes every
+    /// command a refusal (see [`spawn_sandboxed_option`]); it does not fall
+    /// back to running unsandboxed.
     pub fn new_with_driver(
         root: impl Into<PathBuf>,
         driver: Option<Arc<dyn SandboxDriver>>,
@@ -703,6 +707,21 @@ mod tests {
         assert!(!should_push_after_commit(&dirty_repository));
         assert!(!should_push_after_commit(&unavailable_git));
         assert!(!should_push_after_commit(&GitStatus::default()));
+    }
+
+    #[tokio::test]
+    async fn an_agent_driven_repository_refuses_to_run_git_without_a_sandbox() {
+        // `None` is what the agent bootstrap hands out when no sandbox is
+        // bound to the session. It used to mean "run unsandboxed"; git must not
+        // be started at all now.
+        let root = tempfile::tempdir().expect("temp repo");
+
+        let error = GitRepository::new_with_driver(root.path(), None)
+            .status()
+            .await
+            .expect_err("refused without a sandbox driver");
+
+        assert!(error.to_string().contains("no sandbox is bound"), "{error}");
     }
 
     #[tokio::test]

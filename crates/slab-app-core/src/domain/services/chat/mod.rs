@@ -239,6 +239,7 @@ async fn create_chat_completion_with_state(
                     verbosity: command.cloud.verbosity,
                     thinking_budget: sampling.thinking_budget,
                     reasoning_guidance_in_context: command.local.reasoning_guidance_in_context,
+                    allow_local_image_paths: command.local.allow_local_image_paths,
                     gbnf: command.local.gbnf.clone(),
                     structured_output: command.local.structured_output.clone(),
                     tools: command.tools.clone(),
@@ -341,6 +342,7 @@ async fn create_chat_completion_with_state(
                     verbosity: command.cloud.verbosity,
                     thinking_budget: sampling.thinking_budget,
                     reasoning_guidance_in_context: command.local.reasoning_guidance_in_context,
+                    allow_local_image_paths: command.local.allow_local_image_paths,
                     gbnf: command.local.gbnf.clone(),
                     structured_output: command.local.structured_output.clone(),
                     tools: command.tools.clone(),
@@ -733,6 +735,7 @@ mod test {
                 structured_output: None,
                 session_key: None,
                 reasoning_guidance_in_context: false,
+                allow_local_image_paths: false,
             },
             cloud: crate::domain::models::CloudChatParams {
                 reasoning_effort: None,
@@ -765,6 +768,7 @@ mod test {
                 structured_output: None,
                 session_key: None,
                 reasoning_guidance_in_context: false,
+                allow_local_image_paths: false,
             },
             cloud: crate::domain::models::CloudChatParams {
                 reasoning_effort: None,

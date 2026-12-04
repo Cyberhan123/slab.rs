@@ -2,7 +2,7 @@ export const settings = {
   page: {
     adminTokenWarningTitle: '需要管理员令牌',
     adminTokenWarningDescription:
-      '服务器地址不是 loopback。开放到网络前，请先设置 server.admin.token。',
+      '服务器地址不是 loopback。请先设置 server.admin.token，并在“本设备的管理员令牌”里填入同一个值，否则服务器不会启动。',
     loadingTitle: '正在加载设置文档',
     loadingDescription: '正在获取运行时 schema 与当前值。',
     failedLoadTitle: '设置加载失败',
@@ -29,6 +29,18 @@ export const settings = {
     leave: '仍然离开',
     stay: '留下',
     title: '设置尚未保存',
+  },
+  clientToken: {
+    title: '本设备的管理员令牌',
+    description:
+      '填入与服务端 server.admin.token 相同的值。它只保存在本设备的这个应用里，随每个请求出示，不会出现在 URL 中。',
+    inputLabel: '管理员令牌',
+    statusNone: '本设备尚未保存令牌。',
+    statusSaved: '本设备已保存令牌。',
+    save: '保存令牌',
+    clear: '清除',
+    saveToast: '管理员令牌已保存到本设备。',
+    clearToast: '已从本设备清除管理员令牌。',
   },
   language: {
     title: '界面语言',

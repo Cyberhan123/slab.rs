@@ -2,12 +2,11 @@ use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::routing::get;
-use axum::{Json, Router, middleware};
+use axum::{Json, Router};
 use serde::Deserialize;
 use utoipa::{IntoParams, OpenApi};
 use validator::Validate;
 
-use crate::api::middleware::auth;
 use crate::api::validation::validate;
 use crate::error::ServerError;
 use slab_app_core::context::AppState;
@@ -50,7 +49,6 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/settings", get(list_settings))
         .route("/settings/{pmid}", get(get_setting).put(update_setting))
-        .route_layer(middleware::from_fn_with_state(state.clone(), auth::auth_middleware))
         .with_state(state)
 }
 
@@ -132,6 +130,7 @@ mod tests {
         let server = TestServer::new_with(TestServerOptions {
             bind_address: Some("0.0.0.0:0".to_owned()),
             admin_api_token: Some("test-admin-token".to_owned()),
+            cors_allowed_origins: Vec::new(),
             workspace_root: None,
             extra_providers: Vec::new(),
         })

@@ -54,6 +54,8 @@ pub(crate) struct LocalChatRequestConfig {
     /// built-in table, clamped against `max_tokens`). `None` = no enforcement.
     pub(crate) thinking_budget: Option<u32>,
     pub(crate) reasoning_guidance_in_context: bool,
+    /// See [`crate::domain::models::LocalChatParams::allow_local_image_paths`].
+    pub(crate) allow_local_image_paths: bool,
     pub(crate) gbnf: Option<String>,
     pub(crate) structured_output: Option<StructuredOutput>,
     pub(crate) tools: Vec<slab_proto::openai::FunctionTool>,
@@ -102,10 +104,12 @@ pub(super) const MTMD_MEDIA_SENTINEL: &str = "<<SLAB_MTMD_MEDIA>>";
 /// Decode an image `image_url` payload into raw encoded bytes (PNG/JPEG/…).
 ///
 /// Handles OpenAI-style `data:<mediatype>;base64,<…>` data URIs (the common
-/// local-inference case where the frontend embeds the image inline), bare
-/// base64 strings, and local file paths. Remote `http(s)://` URLs return `None`
-/// (local inference does not fetch them synchronously).
-fn decode_image_url(url: &str) -> Option<(Vec<u8>, Option<String>)> {
+/// local-inference case where the frontend embeds the image inline) and bare
+/// base64 strings. Remote `http(s)://` URLs return `None` (local inference
+/// does not fetch them synchronously). A path on this machine is read only
+/// when `allow_local_path` is set — by the agent runtime alone, since a
+/// request that came off the wire must not make the server read its own files.
+fn decode_image_url(url: &str, allow_local_path: bool) -> Option<(Vec<u8>, Option<String>)> {
     use base64::Engine as _;
     if let Some(rest) = url.strip_prefix("data:") {
         let comma = rest.find(',')?;
@@ -125,6 +129,9 @@ fn decode_image_url(url: &str) -> Option<(Vec<u8>, Option<String>)> {
     if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(url) {
         return Some((bytes, None));
     }
+    if !allow_local_path {
+        return None;
+    }
     std::fs::read(url).ok().map(|bytes| (bytes, None))
 }
 
@@ -133,9 +140,11 @@ fn decode_image_url(url: &str) -> Option<(Vec<u8>, Option<String>)> {
 /// (in order). Unresolvable images fall back to a `[image]` text placeholder and
 /// contribute no bitmap, keeping the sentinel/bitmap counts aligned. Messages
 /// without image parts are untouched — the text-only path is byte-identical to
-/// before this call.
+/// before this call. A path on this machine is read only when
+/// `allow_local_paths` is set (see [`decode_image_url`]).
 pub(super) fn extract_image_parts(
     messages: &mut [DomainConversationMessage],
+    allow_local_paths: bool,
 ) -> Vec<RuntimeChatImagePart> {
     let mut images = Vec::new();
     for message in messages.iter_mut() {
@@ -144,7 +153,8 @@ pub(super) fn extract_image_parts(
         };
         for part in parts.iter_mut() {
             if let ConversationContentPart::Image { image_url, mime_type, .. } = part {
-                let resolved = image_url.as_deref().and_then(decode_image_url);
+                let resolved =
+                    image_url.as_deref().and_then(|url| decode_image_url(url, allow_local_paths));
                 match resolved {
                     Some((data, mime)) => {
                         images.push(RuntimeChatImagePart {
@@ -201,7 +211,7 @@ pub(crate) async fn build_local_runtime_request(
     // Pull image parts out of the message content BEFORE the template flattens
     // them to text, substituting a sentinel marker at each image's position.
     // No-op (empty) for text-only turns.
-    let image_parts = extract_image_parts(&mut request_messages);
+    let image_parts = extract_image_parts(&mut request_messages, config.allow_local_image_paths);
     if let Some(trace_context) = config.agent_trace.as_ref() {
         record_json_from_context(
             trace_context,
@@ -726,7 +736,7 @@ mod tests {
                 tool_calls: Vec::new(),
             },
         ];
-        let images = extract_image_parts(&mut messages);
+        let images = extract_image_parts(&mut messages, false);
         assert_eq!(images.len(), 1);
         assert!(!images[0].data.is_empty());
         assert_eq!(images[0].mime_type.as_deref(), Some("image/png"));
@@ -744,7 +754,7 @@ mod tests {
     #[test]
     fn extract_image_parts_is_noop_for_text_only() {
         let mut messages = vec![text_msg("user", "plain text"), text_msg("assistant", "reply")];
-        let images = extract_image_parts(&mut messages);
+        let images = extract_image_parts(&mut messages, false);
         assert!(images.is_empty());
         assert_eq!(messages[0].content, ConversationMessageContent::Text("plain text".to_owned()));
         assert_eq!(messages[1].content, ConversationMessageContent::Text("reply".to_owned()));
@@ -763,8 +773,42 @@ mod tests {
             tool_call_id: None,
             tool_calls: Vec::new(),
         }];
-        let images = extract_image_parts(&mut messages);
+        let images = extract_image_parts(&mut messages, false);
         // Remote URLs are not fetched for local inference → no bitmap, fallback text.
         assert!(images.is_empty());
+    }
+
+    #[test]
+    fn a_local_image_file_is_read_only_for_a_caller_allowed_to_name_one() {
+        const BYTES: &[u8] = b"\x89PNG\r\n\x1a\nthe bytes of an image";
+        let dir = tempfile::tempdir().expect("image dir");
+        let path = dir.path().join("pic.png");
+        std::fs::write(&path, BYTES).expect("write image");
+
+        let image_message = || DomainConversationMessage {
+            role: "user".to_owned(),
+            content: ConversationMessageContent::Parts(vec![ConversationContentPart::Image {
+                image_url: Some(path.to_string_lossy().into_owned()),
+                mime_type: None,
+                detail: None,
+            }]),
+            name: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        };
+
+        // Not allowed — a request that arrived over HTTP: the file is not read.
+        let mut messages = vec![image_message()];
+        assert!(extract_image_parts(&mut messages, false).is_empty());
+        let ConversationMessageContent::Parts(parts) = &messages[0].content else {
+            panic!("content should still be Parts")
+        };
+        assert!(matches!(&parts[0], ConversationContentPart::Text { text } if text == "[image]"));
+
+        // Allowed — the agent runtime passing on an image the desktop app picked.
+        let mut messages = vec![image_message()];
+        let images = extract_image_parts(&mut messages, true);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].data, BYTES);
     }
 }

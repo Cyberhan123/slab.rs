@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use super::handler::active_workspace_root;
+use crate::api::middleware::auth::SLAB_WS_PROTOCOL;
 use crate::error::ServerError;
 
 const DEFAULT_COLS: u16 = 100;
@@ -60,7 +61,9 @@ pub(super) async fn upgrade_workspace_terminal(
 ) -> Result<impl IntoResponse, ServerError> {
     let root = active_workspace_root(state.as_ref())?;
     let shell = WorkspaceTerminalShell::parse(query.shell)?;
-    Ok(upgrade.on_upgrade(move |socket| handle_terminal_socket(root, shell, socket)))
+    Ok(upgrade
+        .protocols([SLAB_WS_PROTOCOL])
+        .on_upgrade(move |socket| handle_terminal_socket(root, shell, socket)))
 }
 
 async fn handle_terminal_socket(root: PathBuf, shell: WorkspaceTerminalShell, socket: WebSocket) {

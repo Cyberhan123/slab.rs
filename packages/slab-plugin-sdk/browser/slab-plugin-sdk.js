@@ -2788,6 +2788,30 @@ React keys must be passed directly to JSX without using spread:
     };
   }
 
+  // ../api/src/admin-token.ts
+  var STORAGE_KEY = "slab.adminToken";
+  var sessionToken = null;
+  function storage() {
+    try {
+      return typeof localStorage === "undefined" ? null : localStorage;
+    } catch {
+      return null;
+    }
+  }
+  function normalize(token) {
+    const trimmed = token?.trim();
+    return trimmed ? trimmed : null;
+  }
+  function getLocalAdminToken() {
+    let stored = null;
+    try {
+      stored = storage()?.getItem(STORAGE_KEY) ?? null;
+    } catch {
+      stored = null;
+    }
+    return normalize(stored) ?? sessionToken;
+  }
+
   // ../api/src/config.ts
   var DEFAULT_API_BASE_URL = "http://127.0.0.1:3000";
   function normalizeApiBaseUrl(value) {
@@ -2937,8 +2961,8 @@ React keys must be passed directly to JSX without using spread:
       useErrorMiddleware: options.useErrorMiddleware ?? true
     }));
   }
-  var apiClient = createSlabApiFetchClient();
-  var api = createSlabApiQueryHooks();
+  var apiClient = createSlabApiFetchClient({ getAdminToken: getLocalAdminToken });
+  var api = createSlabApiQueryHooks({ getAdminToken: getLocalAdminToken });
 
   // src/permissions.ts
   var SLAB_API_PERMISSIONS = {
