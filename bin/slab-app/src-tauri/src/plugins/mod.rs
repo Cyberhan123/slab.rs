@@ -62,7 +62,9 @@ pub fn init<R: Runtime>(
 ) -> Result<(), String> {
     log::info!("resolved plugins root to {}", plugins_root.display());
     let registry = PluginRegistryState::new(plugins_root)?;
-    let ws_client = PluginRpcWsClient::new(api_endpoint.clone());
+    let app_handle = app.handle().clone();
+    let ws_client = PluginRpcWsClient::new(api_endpoint.clone())
+        .with_admin_token(move || crate::setup::server_admin_token(&app_handle));
     ws_client::spawn_plugin_event_listener(app.handle().clone(), api_endpoint);
     app.manage(registry);
     app.manage(ws_client);

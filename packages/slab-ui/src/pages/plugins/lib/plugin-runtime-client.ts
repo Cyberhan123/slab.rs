@@ -1,5 +1,6 @@
 import { useCallback } from 'react';
 
+import { openSlabWebSocket } from '@slab/api';
 import { SERVER_BASE_URL } from '@slab/api/config';
 
 export type PluginEventPayload = {
@@ -44,7 +45,7 @@ export function connectPluginEvents({ onEvent, onError }: PluginEventConnectionO
     return () => {};
   }
 
-  const socket = new WebSocket(webSocketUrl('/v1/plugins/events'));
+  const socket = openSlabWebSocket(webSocketUrl('/v1/plugins/events'));
   socket.addEventListener('message', (message) => {
     const event = parsePluginEventPayload(String(message.data));
     if (event) {
@@ -72,7 +73,7 @@ export function callPluginRpc<T = unknown>(
       return;
     }
 
-    const socket = new WebSocket(webSocketUrl('/v1/plugins/rpc'));
+    const socket = openSlabWebSocket(webSocketUrl('/v1/plugins/rpc'));
     let settled = false;
     socket.addEventListener('open', () => {
       socket.send(

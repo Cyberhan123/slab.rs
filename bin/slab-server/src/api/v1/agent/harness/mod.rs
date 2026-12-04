@@ -31,6 +31,8 @@ use slab_proto::harness::{ModelInfo, ReasoningEffortOption};
 use slab_types::{ConversationContentPart, ConversationMessage, ConversationMessageContent};
 use tokio::sync::mpsc;
 
+use crate::api::middleware::auth::SLAB_WS_PROTOCOL;
+
 mod body;
 mod host;
 mod session;
@@ -57,7 +59,8 @@ pub async fn agent_harness(
 ) -> Response {
     let session_id = query.session_id();
     let service = state.services.harness.clone();
-    ws.on_upgrade(move |socket| run_harness_socket(socket, state, service, session_id))
+    ws.protocols([SLAB_WS_PROTOCOL])
+        .on_upgrade(move |socket| run_harness_socket(socket, state, service, session_id))
 }
 
 #[derive(Debug, serde::Deserialize)]

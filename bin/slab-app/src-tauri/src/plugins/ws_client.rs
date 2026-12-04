@@ -10,10 +10,12 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, Runtime};
 use tokio::sync::{Mutex, oneshot};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, Request, header};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use super::types::{PluginCallRequest, PluginCallResponse, PluginEventPayload};
-use crate::setup::ApiEndpointConfig;
+use crate::setup::{ApiEndpointConfig, server_admin_token};
 
 /// How long one call waits for its response. The server gives up on a call
 /// after five minutes; this only bounds a connection that went silent.
@@ -24,8 +26,27 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 type PluginSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// Reads the admin token the server currently requires; asked afresh on every
+/// connection, because the user can change it while the app runs.
+type AdminTokenProvider = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// The handshake request for `endpoint`, with the admin token when the server
+/// requires one. The host is not a browser, so it uses the ordinary header.
+fn connect_request(endpoint: &str, admin_token: Option<&str>) -> Result<Request<()>, String> {
+    let mut request = endpoint
+        .into_client_request()
+        .map_err(|error| format!("invalid websocket endpoint {endpoint}: {error}"))?;
+    if let Some(admin_token) = admin_token {
+        let value = HeaderValue::from_str(&format!("Bearer {admin_token}"))
+            .map_err(|_| "the admin token cannot go into an Authorization header".to_owned())?;
+        request.headers_mut().insert(header::AUTHORIZATION, value);
+    }
+    Ok(request)
+}
+
 pub struct PluginRpcWsClient {
     endpoint: String,
+    admin_token: Option<AdminTokenProvider>,
     /// The connection every call shares, replaced as soon as its reader exits.
     /// The lock is held only to take it, to replace it or to send one request;
     /// waiting for the answer happens outside it.
@@ -55,30 +76,38 @@ pub fn spawn_plugin_event_listener<R: Runtime>(
     let endpoint = format!("{}/v1/plugins/events", to_ws_origin(&api_endpoint.api_origin));
     tauri::async_runtime::spawn(async move {
         loop {
-            match connect_async(&endpoint).await {
-                Ok((mut socket, _)) => {
-                    while let Some(frame) = socket.next().await {
-                        let Ok(frame) = frame else {
-                            break;
-                        };
-                        let Message::Text(text) = frame else {
-                            continue;
-                        };
-                        match serde_json::from_str::<PluginEventPayload>(&text) {
-                            Ok(payload) => {
-                                let event_name = format!("plugin://{}/event", payload.plugin_id);
-                                if let Err(error) = app_handle.emit(&event_name, payload) {
-                                    log::warn!("failed to emit plugin event to UI: {error}");
+            let admin_token = server_admin_token(&app_handle);
+            let request = connect_request(&endpoint, admin_token.as_deref());
+            match request {
+                Ok(request) => match connect_async(request).await {
+                    Ok((mut socket, _)) => {
+                        while let Some(frame) = socket.next().await {
+                            let Ok(frame) = frame else {
+                                break;
+                            };
+                            let Message::Text(text) = frame else {
+                                continue;
+                            };
+                            match serde_json::from_str::<PluginEventPayload>(&text) {
+                                Ok(payload) => {
+                                    let event_name =
+                                        format!("plugin://{}/event", payload.plugin_id);
+                                    if let Err(error) = app_handle.emit(&event_name, payload) {
+                                        log::warn!("failed to emit plugin event to UI: {error}");
+                                    }
                                 }
-                            }
-                            Err(error) => {
-                                log::warn!("failed to parse plugin event payload: {error}");
+                                Err(error) => {
+                                    log::warn!("failed to parse plugin event payload: {error}");
+                                }
                             }
                         }
                     }
-                }
+                    Err(error) => {
+                        log::debug!("plugin event websocket unavailable: {error}");
+                    }
+                },
                 Err(error) => {
-                    log::debug!("plugin event websocket unavailable: {error}");
+                    log::debug!("plugin event websocket not attempted: {error}");
                 }
             }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -90,10 +119,20 @@ impl PluginRpcWsClient {
     pub fn new(api_endpoint: ApiEndpointConfig) -> Self {
         Self {
             endpoint: format!("{}/v1/plugins/rpc", to_ws_origin(&api_endpoint.api_origin)),
+            admin_token: None,
             connection: Mutex::new(None),
             request_id: AtomicU64::new(1),
             call_timeout: CALL_TIMEOUT,
         }
+    }
+
+    /// Present the token `provider` returns on every connection to the server.
+    pub fn with_admin_token(
+        mut self,
+        provider: impl Fn() -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.admin_token = Some(Arc::new(provider));
+        self
     }
 
     #[cfg(test)]
@@ -162,7 +201,9 @@ impl PluginRpcWsClient {
     }
 
     async fn connect(&self) -> Result<Connection, String> {
-        let (socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(&self.endpoint))
+        let admin_token = self.admin_token.as_ref().and_then(|provider| provider());
+        let request = connect_request(&self.endpoint, admin_token.as_deref())?;
+        let (socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request))
             .await
             .map_err(|_| {
                 format!("timed out connecting the plugin RPC websocket at {}", self.endpoint)
@@ -267,6 +308,7 @@ mod tests {
 
     use futures::{SinkExt, StreamExt};
     use serde_json::{Value, json};
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
     use tokio_tungstenite::WebSocketStream;
     use tokio_tungstenite::accept_async;
@@ -282,6 +324,55 @@ mod tests {
     fn converts_http_and_https_origins_to_websocket() {
         assert_eq!(to_ws_origin("http://127.0.0.1:11435"), "ws://127.0.0.1:11435");
         assert_eq!(to_ws_origin("https://api.slab.local"), "wss://api.slab.local");
+    }
+
+    #[test]
+    fn the_handshake_carries_the_admin_token_as_a_bearer_header() {
+        use tokio_tungstenite::tungstenite::http::header;
+
+        let request =
+            super::connect_request("ws://127.0.0.1:3000/v1/plugins/rpc", Some("secret token"))
+                .expect("handshake request");
+        assert_eq!(request.uri().path(), "/v1/plugins/rpc");
+        assert_eq!(
+            request.headers().get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()),
+            Some("Bearer secret token")
+        );
+
+        let request = super::connect_request("ws://127.0.0.1:3000/v1/plugins/rpc", None)
+            .expect("handshake request");
+        assert!(!request.headers().contains_key(header::AUTHORIZATION));
+    }
+
+    #[tokio::test]
+    async fn a_call_presents_the_admin_token_the_provider_returns() {
+        let (listener, endpoint) = listen().await;
+        let (handshake_tx, handshake_rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("incoming connection");
+            // Only the handshake head is read: this side never completes the upgrade.
+            let mut head = Vec::new();
+            let mut buffer = [0u8; 1024];
+            loop {
+                let read = stream.read(&mut buffer).await.expect("handshake bytes");
+                head.extend_from_slice(&buffer[..read]);
+                if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = handshake_tx.send(String::from_utf8_lossy(&head).into_owned());
+        });
+        let client =
+            PluginRpcWsClient::new(endpoint).with_admin_token(|| Some("secret token".to_owned()));
+
+        let error = client.call(&call("fn")).await.expect_err("the handshake never completes");
+        assert!(error.contains("failed to connect"), "{error}");
+
+        let head = handshake_rx.await.expect("the handshake reached the listener");
+        assert!(
+            head.to_ascii_lowercase().contains("authorization: bearer secret token\r\n"),
+            "{head}"
+        );
     }
 
     /// Binds a WebSocket listener and returns it with the API endpoint pointing at it.

@@ -9,7 +9,7 @@
 
 pub mod doc;
 pub mod health;
-mod middleware;
+pub(crate) mod middleware;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) mod v1;
@@ -44,62 +44,25 @@ pub fn build(state: Arc<AppState>) -> Router {
 
 #[cfg(test)]
 mod tests {
-    use axum::body::Body;
-    use axum::http::{Method, Request, StatusCode};
-    use slab_app_core::context::AppState;
-    use std::sync::Arc;
-    use tower::ServiceExt;
+    use axum::http::StatusCode;
 
-    use crate::api::test_support::{TestServer, TestServerOptions};
+    use crate::api::test_support::{
+        HARNESS_ROUTE, HEALTH_ROUTE, REACHED_WEBSOCKET_EXTRACTOR, TestServer, TestServerOptions,
+        get_request, websocket_upgrade,
+    };
 
-    const HARNESS: &str = "/v1/agents/harness";
-    const HEALTH: &str = "/health";
-    const ORIGIN: &str = "origin";
-    const HOST: &str = "host";
-
-    fn request(method: Method, uri: &str, headers: &[(&str, &str)]) -> Request<Body> {
-        let mut builder = Request::builder().method(method).uri(uri);
-        for (name, value) in headers {
-            builder = builder.header(*name, *value);
-        }
-        builder.body(Body::empty()).expect("test request")
-    }
-
-    /// A WebSocket handshake for `uri`, carrying `extra` on top of the upgrade headers.
-    fn upgrade(uri: &str, extra: &[(&str, &str)]) -> Request<Body> {
-        const UPGRADE: &[(&str, &str)] = &[
-            ("connection", "upgrade"),
-            ("upgrade", "websocket"),
-            ("sec-websocket-version", "13"),
-            ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
-        ];
-        let mut headers = UPGRADE.to_vec();
-        headers.extend_from_slice(extra);
-        request(Method::GET, uri, &headers)
-    }
-
-    async fn status(state: Arc<AppState>, request: Request<Body>) -> StatusCode {
-        super::build(Arc::clone(&state)).oneshot(request).await.expect("route response").status()
-    }
-
-    async fn harness_upgrade_status(state: &Arc<AppState>, origin: Option<&str>) -> StatusCode {
+    async fn harness_upgrade_status(server: &TestServer, origin: Option<&str>) -> StatusCode {
         let headers: Vec<(&str, &str)> =
-            origin.map(|origin| vec![(ORIGIN, origin)]).unwrap_or_default();
-        status(Arc::clone(state), upgrade(HARNESS, &headers)).await
+            origin.map(|origin| vec![("origin", origin)]).unwrap_or_default();
+        server.status_of(websocket_upgrade(HARNESS_ROUTE, &headers)).await
     }
-
-    /// `api::build` driven through `oneshot` has no hyper, so a handshake the
-    /// gateway lets through ends at axum's `WebSocketUpgrade` extractor, which
-    /// answers 426 for want of the upgrade hook. Any other status means the
-    /// gateway itself turned the handshake away.
-    const REACHED_WEBSOCKET_EXTRACTOR: StatusCode = StatusCode::UPGRADE_REQUIRED;
 
     #[tokio::test]
     async fn websocket_upgrade_from_an_unlisted_origin_is_rejected() {
         let server = TestServer::new().await;
 
         for origin in ["https://evil.example", "http://localhost:3001", "null"] {
-            let status = harness_upgrade_status(&server.state, Some(origin)).await;
+            let status = harness_upgrade_status(&server, Some(origin)).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "origin {origin}");
         }
     }
@@ -110,23 +73,22 @@ mod tests {
 
         // `http://localhost:1420` is the desktop dev shell, `http://localhost:1430` the web one.
         for origin in ["http://localhost:1420", "http://localhost:1430"] {
-            let status = harness_upgrade_status(&server.state, Some(origin)).await;
+            let status = harness_upgrade_status(&server, Some(origin)).await;
             assert_eq!(status, REACHED_WEBSOCKET_EXTRACTOR, "origin {origin}");
         }
         // Non-browser clients (the desktop host, Flutter, curl) send no `Origin` at all.
-        assert_eq!(harness_upgrade_status(&server.state, None).await, REACHED_WEBSOCKET_EXTRACTOR);
+        assert_eq!(harness_upgrade_status(&server, None).await, REACHED_WEBSOCKET_EXTRACTOR);
     }
 
     #[tokio::test]
     async fn http_request_from_an_unlisted_origin_is_rejected() {
         let server = TestServer::new().await;
 
-        let state = Arc::clone(&server.state);
-        let rejected = request(Method::GET, "/v1/models", &[(ORIGIN, "https://evil.example")]);
-        assert_eq!(status(Arc::clone(&state), rejected).await, StatusCode::FORBIDDEN);
+        let rejected = get_request("/v1/models", &[("origin", "https://evil.example")]);
+        assert_eq!(server.status_of(rejected).await, StatusCode::FORBIDDEN);
 
-        let accepted = request(Method::GET, "/v1/models", &[(ORIGIN, "http://localhost:1420")]);
-        assert_eq!(status(state, accepted).await, StatusCode::OK);
+        let accepted = get_request("/v1/models", &[("origin", "http://localhost:1420")]);
+        assert_eq!(server.status_of(accepted).await, StatusCode::OK);
     }
 
     #[tokio::test]
@@ -138,7 +100,7 @@ mod tests {
         .await;
 
         for origin in ["https://partner.example", "http://localhost:1420"] {
-            let status = harness_upgrade_status(&server.state, Some(origin)).await;
+            let status = harness_upgrade_status(&server, Some(origin)).await;
             assert_eq!(status, REACHED_WEBSOCKET_EXTRACTOR, "origin {origin}");
         }
     }
@@ -149,9 +111,8 @@ mod tests {
 
         let hosts = ["evil.example:3000", "127.0.0.1.nip.io:3000", "slab.localhost:3000"];
         for host in hosts {
-            let request = request(Method::GET, HEALTH, &[(HOST, host)]);
-            let status = status(Arc::clone(&server.state), request).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "host {host}");
+            let request = get_request(HEALTH_ROUTE, &[("host", host)]);
+            assert_eq!(server.status_of(request).await, StatusCode::FORBIDDEN, "host {host}");
         }
     }
 
@@ -168,9 +129,8 @@ mod tests {
             "192.168.0.42:10000",
         ];
         for host in hosts {
-            let request = request(Method::GET, HEALTH, &[(HOST, host)]);
-            let status = status(Arc::clone(&server.state), request).await;
-            assert_eq!(status, StatusCode::OK, "host {host}");
+            let request = get_request(HEALTH_ROUTE, &[("host", host)]);
+            assert_eq!(server.status_of(request).await, StatusCode::OK, "host {host}");
         }
     }
 }

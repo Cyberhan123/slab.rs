@@ -22,6 +22,7 @@ use slab_app_core::schemas::chat::{OpenAiError, OpenAiErrorResponse};
 use slab_proto::openai::{ResponseCompletedEvent, ResponseCompletedType, ResponsesServerEvent};
 use utoipa::OpenApi;
 
+use crate::api::middleware::auth::SLAB_WS_PROTOCOL;
 use crate::api::v1::agent::schema::{
     AgentConfigInput, MessageInput, OpenAICreateRequest, OpenAIReasoningInput, OpenAITextInput,
 };
@@ -264,7 +265,9 @@ async fn agent_responses_get(
         // Keep accepting the historical `slab.responses` subprotocol as a
         // handshake signal; all websocket payloads are canonical Responses events.
         let is_canonical = is_canonical_ws_request(&headers);
-        let ws = if is_canonical { ws.protocols(["slab.responses"]) } else { ws };
+        // `slab` comes first: it is what carries the admin token (and what every
+        // Slab client negotiates); axum picks the first one the client offered.
+        let ws = ws.protocols([SLAB_WS_PROTOCOL, "slab.responses"]);
         let session_id = query.session_id();
         return Ok(ws
             .on_upgrade(move |socket| {

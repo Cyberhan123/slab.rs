@@ -82,6 +82,9 @@ class _ChatScreenState extends State<ChatScreen> {
       _controller = ConversationController(
         sessionId: widget.sessionId,
         baseUrl: config.baseUrl,
+        // The REST client already presents this token; the harness socket
+        // needs it on its handshake as well.
+        adminToken: config.bearerToken,
       )..start();
       _ownsController = true;
     }

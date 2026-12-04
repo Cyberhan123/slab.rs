@@ -6,6 +6,7 @@ import {
 } from "@codingame/monaco-vscode-terminal-service-override"
 import * as vscode from "vscode"
 
+import { openSlabWebSocket } from "@slab/api"
 import { workspaceTerminalSession } from "@slab/core/workspace/bridge"
 
 let nextTerminalProcessId = 1
@@ -43,7 +44,7 @@ class SlabTerminalProcess extends SimpleTerminalProcess {
     try {
       const { url } = await workspaceTerminalSession()
       return await new Promise<undefined>((resolve, reject) => {
-        const socket = new WebSocket(url)
+        const socket = openSlabWebSocket(url)
         this.socket = socket
         socket.binaryType = "arraybuffer"
 

@@ -6,10 +6,13 @@
  * (`slab-runtime`, `slab-js-runtime` — slab-server resolves those next to its
  * own exe, so they must share `target/debug/`) and then execs the binary in
  * the foreground. Cargo incremental makes an up-to-date build a near no-op.
- * Default bind is `127.0.0.1:3000` (settings overridable).
+ * Default bind is `127.0.0.1:3000` (settings overridable). To reach phones or
+ * other machines, set `server.address` to a LAN address **and** set
+ * `server.admin.token` in the settings file: the server refuses to start on a
+ * non-loopback address without one. `--gateway-bind` is a rejected legacy flag.
  *
  * Usage: bun run dev:server [-- <slab-server args...>]
- *   e.g. bun run dev:server -- --gateway-bind 0.0.0.0:3000
+ *   e.g. bun run dev:server -- --settings-path ./lan-settings.json
  */
 
 import { spawn, spawnSync } from "node:child_process";

@@ -86,9 +86,13 @@ bun run dev:mobile -- --dart-define=SLAB_API_BASE_URL=http://10.0.2.2:3000
 
 - **Android emulator**: `10.0.2.2` is the host loopback — the `dev:server` /
   `dev:mobile` `slab-server` on `127.0.0.1:3000` is reachable as above.
-- **Physical device**: start slab-server with `--gateway-bind 0.0.0.0:3000`
-  (see `bin/slab-server/README.md`), allow it through the firewall, then
-  connect to `http://<LAN-IP>:3000`.
+- **Physical device**: set `server.address` in the server's `settings.json` to
+  a LAN address such as `0.0.0.0:3000` **and** set `server.admin.token` — the
+  server refuses to start on a non-loopback address without one, and
+  `--gateway-bind` is a rejected legacy flag (see `bin/slab-server/README.md`).
+  Allow the port through the firewall, connect to `http://<LAN-IP>:3000`, and
+  enter the same token on the connect screen: the app presents it on every REST
+  request and on the harness WebSocket handshake.
 - Plain-HTTP LAN access: Android allows cleartext via
   `android:usesCleartextTraffic` (already set); iOS has
   `NSAppTransportSecurity → NSAllowsLocalNetworking` (untested from Windows).

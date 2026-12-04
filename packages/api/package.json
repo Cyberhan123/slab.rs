@@ -12,9 +12,11 @@
   },
   "exports": {
     ".": "./src/index.ts",
+    "./admin-token": "./src/admin-token.ts",
     "./config": "./src/config.ts",
     "./errors": "./src/errors.ts",
     "./harness": "./src/harness/index.ts",
+    "./sse": "./src/sse.ts",
     "./v1": "./src/v1.d.ts"
   },
   "dependencies": {

@@ -41,6 +41,32 @@ void main() {
     await client.close();
   });
 
+  test('the dial offers the slab protocol and the admin token as subprotocols', () async {
+    final offered = <List<String>?>[];
+    Future<SlabSocket> factory(Uri uri, {List<String>? protocols}) async {
+      offered.add(protocols);
+      return FakeSlabSocket();
+    }
+
+    final plain = HarnessClient(baseUrl: Uri.parse(baseUrl), sessionId: 's1', socketFactory: factory);
+    await plain.open();
+    await plain.close();
+
+    final withToken = HarnessClient(
+      baseUrl: Uri.parse(baseUrl),
+      sessionId: 's1',
+      socketFactory: factory,
+      adminToken: 'secret-token',
+    );
+    await withToken.open();
+    await withToken.close();
+
+    expect(offered, [
+      ['slab'],
+      ['slab', 'slab.auth.c2VjcmV0LXRva2Vu'],
+    ]);
+  });
+
   test('requests are correlated by id and settle with the matching result', () async {
     final socket = FakeSlabSocket(onRequest: (method, params) => {'echo': method});
     final client = HarnessClient(baseUrl: Uri.parse(baseUrl), sessionId: 's1', socketFactory: FakeSocketFactory([socket]).call);
@@ -138,7 +164,7 @@ void main() {
     final client = HarnessClient(
       baseUrl: Uri.parse(baseUrl),
       sessionId: 's1',
-      socketFactory: (uri) {
+      socketFactory: (uri, {protocols}) {
         dials += 1;
         // The second dial never completes, the way a slow network times out.
         return switch (dials) {
@@ -175,7 +201,7 @@ void main() {
     final client = HarnessClient(
       baseUrl: Uri.parse(baseUrl),
       sessionId: 's1',
-      socketFactory: (uri) {
+      socketFactory: (uri, {protocols}) {
         dials += 1;
         return Future<SlabSocket>.value(dials == 1 ? socket1 : socket2);
       },

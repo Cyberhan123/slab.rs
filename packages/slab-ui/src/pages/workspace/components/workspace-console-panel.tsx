@@ -11,7 +11,7 @@ import { toast } from "sonner"
 
 import { Button } from "@slab/components/button"
 import { useTranslation } from "@slab/i18n"
-import { getErrorMessage } from "@slab/api"
+import { getErrorMessage, openSlabWebSocket } from "@slab/api"
 import {
   workspaceTerminalSession,
   type WorkspaceTerminalShell,
@@ -361,7 +361,7 @@ function TerminalSessionPane({
         if (disposed) {
           return
         }
-        const socket = new WebSocket(url)
+        const socket = openSlabWebSocket(url)
         socket.binaryType = "arraybuffer"
         socketRef.current = socket
         socket.addEventListener("open", () => {

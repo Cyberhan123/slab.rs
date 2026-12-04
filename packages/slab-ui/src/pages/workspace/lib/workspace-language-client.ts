@@ -7,6 +7,7 @@ import {
   type MessageTransports,
   State,
 } from "vscode-languageclient/browser"
+import { openSlabWebSocket } from "@slab/api"
 import { SERVER_BASE_URL } from "@slab/api/config"
 import {
   ensureWorkspaceLspServices,
@@ -153,7 +154,7 @@ export async function startWorkspaceLspSession({
     const connect = async () => {
       clearReconnectTimer()
       pushWorkspaceLspClientDebug("connections", { event: "connecting", language })
-      const nextSocket = new WebSocket(workspaceLspUrl(language))
+      const nextSocket = openSlabWebSocket(workspaceLspUrl(language))
       const rpcSocket = jsonrpc.toSocket(nextSocket)
       const nextLanguageClient = new WorkspaceLanguageClient({
         id: `workspace-${language}`,

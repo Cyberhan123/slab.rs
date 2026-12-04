@@ -1,4 +1,4 @@
-import { ApiError, apiClient } from "@slab/api"
+import { ApiError, apiClient, streamServerSentEvents } from "@slab/api"
 import { SERVER_BASE_URL } from "@slab/api/config"
 
 export const WORKSPACE_STATE_QUERY_KEY = ["workspace-state"] as const
@@ -428,6 +428,21 @@ export async function workspaceTerminalSession(
   return { url: endpoint.toString() }
 }
 
+/** How long to wait before re-dialing a lost watch stream, as `EventSource` did. */
+const WATCH_RETRY_MS = 3000
+
+/** Settles after the re-dial delay, or at once when `signal` aborts. */
+function waitForRetry(signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const retry = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(retry, WATCH_RETRY_MS)
+    signal.addEventListener("abort", retry, { once: true })
+  })
+}
+
 export function workspaceWatch({
   onError,
   onEvent,
@@ -440,24 +455,54 @@ export function workspaceWatch({
   endpoint.search = ""
   endpoint.hash = ""
 
-  const source = new EventSource(endpoint.toString())
-  const handleMessage = (event: MessageEvent<string>) => {
+  // The admin token goes in a header `EventSource` cannot carry, so the stream
+  // is read by hand — and re-dialed by hand, where `EventSource` reconnected.
+  const abort = new AbortController()
+  let disposed = false
+
+  const dial = async () => {
     try {
-      onEvent(JSON.parse(event.data) as WorkspaceWatchEvent)
+      await streamServerSentEvents(
+        endpoint.toString(),
+        (message) => {
+          if (message.event !== "workspace.watch") {
+            return
+          }
+          try {
+            onEvent(JSON.parse(message.data) as WorkspaceWatchEvent)
+          } catch (error) {
+            console.debug("workspace watch event parse failed", { error })
+          }
+        },
+        abort.signal,
+      )
     } catch (error) {
-      console.debug("workspace watch event parse failed", { error })
+      if (disposed) {
+        return
+      }
+      // A refusal cannot change on a retry: the stream stays closed, as under `EventSource`.
+      if (error instanceof ApiError && (error.status ?? 500) < 500) {
+        onError?.(new Event("error"))
+        return
+      }
+      console.debug("workspace watch stream lost", { error })
+    }
+
+    if (disposed) {
+      return
+    }
+    onError?.(new Event("error"))
+    await waitForRetry(abort.signal)
+    if (!disposed) {
+      void dial()
     }
   }
-
-  source.addEventListener("workspace.watch", handleMessage)
-  source.addEventListener("error", (event) => {
-    onError?.(event)
-  })
+  void dial()
 
   return {
     dispose() {
-      source.removeEventListener("workspace.watch", handleMessage)
-      source.close()
+      disposed = true
+      abort.abort()
     },
   }
 }

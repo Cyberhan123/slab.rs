@@ -6,7 +6,7 @@ export const settings = {
     warningsTitle: 'Recovered settings warnings',
     adminTokenWarningTitle: 'Admin token required',
     adminTokenWarningDescription:
-      'The server address is not loopback. Set server.admin.token before applying this network exposure.',
+      'The server address is not loopback. Set server.admin.token and enter the same value under "Admin token for this device"; the server does not start otherwise.',
     noSettingsTitle: 'No settings available',
     noSettingsDescription: 'The settings document is empty.',
     settingsCount_one: '{{count}} setting',
@@ -29,6 +29,18 @@ export const settings = {
     leave: 'Leave anyway',
     stay: 'Stay',
     title: 'Unsaved settings',
+  },
+  clientToken: {
+    title: 'Admin token for this device',
+    description:
+      'Enter the same value as server.admin.token on the server. This app keeps it on this device only, presents it with every request, and never puts it in a URL.',
+    inputLabel: 'Admin token',
+    statusNone: 'No token is saved on this device.',
+    statusSaved: 'A token is saved on this device.',
+    save: 'Save token',
+    clear: 'Clear',
+    saveToast: 'Admin token saved on this device.',
+    clearToast: 'The admin token was cleared from this device.',
   },
   language: {
     title: 'Interface language',

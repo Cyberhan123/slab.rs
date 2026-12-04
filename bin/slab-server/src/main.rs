@@ -434,6 +434,15 @@ where
         "model config directory ready"
     );
     info!("typed PMID config ready");
+    // A gateway that other machines can reach has to be protected by the admin
+    // token. Refuse to start otherwise, with the reason in the log, rather than
+    // come up only to answer 401 to everything.
+    let settings = pmid.config();
+    api::middleware::auth::token_required_off_loopback(
+        settings.server.address.as_str(),
+        settings.server.admin.token.as_deref(),
+    )
+    .map_err(anyhow::Error::msg)?;
     let grpc = GrpcGateway::connect_from_config_best_effort(&cfg).await;
     info!(?grpc, "shared gRPC gateway services initialized");
 

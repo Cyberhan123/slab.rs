@@ -10,6 +10,7 @@ import createFetchClient from "openapi-fetch";
 import type { Middleware } from "openapi-fetch";
 import createClient from "openapi-react-query";
 
+import { adminAuthHeaders, getLocalAdminToken } from "./admin-token";
 import { SERVER_BASE_URL, normalizeApiBaseUrl } from "./config";
 import { ApiError, NetworkError, errorMiddleware, isApiErrorResponse } from "./errors";
 import type { components, paths } from "./v1.d.ts";
@@ -63,9 +64,11 @@ export function createSlabApiQueryHooks(options: SlabApiClientOptions = {}) {
   );
 }
 
-export const apiClient = createSlabApiFetchClient();
+// Both shared clients present the token saved on this client (see
+// `./admin-token`); a caller that builds its own client passes `getAdminToken`.
+export const apiClient = createSlabApiFetchClient({ getAdminToken: getLocalAdminToken });
 
-const api = createSlabApiQueryHooks();
+const api = createSlabApiQueryHooks({ getAdminToken: getLocalAdminToken });
 
 type FormDataUploadPath = "/v1/models/import-pack" | "/v1/plugins/import-pack";
 type ImportModelPackResponse = components["schemas"]["UnifiedModelResponse"];
@@ -103,6 +106,7 @@ export async function postFormData(
   const requestFetch = (options.fetch ?? fetch) as typeof fetch;
   const response = await requestFetch(endpoint, {
     body,
+    headers: adminAuthHeaders(),
     method: "POST",
     signal: options.signal,
   });
@@ -194,12 +198,25 @@ function uploadFormDataWithProgress(
       resolve(payload);
     });
     request.open("POST", endpoint);
+    for (const [name, value] of Object.entries(adminAuthHeaders())) {
+      request.setRequestHeader(name, value);
+    }
     request.send(body);
   });
 }
 
 export default api;
 export type { components, operations, paths } from "./v1.d.ts";
+export {
+  SLAB_WS_PROTOCOL,
+  adminAuthHeaders,
+  getLocalAdminToken,
+  openSlabWebSocket,
+  setLocalAdminToken,
+  slabWebSocketProtocols,
+} from "./admin-token";
+export { streamServerSentEvents } from "./sse";
+export type { ServerSentEvent } from "./sse";
 export { DEFAULT_HEALTH_PATH, waitForApiServer } from "./health";
 export type { WaitForApiServerOptions } from "./health";
 export type {

@@ -37,6 +37,19 @@ Every request — the WebSocket upgrades included — passes the checks in
 is concerned. For this gate it is added to the list, because the gate also
 carries the desktop app's WebSockets.
 
+## Admin token
+
+Clients present `server.admin.token` as `Authorization: Bearer <token>`. A
+browser cannot put a header on a WebSocket handshake, so on a WebSocket the
+Slab apps instead offer two subprotocols — `slab` and `slab.auth.<token>`, the
+token as unpadded base64url — and the gateway answers `101` with
+`Sec-WebSocket-Protocol: slab` (see `api/middleware/auth.rs`). The token never
+goes into the URL, which the trace middleware logs.
+
+Without a token the gateway only serves a loopback bind. Bound to any other
+address it refuses to start and says why in the log, instead of coming up to
+answer `401` to everything.
+
 ## Local Validation
 
 ```sh

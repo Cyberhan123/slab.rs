@@ -17,6 +17,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:web_socket_channel/io.dart';
@@ -35,7 +36,20 @@ abstract class SlabSocket {
   Future<void> close();
 }
 
-typedef SlabSocketFactory = Future<SlabSocket> Function(Uri uri);
+/// Dials a harness socket, offering [protocols] on the handshake.
+typedef SlabSocketFactory = Future<SlabSocket> Function(Uri uri, {List<String>? protocols});
+
+/// The subprotocol every Slab WebSocket negotiates; the server selects it.
+const slabWebSocketProtocol = 'slab';
+
+/// Subprotocols offered on a dial: `slab`, plus the admin token as unpadded
+/// base64url. A WebSocket handshake cannot carry an `Authorization` header, so
+/// every client — this one included — presents the token here instead.
+List<String> slabWebSocketProtocols(String? adminToken) => [
+      slabWebSocketProtocol,
+      if (adminToken != null && adminToken.isNotEmpty)
+        'slab.auth.${base64Url.encode(utf8.encode(adminToken)).replaceAll('=', '')}',
+    ];
 
 final class IoWebSocketSocket implements SlabSocket {
   IoWebSocketSocket(this._channel);
@@ -51,8 +65,8 @@ final class IoWebSocketSocket implements SlabSocket {
   Future<void> close() => _channel.sink.close();
 }
 
-Future<SlabSocket> _defaultSocketFactory(Uri uri) async {
-  final channel = IOWebSocketChannel.connect(uri);
+Future<SlabSocket> _defaultSocketFactory(Uri uri, {List<String>? protocols}) async {
+  final channel = IOWebSocketChannel.connect(uri, protocols: protocols);
   await channel.ready;
   return IoWebSocketSocket(channel);
 }
@@ -86,6 +100,7 @@ class HarnessClient {
   HarnessClient({
     required Uri baseUrl,
     required this.sessionId,
+    String? adminToken,
     SlabSocketFactory? socketFactory,
     this.clientName = 'slab-mobile',
     this.clientVersion = '1.0',
@@ -94,6 +109,7 @@ class HarnessClient {
     Duration? wsOpenTimeout,
     Duration? requestTimeout,
   })  : _wsUri = harnessWebSocketUri(baseUrl, sessionId),
+        _adminToken = adminToken,
         _socketFactory = socketFactory ?? _defaultSocketFactory,
         _random = random ?? Random(),
         _backoffBase = backoffBase ?? _backoffBaseDefault,
@@ -102,6 +118,10 @@ class HarnessClient {
 
   final Uri _wsUri;
   final String sessionId;
+
+  /// The admin token slab-server requires, offered on every dial; `null` when
+  /// the server has none.
+  final String? _adminToken;
   final String clientName;
   final String clientVersion;
   final SlabSocketFactory _socketFactory;
@@ -159,7 +179,8 @@ class HarnessClient {
     // socket that replaces it.
     unawaited(_socket?.close() ?? Future<void>.value());
     _socket = null;
-    final socket = await _socketFactory(_wsUri).timeout(_wsOpenTimeout);
+    final socket = await _socketFactory(_wsUri, protocols: slabWebSocketProtocols(_adminToken))
+        .timeout(_wsOpenTimeout);
     _socket = socket;
     // `socket` is bound to the callbacks so a close is only handled while it is
     // the live socket.

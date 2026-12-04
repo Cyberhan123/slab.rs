@@ -205,6 +205,12 @@ impl TestServer {
         self.app().oneshot(request).await.expect("route response")
     }
 
+    /// Status of one gateway-level request: what the middleware stack and the
+    /// route answered, with the body left unread.
+    pub(crate) async fn status_of(&self, request: Request<Body>) -> StatusCode {
+        self.raw(request).await.status()
+    }
+
     async fn send_json(
         &self,
         method: Method,
@@ -224,6 +230,39 @@ impl TestServer {
         response_json(response).await
     }
 }
+
+/// A `GET` request for `uri` carrying `headers` as given.
+pub(crate) fn get_request(uri: &str, headers: &[(&str, &str)]) -> Request<Body> {
+    let mut builder = Request::builder().method(Method::GET).uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder.body(Body::empty()).expect("GET request")
+}
+
+/// A WebSocket handshake for `uri`, carrying `extra` on top of the upgrade headers.
+pub(crate) fn websocket_upgrade(uri: &str, extra: &[(&str, &str)]) -> Request<Body> {
+    const UPGRADE: &[(&str, &str)] = &[
+        ("connection", "upgrade"),
+        ("upgrade", "websocket"),
+        ("sec-websocket-version", "13"),
+        ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+    ];
+    let mut headers = UPGRADE.to_vec();
+    headers.extend_from_slice(extra);
+    get_request(uri, &headers)
+}
+
+/// The harness WebSocket: the gateway-level test route of choice, since its
+/// handler does nothing before the upgrade.
+pub(crate) const HARNESS_ROUTE: &str = "/v1/agents/harness";
+pub(crate) const HEALTH_ROUTE: &str = "/health";
+
+/// What a WebSocket handshake the gateway lets through answers when the router
+/// is driven through `oneshot`: there is no hyper, so axum's `WebSocketUpgrade`
+/// extractor refuses it for want of the upgrade hook. Any other status means
+/// the gateway itself turned the handshake away.
+pub(crate) const REACHED_WEBSOCKET_EXTRACTOR: StatusCode = StatusCode::UPGRADE_REQUIRED;
 
 pub(crate) async fn response_json(response: axum::http::Response<Body>) -> TestResponse {
     let status = response.status();
