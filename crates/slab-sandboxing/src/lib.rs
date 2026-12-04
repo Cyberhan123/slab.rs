@@ -17,4 +17,4 @@ pub use policy::{
     ExecPolicy, NetworkPolicy, SandboxEnvironment, SandboxManagedProxy, SandboxPermissions,
     SandboxPlatformConfig, SandboxPolicy,
 };
-pub use spawn::{spawn_sandboxed, spawn_sandboxed_option};
+pub use spawn::{NO_SANDBOX_DRIVER_MESSAGE, spawn_sandboxed, spawn_sandboxed_option};

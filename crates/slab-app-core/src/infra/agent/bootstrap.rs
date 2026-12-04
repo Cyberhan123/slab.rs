@@ -460,13 +460,19 @@ fn build_agent_control(
     control
 }
 
-/// Build the platform sandbox driver bound to `root`, mirroring the
-/// permission baseline and platform knobs exactly as the bootstrap wiring
-/// does (a ReadOnly baseline yields a ReadOnly sandbox; the fail-closed gate
-/// in `available_sandbox_driver` blocks the shell when elevation is required
-/// but not yet provisioned). `None` root → `None` (the shell tool stays
-/// blocked); a driver that cannot be created also degrades to `None` with a
-/// warning. Shared by the bootstrap and the runtime workspace refresh.
+/// Build the sandbox driver a session's shell, verify and git tools run
+/// through, mirroring the permission baseline and platform knobs exactly as the
+/// bootstrap wiring does (a ReadOnly baseline yields a ReadOnly sandbox; the
+/// fail-closed gate in `available_sandbox_driver` refuses a platform driver
+/// when elevation is required but not yet provisioned). Shared by the bootstrap
+/// and the runtime workspace refresh.
+///
+/// `None` means "this session must not run commands": no workspace is open, or
+/// the platform sandbox could not be provided, under a baseline that asks for
+/// isolation. The tools read it as a refusal; nothing falls back to running
+/// unsandboxed. `FullAccess` is the one baseline that asks for no isolation, so
+/// it is handed the pass-through driver whenever no platform driver is bound —
+/// running as the server process is what that baseline selects.
 pub(crate) fn build_workspace_sandbox_driver(
     permissions: &slab_config::AgentPermissionsConfig,
     root: Option<&Path>,
@@ -482,6 +488,8 @@ pub(crate) fn build_workspace_sandbox_driver(
         },
         ..SandboxPermissions::default()
     };
+    let full_access =
+        matches!(permissions.baseline, slab_config::AgentPermissionBaseline::FullAccess);
     root.and_then(|root| {
         let env = SandboxEnvironment::with_permissions(
             Some(root.to_path_buf()),
@@ -491,10 +499,18 @@ pub(crate) fn build_workspace_sandbox_driver(
         match create_platform_driver(env) {
             Ok(driver) => available_sandbox_driver(driver),
             Err(error) => {
-                tracing::warn!(%error, "sandbox driver is unavailable; shell tool stays blocked");
+                tracing::warn!(%error, "platform sandbox driver is unavailable");
                 None
             }
         }
+    })
+    .or_else(|| {
+        full_access.then(|| {
+            tracing::warn!(
+                "no sandbox is bound; the FullAccess baseline runs commands unsandboxed"
+            );
+            Arc::new(slab_sandboxing::PassThroughDriver) as Arc<dyn slab_sandboxing::SandboxDriver>
+        })
     })
 }
 
@@ -659,22 +675,21 @@ fn available_sandbox_driver(
 ) -> Option<Arc<dyn slab_sandboxing::SandboxDriver>> {
     let status = driver.setup_status();
     if !status.available {
-        tracing::warn!(
-            details = %status.details,
-            "sandbox driver is unavailable; shell tool stays blocked"
-        );
+        tracing::warn!(details = %status.details, "sandbox driver is unavailable");
         return None;
     }
     // Fail-closed: when the platform requires elevated sandbox setup
     // (`capabilities().setup_required`, e.g. `windows_setup_required`) but the
     // driver only reached `degraded` (setup not actually achieved), do NOT
-    // silently accept it — block the shell rather than run unisolated. Until
+    // silently accept it — refuse the driver rather than run unisolated. Until
     // elevation is provisioned (later phases) the driver stays `degraded`, so an
-    // opt-in `setup_required` blocks the shell rather than degrading quietly.
+    // opt-in `setup_required` refuses it rather than degrading quietly. What
+    // the refusal then means for the tools is decided by
+    // [`build_workspace_sandbox_driver`].
     if driver.capabilities().setup_required && status.degraded {
         tracing::warn!(
             details = %status.details,
-            "sandbox setup is required but not achieved; shell tool stays blocked (fail-closed)"
+            "sandbox setup is required but not achieved; refusing the degraded driver (fail-closed)"
         );
         return None;
     }
@@ -755,13 +770,39 @@ mod tests {
 
     #[test]
     fn workspace_sandbox_driver_follows_root() {
-        // No root → no driver (the shell tool stays blocked), mirroring the
-        // bootstrap behavior for workspace-less runs.
+        // No root → no driver, which the default baseline's tools read as a
+        // refusal, mirroring the bootstrap behavior for workspace-less runs.
         assert!(super::build_workspace_sandbox_driver(&Default::default(), None).is_none());
         // A root with default permissions yields a real platform driver.
         let dir = tempfile::tempdir().expect("tempdir");
         let driver = super::build_workspace_sandbox_driver(&Default::default(), Some(dir.path()));
         assert!(driver.is_some(), "a rooted workspace must produce a sandbox driver");
+    }
+
+    #[test]
+    fn a_full_access_baseline_is_handed_the_pass_through_driver() {
+        // `FullAccess` asks for no isolation, so it is the one baseline that
+        // runs without a sandbox. Every other one gets `None` here, which the
+        // tools read as a refusal rather than as "run unsandboxed".
+        let permissions = slab_config::AgentPermissionsConfig {
+            baseline: slab_config::AgentPermissionBaseline::FullAccess,
+            ..Default::default()
+        };
+        let driver = super::build_workspace_sandbox_driver(&permissions, None)
+            .expect("FullAccess runs without a sandbox");
+        assert_eq!(driver.name(), "passthrough");
+
+        for baseline in [
+            slab_config::AgentPermissionBaseline::ReadOnly,
+            slab_config::AgentPermissionBaseline::WorkspaceWrite,
+        ] {
+            let permissions =
+                slab_config::AgentPermissionsConfig { baseline, ..permissions.clone() };
+            assert!(
+                super::build_workspace_sandbox_driver(&permissions, None).is_none(),
+                "{baseline:?} without a workspace must not run unsandboxed"
+            );
+        }
     }
 
     #[test]
