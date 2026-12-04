@@ -44,8 +44,8 @@ operation in this order:
    override. `RequestApproval` defaults every mutation to prompt. `AcceptEdits`
    (`ApproveForMe`) elevates the base to *allow* for operations the active
    baseline already permits: reads under `ReadOnly`; reads + in-workspace file
-   edits + non-destructive, non-network shell under `WorkspaceWrite`; everything
-   under `FullAccess`. The rest still prompt.
+   edits + the whitelisted read-only shell commands under `WorkspaceWrite`;
+   everything under `FullAccess`. The rest still prompt.
 6. **Rules** — first match wins: `Allow` short-circuits to allow, `Block` denies,
    `RequireApproval` prompts. This runs for both `RequestApproval` and
    `AcceptEdits`, so a `Block` rule still denies an in-envelope op and an `Allow`
@@ -53,10 +53,15 @@ operation in this order:
 
 `RequestApproval` and `AcceptEdits` gate invocation via the approval popup (or the
 acceptEdits auto-allow), not tool *visibility*, so every category stays exposed.
-Under `AcceptEdits` the scoped shell auto-allow (non-destructive, non-network) is
-intentionally re-introduced — the blanket safe-auto-allow was removed so every
-shell command surfaced an approval decision; `AcceptEdits` scopes it to the
-baseline envelope, and hard-deny safety + `Block` rules still apply.
+
+The shell auto-allow under `AcceptEdits` is a whitelist
+([`is_read_only_shell_command`]), not "absent from a denylist": the command
+must be a listed read-only program or a read-only `git` invocation written as a
+bare name, use no shell syntax, and name only non-sensitive operands inside the
+working tree — which gives `cat .env` the review `read_file(".env")` already
+had. Anything else prompts. An `Allow` rule the user remembered still holds for
+the command it names, so an unlisted command stops asking once approved;
+hard-deny safety and `Block` rules still apply.
 
 ## Exec rules
 
