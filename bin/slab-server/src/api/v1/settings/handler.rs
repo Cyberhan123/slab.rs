@@ -132,6 +132,7 @@ mod tests {
         let server = TestServer::new_with(TestServerOptions {
             bind_address: Some("0.0.0.0:0".to_owned()),
             admin_api_token: Some("test-admin-token".to_owned()),
+            cors_allowed_origins: Vec::new(),
             workspace_root: None,
             extra_providers: Vec::new(),
         })

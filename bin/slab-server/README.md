@@ -19,6 +19,24 @@ HTTP gateway for the Slab inference stack, built with [axum](https://github.com/
 
 Rust binary (axum HTTP server).
 
+## Who may call the gateway
+
+Every request — the WebSocket upgrades included — passes the checks in
+`api/middleware/origin.rs` before it reaches a route:
+
+- A request that carries an `Origin` (any browser page) must name a Slab app
+  origin: the desktop dev shell (`http://localhost:1420`), the web dev shell
+  (`http://localhost:1430`), or an entry of `server.cors.allowed_origins`.
+  Any other page gets `403`, whatever CORS allows it to read. Clients that send
+  no `Origin` at all (the desktop host, the Flutter app, `curl`) are not
+  affected.
+- The `Host` must be `localhost` or an IP address. A DNS name is refused even
+  when it resolves to this machine; that is what closes DNS rebinding.
+
+`server.cors.allowed_origins` still *replaces* the built-in list as far as CORS
+is concerned. For this gate it is added to the list, because the gate also
+carries the desktop app's WebSockets.
+
 ## Local Validation
 
 ```sh

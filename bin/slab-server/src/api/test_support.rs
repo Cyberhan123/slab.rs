@@ -33,6 +33,8 @@ pub(crate) struct TestServer {
 pub(crate) struct TestServerOptions {
     pub(crate) bind_address: Option<String>,
     pub(crate) admin_api_token: Option<String>,
+    /// Seeds `server.cors.allowed_origins` in the settings document the gateway reads.
+    pub(crate) cors_allowed_origins: Vec<String>,
     pub(crate) workspace_root: Option<std::path::PathBuf>,
     /// Additional providers appended to the settings `providers.registry` seed (e.g. a
     /// curated-catalog family for cloud-activation route tests).
@@ -95,15 +97,14 @@ impl TestServer {
         }
 
         let settings_path = settings_dir.join("settings.json");
-        let bind_address = options.bind_address.unwrap_or_else(|| "127.0.0.1:0".to_owned());
+        let bind_address = options.bind_address.clone().unwrap_or_else(|| "127.0.0.1:0".to_owned());
         write_test_settings(
             &settings_path,
             &model_cache_dir,
             &model_config_dir,
             &plugins_dir,
             &bind_address,
-            options.admin_api_token.as_deref(),
-            &options.extra_providers,
+            &options,
         );
 
         let database_url = sqlite_url_for_path(&root.join("slab.db"));
@@ -272,12 +273,12 @@ fn write_test_settings(
     model_config_dir: &std::path::Path,
     plugins_dir: &std::path::Path,
     bind_address: &str,
-    admin_api_token: Option<&str>,
-    extra_providers: &[ProviderRegistryEntry],
+    options: &TestServerOptions,
 ) {
     let mut document = SettingsDocument::default();
     document.server.address = bind_address.to_owned();
-    document.server.admin.token = admin_api_token.map(ToOwned::to_owned);
+    document.server.admin.token = options.admin_api_token.clone();
+    document.server.cors.allowed_origins = options.cors_allowed_origins.clone();
     document.models.cache_dir = Some(model_cache_dir.to_string_lossy().into_owned());
     document.models.config_dir = Some(model_config_dir.to_string_lossy().into_owned());
     document.plugin.install_dir = Some(plugins_dir.to_string_lossy().into_owned());
@@ -291,7 +292,7 @@ fn write_test_settings(
         api_style: Default::default(),
         auth: Default::default(),
     });
-    document.providers.registry.extend(extra_providers.iter().cloned());
+    document.providers.registry.extend(options.extra_providers.iter().cloned());
 
     let raw = serde_json::to_string_pretty(&document).expect("serialize test settings");
     std::fs::write(settings_path, format!("{raw}\n")).expect("write test settings");

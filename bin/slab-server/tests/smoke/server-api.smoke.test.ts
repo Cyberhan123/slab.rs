@@ -7,6 +7,7 @@ import {
 import { registerAdminAuthSmoke } from "./server-api/admin-auth";
 import { registerAgentsAndLspSmoke } from "./server-api/agents-and-lsp";
 import { registerCoreAndSetupSmoke } from "./server-api/core-and-setup";
+import { registerGatewayOriginSmoke } from "./server-api/gateway-origin";
 import { registerModelsAndChatSmoke } from "./server-api/models-and-chat";
 import { registerPluginsSmoke } from "./server-api/plugins";
 import { registerSessionsAndUiStateSmoke } from "./server-api/sessions-and-ui-state";
@@ -42,4 +43,5 @@ describe("slab-server smoke API", () => {
 });
 
 registerAdminAuthSmoke();
+registerGatewayOriginSmoke();
 registerSmokeTodoSuites();
