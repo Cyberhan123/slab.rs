@@ -7,9 +7,9 @@
 - **审计性质:** 只读代码审计。未改动任何源码，未运行构建或测试。
 - **收尾复核（第四阶段）:** **最终复核于 `225a9aa7`**（与第二、三阶段是同一提交，其后没有新提交）。11-27 夜至 28 日完成对账与清算: Critical、High 与第三阶段 13 条逐个位置链接复核，其余条目复核主证据；第 5 节的待确认项与交接记忆里的未核实线索逐条定论；按上面的严重度口径统一重排。结果是 **59 条**: 撤销 1 条（POL-04），新增 7 条（SEC-06、HOST-04、PLG-08、PLG-09、RUN-14、RUN-15、RUN-16），上调 4 条（SEC-03、RUN-11 到 Critical，SBX-05、RUN-03 到 High）。面向修复的统一版本见[最终报告](logic-defect-scan-2026-11-27-final-report.md)，本文件保留为证据。
 - **第五阶段:** 2026-11-28 续做于同一提交（仍是 `225a9aa7`），审查前四个阶段"只覆盖一部分"的区域里没读过的部分。做到哪里、新增了多少条见本行后面的更新与第 6 节的"第五阶段的实际覆盖"。目前已写入: 推理运行时与 Agent 服务层的尾巴（新增 5 条: RUN-17、RUN-18、RUN-19、RUN-20、SVC-03）; 页面层（新增 3 条: SEC-07、UI-03、UI-04，另有 5 条并入已有条目）; 数据层与媒体任务、网关与桌面宿主的小尾巴（新增 4 条: SEC-08、SVC-04、SVC-05、DB-03，另有 1 处并入 SEC-01）。**第五阶段到此收尾**: 页面层、数据层都只读完了一部分，媒体后端只做了扫描，没读的逐文件清单同样在第 6 节。
-- **修复·批次 0（2026-11-28）:** 在分支 `fix/logic-defects-batch-0` 上修了批次 0 的 16 条（SEC-03、SEC-05、RUN-11、RUN-12、RUN-08、DB-01、DB-02、SBX-04、PLG-01、PLG-02、PLG-08、PLG-09、HOST-01、MB-01、CFG-01、EVT-01），提交见各条目开头的"修复"一行。这一轮不再只是读代码: 每条能写回归测试的都先在未修改的代码上跑出失败、再修到通过; SEC-03 / SEC-05、RUN-11、DB-01 另在真实构建的 `slab-server` 上做了修复前后的对照。仍未能验证的只有 SBX-04 的运行时行为（这台机器是 Windows）。其余 55 条未修复。
+- **修复·批次 0（2026-11-28）:** 在分支 `fix/logic-defects-batch-0` 上修了批次 0 的 16 条（SEC-03、SEC-05、RUN-11、RUN-12、RUN-08、DB-01、DB-02、SBX-04、PLG-01、PLG-02、PLG-08、PLG-09、HOST-01、MB-01、CFG-01、EVT-01），经 PR #294 合入 `main`（合并提交 `3d5691a3`），各条的提交见条目开头的"修复"一行。这一轮不再只是读代码: 能写回归测试的条目都按"先写一个会失败的测试、再修到通过"来做，其中 HOST-01 没有留下修改前的失败记录; SEC-03 / SEC-05、RUN-11、DB-01 另在真实构建的 `slab-server` 上做了修复前后的对照。仍未能验证的只有 SBX-04 的运行时行为（这台机器是 Windows）。其余 55 条未修复。合入时带进去两样与修复无关的东西: 一是提交 `df9e8522`（提交说明是"Refactor code structure for improved readability and maintainability"，不是逐条修复的提交）里有本文件、最终报告、`docs/development/index.md` 和 `flutter/slab-mobile/pubspec.lock` 的改动，最后那个是 `flutter pub get` 在这台机器上的副产物; 二是合入时 `lint:rust` 是红的（批次 0 新增的测试代码触发 clippy），在之后的收尾提交里修掉，见第 6 节末尾。
 - **收录标准:** 只收录**能在当前代码中指出确切触发条件与错误后果**的逻辑缺陷。风格、命名、缺文档、缺测试、重构建议一律不收。每条给出 `file:line` 证据、核查过的调用方/守卫、以及置信度。
-- **置信度含义:** `CONFIRMED` = 路径上每一行都已读过且结论确定；`PLAUSIBLE` = 有强证据但有一环未证实（会指明是哪一环）。所有结论都来自读代码，**没有一条在运行时复现过**。
+- **置信度含义:** `CONFIRMED` = 路径上每一行都已读过且结论确定；`PLAUSIBLE` = 有强证据但有一环未证实（会指明是哪一环）。所有结论都来自读代码，**没有一条在运行时复现过**（批次 0 修复的 16 条除外，哪些在运行时验证过、怎么验证的见各条目开头的"修复"一行）。
 - **严重度口径:** Critical = 安全边界绕过、数据丢失 / 损坏、核心路径崩溃或挂死；High = 常见路径行为错误且无绕过方式；Medium = 边界情况行为错误或功能降级；Low = 轻微。
 
 ---
@@ -366,6 +366,8 @@
 <a id="host-01"></a>
 #### HOST-01 · 插件 RPC 客户端：一把全局锁跨越整个请求周期、无超时、传输错误后不重置死连接
 
+- **修复（2026-11-28，`f2da2112`）:** `ws_client.rs` 的连接管理重写。锁只覆盖"取连接或建立连接"，请求 id → oneshot 的分发交给一个独立的读循环，一个慢调用不再挡住其它调用; 每次调用有 310 秒上限（服务端单次调用上限 300 秒加 10 秒余量），建连有 10 秒上限; 读循环遇到错误或对端关闭时把连接置空，并让在途的调用以错误结束，下一次调用自动重连。回归测试 3 个（`cargo test -p slab-app`）: 连接在没有 Close 握手的情况下断开后再次调用会重拨、慢调用不阻塞另一个调用、服务端不应答时按时放弃。修改前的失败运行没有留下记录。报告 3.3 的手动步骤（结束 slab-server 进程再启动，插件调用自动恢复）没有在真实桌面应用里做过，只由第一个单元测试覆盖同一情形。
+
 - **严重度:** Medium
 - **置信度:** CONFIRMED
 - **位置:** [`bin/slab-app/src-tauri/src/plugins/ws_client.rs:80-122`](../../../bin/slab-app/src-tauri/src/plugins/ws_client.rs#L80-L122)
@@ -501,6 +503,8 @@
 <a id="evt-01"></a>
 #### EVT-01 · 事件中心每线程通道永不回收
 
+- **修复（2026-11-28，`838c0c0e`; 三个回归测试随 `df9e8522` 先一步进入仓库）:** 线程不处于 `pending` / `running` / `interrupting`、并且已经没有订阅者时开始计时，空闲满 10 分钟的通道连同回放历史一起移除; 清理在新建通道时顺带执行，读取快照不再顺手创建通道。回归测试 3 个（`cargo test -p slab-app-core event_hub`）: 没有监听者的空闲通道被回收、有监听者的通道永不回收、读取未知线程的快照不分配通道。修改前的复现: 三个测试在旧代码上都失败，回收那一个里 33 个空闲线程的通道一个都没被移除。**没有回收的部分**是持久化那一侧: `persistence_senders` / `persistence_replay` 的每线程条目和常驻的落盘任务仍然只增不减，见第 5 节新增的第 21 项。
+
 - **严重度:** Low（随运行过的线程数线性增长的内存）
 - **置信度:** CONFIRMED
 - **位置:** [`crates/slab-app-core/src/infra/agent/event_hub.rs:87`](../../../crates/slab-app-core/src/infra/agent/event_hub.rs#L87)、[`event_hub.rs:638-640`](../../../crates/slab-app-core/src/infra/agent/event_hub.rs#L638-L640)、[`event_hub.rs:319-329`](../../../crates/slab-app-core/src/infra/agent/event_hub.rs#L319-L329)
@@ -530,6 +534,8 @@
 
 <a id="mb-01"></a>
 #### MB-01 · 移动端重连循环在"拨号超时"后终止，且 `_handleClosed` 不校验是哪个套接字关闭
+
+- **修复（2026-11-28，`922bb937`）:** 拨号本身失败（包括超时）时重连链不再断掉: 重连定时器的回调里，`open()` 失败后会再次安排重连; `_handleClosed` 只处理当前套接字的关闭，握手没完成就被替换掉的旧套接字关闭时不动新套接字; 重新拨号前先关掉被放弃的旧套接字。拨号超时（默认 5 秒）与单次请求超时（默认 30 秒）成为构造参数，测试用短超时。回归测试 2 个（`bun run test:mobile`）: 拨号超时后仍然重试到连上; 握手失败的旧套接字不能拆掉接替它的新套接字。修改前的复现: 两个测试在旧代码上都失败。没有在真机上验证。
 
 - **严重度:** Medium
 - **置信度:** CONFIRMED
@@ -626,6 +632,8 @@
 
 <a id="sbx-04"></a>
 #### SBX-04 · Linux Landlock 回退把 ReadOnly 与 WorkspaceWrite 并列处理: 只读基线下工作区和临时目录仍然可写
+
+- **修复（2026-11-28，`df9e8522`）:** `ReadOnly` 不再并入 `WorkspaceWrite` 的分支: 只读基线下只授予根目录的读权限，工作区和临时目录都不授予写权限。路径授权的计算拆成纯函数 `path_grants`，三种策略各有一个单元测试。**这台机器是 Windows，这些测试没有运行过**: 只做了以 `x86_64-unknown-linux-gnu` 为目标的类型检查（用 rustc 直接编译该文件和它的依赖，测试代码一并通过）。报告 3.3 的手动验证（没有 bwrap 的 Linux 上，只读基线下 `touch x` 被内核拒绝）同样没有做，留给有 Linux 环境的时候。
 
 - **严重度:** High
 - **置信度:** CONFIRMED
@@ -832,6 +840,8 @@
 
 <a id="plg-09"></a>
 #### PLG-09 · 插件 `fetch` 与 `Slab.api.request` 的 1MB 响应上限在整体读入之后才检查
+
+- **修复（2026-11-28，`d4ff2601`）:** 两处都改成边读边计数: 声明的 `Content-Length` 超过 1MB 时直接拒绝; 没有声明长度时，累计字节一超过上限就中止读取，不再先把整个响应体读进内存。`deno/mod.rs` 与 `host_api.rs` 各有一个测试，对一个不声明长度、不停发送的服务端发请求，断言读取在超过 1MB 时结束。修改前的复现: `host_api` 的测试在旧代码上以"读响应体失败"结束（它在尝试读完整个响应），`deno` 的测试在旧代码上一直读到 30 秒的执行超时。
 
 - **严重度:** Low
 - **置信度:** CONFIRMED
@@ -1443,7 +1453,7 @@ UI-01 来自第二阶段。第三阶段在这一块读了 `packages/slab-core/sr
 
 ## 5. 待确认项
 
-以下几处读到了可疑代码，但有一环没有核实到底，未计入正式发现。编号 1–4 来自第一阶段，5–9 来自第二阶段，10–15 来自第三阶段，16–19 来自第五阶段（2026-11-28，列在本节末的"收尾复核的定论"之后）。**每一条的最终去向见本节末的"收尾复核的定论"**，仍然待确认的几条在那里补了验证步骤：
+以下几处读到了可疑代码，但有一环没有核实到底，未计入正式发现。编号 1–4 来自第一阶段，5–9 来自第二阶段，10–15 来自第三阶段，16–19 来自第五阶段（2026-11-28，列在本节末的"收尾复核的定论"之后），20–21 来自批次 0 的修复（2026-11-28，列在最后）。**每一条的最终去向见本节末的"收尾复核的定论"**，仍然待确认的几条在那里补了验证步骤：
 
 1. **审批表只按 `call_id` 建键**（[`event_hub.rs:390-406`](../../../crates/slab-app-core/src/infra/agent/event_hub.rs#L390-L406)、[`event_hub.rs:643-645`](../../../crates/slab-app-core/src/infra/agent/event_hub.rs#L643-L645)）。这是进程级 Map；若两个并发线程（并行子代理）产生相同的工具调用 id，后注册的会覆盖先注册的，前者的审批横幅永远得不到决定。未核实: 本地模型解析出的工具调用 id 是否保证全局唯一。
 2. **`finalize_unresolved_tool_calls` 的"已应答"集合取自全部历史**（[`turn.rs:784-790`](../../../crates/slab-agent/src/turn.rs#L784-L790)）。若调用 id 跨轮重复，尾部未应答的调用会被误判为已应答，留下悬空的 `tool_calls`。依赖与上一条相同的未核实前提。
@@ -1530,6 +1540,16 @@ UI-01 来自第二阶段。第三阶段在这一块读了 `packages/slab-core/sr
 对已有待确认项的补充:
 
 - **第 9 项（`call_{index}`）:** `/v1/agents/responses` 的单轮路径在没有 id 时也用 `call_{index}` 兜底——非流式（[`single_shot.rs:299`](../../../crates/slab-app-core/src/domain/services/agent/response/single_shot.rs#L299)）与流式（[`single_shot.rs:799`](../../../crates/slab-app-core/src/domain/services/agent/response/single_shot.rs#L799)）都是，前者不经过流式装配器。用 `previous_response_id` 串起来的链上，每一轮的 id 都是 `call_0`。
+
+**批次 0 修复过程中新增的待确认项（2026-11-28）:**
+
+20. **移动端 harness 客户端: `send` 抛出时请求挂到超时。** `_request` 先把请求登记进 `_pending` 并启动 30 秒的定时器，然后才调用 `socket.send(...)`（[`harness_client.dart:253-265`](../../../flutter/slab-mobile/lib/data/harness/harness_client.dart#L253-L265)）。`send` 的返回类型是 `void`，它若抛出，异常直接从 `_request` 冒出去，`_pending` 里的这一条和它的定时器却要留到 30 秒后被超时回调清掉，那时已经没有人在等这个结果。量级很小（每个这样的请求多占一个条目 30 秒），记在这里是因为它与 MB-01 修的是同一个函数附近。没有核实: 生产用的适配层（`_channel.sink.add`）在什么状态下会抛出。验证: 用一个 `send` 必抛的假套接字调用 `sendRequest`，看异常抛出之后 `_pending` 是否为空。
+21. **事件中心持久化一侧的每线程条目仍然只增不减。** EVT-01 的修复只回收 UI 通道。`persistence_senders` 与 `persistence_replay` 的每线程条目从不移除，为每个线程常驻的落盘任务（`rollout_persistence.rs` 的 `spawn_rollout_persistence`）只在通道关闭时退出，而登记"这个线程已有任务"的集合（`domain/services/agent/mod.rs` 的 `rollout_observers`）同样从不移除。不能照 UI 通道的办法回收: 空闲的线程之后还可能续跑，任务一旦退出，之后的事件只会被缓冲进 `persistence_replay`（[`event_hub.rs:626-633`](../../../crates/slab-app-core/src/infra/agent/event_hub.rs#L626-L633)），不会再有人把它写进 rollout。量级: 每线程一个 `Vec` 加一把锁、一个 mpsc 发送端和一个 tokio 任务。验证: 长会话里反复派发子代理，看这两个 Map 的长度和任务数是否随线程数单调增长。修之前要先定"线程什么时候算结束"（归档或删除时解除订阅并结束任务），与 [SVC-01](#svc-01) 里"归档线程"的定义一起看。
+
+修复批次 0 时顺带发现、已在对应条目里一并修掉的（不另编号）:
+
+- **RUN-11:** `$ref` 之间的连续跳转同样会撑爆栈，与数组长度是两条互相独立的路径; 现在连续跳转超过 32 次即返回 400。
+- **RUN-12:** 运行时那份实现里判断"结尾是不是某个 stop 序列的前半截"的函数（`trailing_partial_marker_len`）按字节切窗口，窗口可能切在一个 UTF-8 字符的中间而 panic; 搬到 `slab-utils::thinking_markers` 时一并改成按字符边界取窗口。
 
 ## 6. 审计方法与覆盖范围
 
@@ -1674,13 +1694,19 @@ UI-01 来自第二阶段。第三阶段在这一块读了 `packages/slab-core/sr
 
 不在这轮范围里、三个阶段完全没有审过的: `crates/slab-agent` 的其余部分与 `infra/agent/` 的记忆、子代理、rollout 各文件，`packages/slab-desktop` / `slab-web` / `slab-components` / `slab-plugin-*`，`plugins/*` 源码。
 
+**批次 0 的修复（2026-11-28，从 `225a9aa7` 切出分支 `fix/logic-defects-batch-0`，同日经 PR #294 合入 `main`）** 的条件与前几个阶段不同: 这个会话可以改代码、可以运行构建与测试，Agent 不可用，全部在主循环里完成。每一条都先把证据链接重新读一遍核对代码，再按"先写一个会失败的测试、再修到通过"推进; 条目里凡写"修改前的复现"的，都是在未修改的代码上实际跑出了失败，只有 HOST-01 没有留下这样的记录。SBX-04 在这台 Windows 机器上只做了类型检查，测试没有运行。跑过的命令与数字见最终报告 3.3 的"批次 0 的验证结果"。
+
+批次 0 改动过的文件如下。没修的条目里引用这些文件的行号以 `225a9aa7` 为准，现在已经对不上: `bin/slab-server/src/api/middleware/trace.rs`（另新增 `trace/tests.rs`）、`bin/slab-server/src/api/v1/tasks/handler.rs`、`bin/slab-server/src/main.rs`、`bin/slab-js-runtime/src/infra/deno/mod.rs`、`bin/slab-runtime/src/infra/backends/ggml/llama/{engine,kv_cache_store}.rs`、`bin/slab-app/src-tauri/src/plugins/ws_client.rs`、`crates/slab-app-core/src/domain/services/chat/gbnf.rs`、`chat/local/reasoning.rs`、`domain/services/plugin.rs`、`plugin/package.rs`、`plugin/tests.rs`、`domain/services/task/mod.rs`、`crates/slab-app-core/src/infra/agent/event_hub.rs`、`infra/plugin_runtime/host_api.rs`、`crates/slab-config/src/pmid_service.rs`、`crates/slab-linux-sandbox/src/landlock.rs`、`crates/slab-plugin/src/{lib,registry}.rs`、`crates/slab-utils/src/thinking_markers.rs`、`flutter/slab-mobile/lib/data/harness/harness_client.dart`（另新增 `test/data/harness/harness_client_test.dart`）。其中 `main.rs` 被 SEC-07 引用，`harness_client.dart` 被 SEC-07、FE-01、MB-02 引用。
+
+合入时 `lint:rust` 是红的: 批次 0 新增的测试代码触发 clippy 9 处，直到收尾的全量 lint 才暴露。2026-12-04 在分支 `fix/logic-defects-batch-0-followups` 的提交 `b7a72c3f` 里改掉（只动测试代码，不改行为），并在本文件和最终报告里补上批次 0 的状态。以后的每一轮: 每修完一条就对涉及的 crate 跑一次 `cargo clippy -p <crate> --all-targets -- -D warnings`。
+
 ## 7. 处理顺序
 
 统一的处理顺序在[最终报告](logic-defect-scan-2026-11-27-final-report.md)第 3 节的"修复路线图"里（分批、批次之间的依赖、改动集中在哪些文件、怎么验证），以那里为准。摘要:
 
 | 批次 | 目标 | 条目 |
 |---|---|---|
-| 0 | 单点止血，改动都很小且互相独立 | SEC-03、SEC-05、RUN-11、RUN-12、RUN-08、DB-01、DB-02、SBX-04、PLG-01、PLG-02、PLG-08、PLG-09、HOST-01、MB-01、CFG-01、EVT-01 |
+| 0 | 单点止血，改动都很小且互相独立（已修复，2026-11-28） | SEC-03、SEC-05、RUN-11、RUN-12、RUN-08、DB-01、DB-02、SBX-04、PLG-01、PLG-02、PLG-08、PLG-09、HOST-01、MB-01、CFG-01、EVT-01 |
 | 1 | 网关的信任边界与沙盒闸门 | SEC-02、SEC-01、SEC-06、SEC-07、SEC-08、HOST-02、SBX-01、POL-02 |
 | 2 | 沙盒在各平台落实 | SBX-02、SBX-03、SBX-05、SBX-06、SBX-07、SBX-08、POL-03 |
 | 3 | 模型生命周期状态机 | RUN-05、RUN-06、RUN-14、RUN-15、FE-01、RUN-04、RUN-02、RUN-16、RUN-17、RUN-18、RUN-20 |

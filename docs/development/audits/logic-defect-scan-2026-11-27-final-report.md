@@ -1,26 +1,27 @@
 # 逻辑缺陷扫描：最终报告（2026-11-27）
 
-- **提交:** `225a9aa7`（`main`）。三个阶段的扫描、收尾复核与第五阶段都落在这个提交上，其后没有新提交。
-- **性质:** 只读代码审计，2026-11-27 至 28 日完成。源码未改动，没有运行构建或测试。**所有结论都来自读代码，没有一条在运行时复现过。**
+- **提交:** `225a9aa7`（`main`）。三个阶段的扫描、收尾复核与第五阶段都落在这个提交上，其后没有新提交。批次 0 的修复从它切出，2026-11-28 经 PR #294 合入 `main`（合并提交 `3d5691a3`）。
+- **性质:** 只读代码审计，2026-11-27 至 28 日完成。审计期间源码未改动，没有运行构建或测试。**所有结论都来自读代码，没有一条在运行时复现过。** 修复批次 0 时对其中 16 条做了运行时验证，范围见 3.3 的"批次 0 的验证结果"。
 - **证据:** [逻辑缺陷扫描明细](./logic-defect-scan-2026-11-27.md)。本报告只做归纳、排优先级和排路线，不引入明细之外的新发现。文中的 `[ID]` 链接指向明细的条目，条目里有逐行证据和核查过的调用方。
 - **读者:** 接手修复、但没有读过明细的人。
 - **严重度口径:** Critical = 安全边界绕过、数据丢失 / 损坏、核心路径崩溃或挂死；High = 常见路径行为错误且无绕过方式；Medium = 边界情况行为错误或功能降级；Low = 轻微。收尾复核按这把尺子把三个阶段的严重度统一重排过，变动见 1.3。
 
 - **第五阶段（2026-11-28）:** 审查前四个阶段"只覆盖一部分"的区域里没读过的部分，新增 12 条（[SEC-07](./logic-defect-scan-2026-11-27.md#sec-07)、[SEC-08](./logic-defect-scan-2026-11-27.md#sec-08) 为 High，[RUN-17](./logic-defect-scan-2026-11-27.md#run-17)、[RUN-18](./logic-defect-scan-2026-11-27.md#run-18)、[SVC-04](./logic-defect-scan-2026-11-27.md#svc-04) 为 Medium，[RUN-19](./logic-defect-scan-2026-11-27.md#run-19)、[RUN-20](./logic-defect-scan-2026-11-27.md#run-20)、[SVC-03](./logic-defect-scan-2026-11-27.md#svc-03)、[SVC-05](./logic-defect-scan-2026-11-27.md#svc-05)、[DB-03](./logic-defect-scan-2026-11-27.md#db-03)、[UI-03](./logic-defect-scan-2026-11-27.md#ui-03)、[UI-04](./logic-defect-scan-2026-11-27.md#ui-04) 为 Low），另有 6 处补充并入已有条目（CFG-01、PLG-08、SEC-01、SEC-04、SEC-06、FE-01）。合计 **71 条**，本报告的数字、分组与批次都已同步。页面层与数据层这一轮仍只读完了一部分，媒体后端只扫描了一遍，范围见 1.2 与明细第 6 节。
+- **修复·批次 0（2026-11-28）:** 批次 0 的 16 条已修复，经 PR #294 合入 `main`（合并提交 `3d5691a3`）。现在是**已修复 16 条、未修复 55 条**（未修复里 Critical 2、High 9、Medium 22、Low 22）。怎么修的、跑了哪些验证、哪条没验证到见 3.3 的"批次 0 的验证结果"，逐条的改动见明细各条目开头的"修复"一行。本报告第 1.4、2 节里对这 16 条的描述是修复前的状况，保留作证据。
 
 ## 1. 一页结论
 
 ### 1.1 数字
 
-| 严重度 | 条数 |
-|---|---|
-| Critical | 4 |
-| High | 12 |
-| Medium | 29 |
-| Low | 26 |
-| 合计 | 71 |
+| 严重度 | 条数 | 已修复（批次 0，2026-11-28） | 未修复 |
+|---|---|---|---|
+| Critical | 4 | 2 | 2 |
+| High | 12 | 3 | 9 |
+| Medium | 29 | 7 | 22 |
+| Low | 26 | 4 | 22 |
+| 合计 | 71 | 16 | 55 |
 
-全部未修复。相对三个阶段累计的 53 条: 撤销 1 条，新增 7 条，上调 4 条，没有降级。第五阶段（11-28）在此基础上又新增 12 条（High 2、Medium 3、Low 7），另有 6 处补充并入已有条目，没有调整已有条目的严重度。
+批次 0 修复之后: 已修复 16 条，其余 55 条未修复。相对三个阶段累计的 53 条: 撤销 1 条，新增 7 条，上调 4 条，没有降级。第五阶段（11-28）在此基础上又新增 12 条（High 2、Medium 3、Low 7），另有 6 处补充并入已有条目，没有调整已有条目的严重度。
 
 ### 1.2 覆盖到哪里
 
@@ -62,6 +63,8 @@
 
 ### 1.4 最该先处理的事（前八件来自收尾复核，后两件来自第五阶段）
 
+**批次 0 之后（2026-11-28）的状态:** 第 2 件（SEC-03、RUN-11）已修复; 第 7 件里的 SBX-04 已修复（运行时行为待 Linux 验证），SBX-03、SBX-05 仍在; 第 8 件里的 PLG-01、PLG-02 已修复。其余各件都还没有动，下一批是第 1 件，连同第 9、10 件（批次 1）。下面的正文是修复前的描述。
+
 1. **网关不校验请求来自谁，管理令牌只盖住一小半路由。** 默认配置（回环、无令牌）下任意网页可以连上工作区终端、驱动 Agent 并自行批准工具调用；配置令牌并对局域网开放后，插件安装、模型删除、推理接口等 13 组路由仍然不鉴权，其中推理接口还能让服务端读出本机图片。这是所有远程利用的总入口，PLG-01、PLG-08、RUN-11、SEC-06 的实际影响面都由它决定。证据: [`auth.rs:45`](../../../bin/slab-server/src/api/middleware/auth.rs#L45)、[`api/mod.rs:35-37`](../../../bin/slab-server/src/api/mod.rs#L35-L37)、[`harness/mod.rs:53-61`](../../../bin/slab-server/src/api/v1/agent/harness/mod.rs#L53-L61)、[`chat/local.rs:108-129`](../../../crates/slab-app-core/src/domain/services/chat/local.rs#L108-L129)。条目: [SEC-02](./logic-defect-scan-2026-11-27.md#sec-02)、[SEC-01](./logic-defect-scan-2026-11-27.md#sec-01)、[SEC-06](./logic-defect-scan-2026-11-27.md#sec-06)。
 2. **两个请求就能让整个服务不可用的点。** trace 中间件把任何请求体整体读进内存，任意网页不用预检就能打；结构化输出的 schema 编译器没有复杂度上限，一个几十字节的请求让进程栈溢出退出。桌面端不会自动重启 slab-server，所以后果是重启应用。两处都是局部修改。证据: [`trace.rs:121`](../../../bin/slab-server/src/api/middleware/trace.rs#L121)、[`gbnf.rs:561-597`](../../../crates/slab-app-core/src/domain/services/chat/gbnf.rs#L561-L597)。条目: [SEC-03](./logic-defect-scan-2026-11-27.md#sec-03)、[RUN-11](./logic-defect-scan-2026-11-27.md#run-11)。
 3. **沙盒的 fail-closed 闸门实际是 fail-open。** 不带目录启动、关闭工作区、Linux 没有可用机制、Windows 提权被拒，这四种情况下 Agent 的 shell 命令以服务进程的完整权限直接执行，连词法门禁都不经过。"替我审批"模式对 shell 命令的自动放行又是一份黑名单，两者叠加意味着被提示注入的 Agent 可以不弹审批、不经沙盒地执行联网命令。必须一起修。证据: [`bootstrap.rs:657-685`](../../../crates/slab-app-core/src/infra/agent/bootstrap.rs#L657-L685)、[`slab-shell-command/src/lib.rs:135-136`](../../../crates/slab-shell-command/src/lib.rs#L135-L136)、[`safety.rs:141-158`](../../../crates/slab-exec-policy/src/safety.rs#L141-L158)。条目: [SBX-01](./logic-defect-scan-2026-11-27.md#sbx-01)、[POL-02](./logic-defect-scan-2026-11-27.md#pol-02)。
@@ -78,7 +81,7 @@
 
 ## 2. 风险全景
 
-71 条按根因分成七组，另有三条单列。第五阶段新增的 12 条已经并进这张表。每条只归最贴切的一组；跨组的关联在正文里点出。
+71 条按根因分成七组，另有三条单列。第五阶段新增的 12 条已经并进这张表。每条只归最贴切的一组；跨组的关联在正文里点出。批次 0 修掉的 16 条仍留在各组里，用来解释根因。各组剩余的未修复条数: 2.1 剩 10 条（PLG-01、PLG-02、PLG-08 已修）、2.2 剩 12 条（SBX-04 已修）、2.3 剩 13 条（SEC-05、CFG-01、RUN-12 已修）、2.4 剩 8 条（RUN-08、DB-01、MB-01、HOST-01 已修）、2.5 剩 4 条（SEC-03、RUN-11、EVT-01、PLG-09 已修）、2.6 剩 3 条（DB-02 已修）、2.7 与 2.8 没有动。输入没有上限这一组修掉了一半，其中两个 Critical 都在这里; 剩下的两个 Critical（SEC-02、SBX-01）都在批次 1。
 
 | 组 | 条数 | 其中 Critical / High |
 |---|---|---|
@@ -234,7 +237,7 @@
 
 | 批次 | 目标 | 条目 | 依赖 |
 |---|---|---|---|
-| 0 | 单点止血，改动都很小且互相独立 | [SEC-03](./logic-defect-scan-2026-11-27.md#sec-03)、[SEC-05](./logic-defect-scan-2026-11-27.md#sec-05)、[RUN-11](./logic-defect-scan-2026-11-27.md#run-11)、[RUN-12](./logic-defect-scan-2026-11-27.md#run-12)、[RUN-08](./logic-defect-scan-2026-11-27.md#run-08)、[DB-01](./logic-defect-scan-2026-11-27.md#db-01)、[DB-02](./logic-defect-scan-2026-11-27.md#db-02)、[SBX-04](./logic-defect-scan-2026-11-27.md#sbx-04)、[PLG-01](./logic-defect-scan-2026-11-27.md#plg-01)、[PLG-02](./logic-defect-scan-2026-11-27.md#plg-02)、[PLG-08](./logic-defect-scan-2026-11-27.md#plg-08)、[PLG-09](./logic-defect-scan-2026-11-27.md#plg-09)、[HOST-01](./logic-defect-scan-2026-11-27.md#host-01)、[MB-01](./logic-defect-scan-2026-11-27.md#mb-01)、[CFG-01](./logic-defect-scan-2026-11-27.md#cfg-01)、[EVT-01](./logic-defect-scan-2026-11-27.md#evt-01) | 无。建议最先合入 |
+| 0 | 单点止血，改动都很小且互相独立（**已修复**，2026-11-28 经 PR #294 合入） | [SEC-03](./logic-defect-scan-2026-11-27.md#sec-03)、[SEC-05](./logic-defect-scan-2026-11-27.md#sec-05)、[RUN-11](./logic-defect-scan-2026-11-27.md#run-11)、[RUN-12](./logic-defect-scan-2026-11-27.md#run-12)、[RUN-08](./logic-defect-scan-2026-11-27.md#run-08)、[DB-01](./logic-defect-scan-2026-11-27.md#db-01)、[DB-02](./logic-defect-scan-2026-11-27.md#db-02)、[SBX-04](./logic-defect-scan-2026-11-27.md#sbx-04)、[PLG-01](./logic-defect-scan-2026-11-27.md#plg-01)、[PLG-02](./logic-defect-scan-2026-11-27.md#plg-02)、[PLG-08](./logic-defect-scan-2026-11-27.md#plg-08)、[PLG-09](./logic-defect-scan-2026-11-27.md#plg-09)、[HOST-01](./logic-defect-scan-2026-11-27.md#host-01)、[MB-01](./logic-defect-scan-2026-11-27.md#mb-01)、[CFG-01](./logic-defect-scan-2026-11-27.md#cfg-01)、[EVT-01](./logic-defect-scan-2026-11-27.md#evt-01) | 无。已合入；合入时 `lint:rust` 是红的，收尾提交是 `b7a72c3f`，见 3.3 |
 | 1 | 网关的信任边界与沙盒闸门 | [SEC-02](./logic-defect-scan-2026-11-27.md#sec-02)、[SEC-01](./logic-defect-scan-2026-11-27.md#sec-01)、[SEC-06](./logic-defect-scan-2026-11-27.md#sec-06)、[HOST-02](./logic-defect-scan-2026-11-27.md#host-02)、[SBX-01](./logic-defect-scan-2026-11-27.md#sbx-01)、[POL-02](./logic-defect-scan-2026-11-27.md#pol-02)、[SEC-07](./logic-defect-scan-2026-11-27.md#sec-07)、[SEC-08](./logic-defect-scan-2026-11-27.md#sec-08) | 无。批次 2 与批次 6 以它为前提; SEC-07 要先定下 WebSocket 用什么通道带令牌，和 SEC-01 一起改 |
 | 2 | 沙盒在各平台落实 | [SBX-02](./logic-defect-scan-2026-11-27.md#sbx-02)、[SBX-03](./logic-defect-scan-2026-11-27.md#sbx-03)、[SBX-05](./logic-defect-scan-2026-11-27.md#sbx-05)、[SBX-06](./logic-defect-scan-2026-11-27.md#sbx-06)、[SBX-07](./logic-defect-scan-2026-11-27.md#sbx-07)、[SBX-08](./logic-defect-scan-2026-11-27.md#sbx-08)、[POL-03](./logic-defect-scan-2026-11-27.md#pol-03) | 批次 1 的 SBX-01: "被挡住"先得真的挡住 |
 | 3 | 模型生命周期状态机 | [RUN-05](./logic-defect-scan-2026-11-27.md#run-05)、[RUN-06](./logic-defect-scan-2026-11-27.md#run-06)、[RUN-14](./logic-defect-scan-2026-11-27.md#run-14)、[RUN-15](./logic-defect-scan-2026-11-27.md#run-15)、[FE-01](./logic-defect-scan-2026-11-27.md#fe-01)、[RUN-04](./logic-defect-scan-2026-11-27.md#run-04)、[RUN-02](./logic-defect-scan-2026-11-27.md#run-02)、[RUN-16](./logic-defect-scan-2026-11-27.md#run-16)、[RUN-17](./logic-defect-scan-2026-11-27.md#run-17)、[RUN-18](./logic-defect-scan-2026-11-27.md#run-18)、[RUN-20](./logic-defect-scan-2026-11-27.md#run-20) | 无硬依赖；与批次 4 改同一个 `engine.rs`，先做; RUN-17、RUN-18、RUN-20 改的是云模型路径（`llm/cloud.rs`、`chat/cloud.rs`、`agent/compact.rs`），RUN-17 的收尾规则要和 RUN-05 一起定 |
@@ -243,13 +246,13 @@
 | 6 | 插件隔离模型 | [PLG-03](./logic-defect-scan-2026-11-27.md#plg-03)、[PLG-04](./logic-defect-scan-2026-11-27.md#plg-04)、[PLG-05](./logic-defect-scan-2026-11-27.md#plg-05)、[PLG-06](./logic-defect-scan-2026-11-27.md#plg-06)、[PLG-07](./logic-defect-scan-2026-11-27.md#plg-07)、[HOST-03](./logic-defect-scan-2026-11-27.md#host-03)、[HOST-04](./logic-defect-scan-2026-11-27.md#host-04) | 批次 1；设计改动较大，建议单独评审 |
 | 7 | 其余收尾 | [SEC-04](./logic-defect-scan-2026-11-27.md#sec-04)、[AGT-01](./logic-defect-scan-2026-11-27.md#agt-01)、[UI-01](./logic-defect-scan-2026-11-27.md#ui-01)、[UI-02](./logic-defect-scan-2026-11-27.md#ui-02)、[RUN-13](./logic-defect-scan-2026-11-27.md#run-13)、[SVC-01](./logic-defect-scan-2026-11-27.md#svc-01)、[RUN-19](./logic-defect-scan-2026-11-27.md#run-19)、[SVC-03](./logic-defect-scan-2026-11-27.md#svc-03)、[SVC-04](./logic-defect-scan-2026-11-27.md#svc-04)、[SVC-05](./logic-defect-scan-2026-11-27.md#svc-05)、[DB-03](./logic-defect-scan-2026-11-27.md#db-03)、[UI-03](./logic-defect-scan-2026-11-27.md#ui-03)、[UI-04](./logic-defect-scan-2026-11-27.md#ui-04) | 无 |
 
-POL-04 已撤销，不需要处理。前八件事的对应关系: 第 1 件是批次 1，第 2 件在批次 0，第 3 件跨批次 1 与 2，第 4 件是批次 4，第 5 件是批次 3，第 6 件是批次 5，第 7 件跨批次 0 与 2，第 8 件在批次 0。第五阶段加的两件（第 9 件 SEC-07、第 10 件 SEC-08）都在批次 1。
+POL-04 已撤销，不需要处理。前八件事的对应关系: 第 1 件是批次 1，第 2 件在批次 0，第 3 件跨批次 1 与 2，第 4 件是批次 4，第 5 件是批次 3，第 6 件是批次 5，第 7 件跨批次 0 与 2，第 8 件在批次 0。第五阶段加的两件（第 9 件 SEC-07、第 10 件 SEC-08）都在批次 1。批次 0 已于 2026-11-28 合入 `main`，下一批是批次 1。
 
 ### 3.2 通用验证
 
 每一批合入前都跑一遍与改动相关的部分。命令都是仓库根目录的脚本:
 
-- **Rust:** `bun run lint:rust`（格式检查加 clippy，全 workspace、all-targets、警告即错误）、`bun run check:rust`、`bun run test:rust:cargo`（`cargo test --workspace`）。只动了少数 crate 时可以先跑 `cargo test -p <crate>` 缩小范围。
+- **Rust:** `bun run lint:rust`（格式检查加 clippy，全 workspace、all-targets、警告即错误）、`bun run check:rust`、`bun run test:rust:cargo`（`cargo test --workspace`）。只动了少数 crate 时可以先跑 `cargo test -p <crate>` 缩小范围。每修完一条就对涉及的 crate 跑一次 `cargo clippy -p <crate> --all-targets -- -D warnings`，不要把 `lint:rust` 留到收尾: 批次 0 的测试代码里有 9 处 clippy 报错，直到收尾才暴露，合入时这一项是红的。
 - **网关:** `bun run test:server`（会先构建 slab-server）。
 - **前端:** `bun run test:frontend`、`bun run check:frontend`。
 - **移动端:** `bun run check:mobile`、`bun run test:mobile`。
@@ -274,6 +277,28 @@ POL-04 已撤销，不需要处理。前八件事的对应关系: 第 1 件是�
 | MB-01 | [`harness_client.dart`](../../../flutter/slab-mobile/lib/data/harness/harness_client.dart) | 单元测试: 拨号超时后仍会再次重连；旧套接字关闭不影响新套接字 |
 | CFG-01 | [`pmid_service.rs`](../../../crates/slab-config/src/pmid_service.rs) | 向 `providers.registry` 粘贴一条 id 全新、密钥为占位符的条目，保存后该条目得不到别的厂商的密钥 |
 | EVT-01 | [`event_hub.rs`](../../../crates/slab-app-core/src/infra/agent/event_hub.rs) | 长会话反复派发子代理后，通道数不再单调增长 |
+
+**批次 0 的验证结果（2026-11-28）**
+
+16 条的改动都在分支 `fix/logic-defects-batch-0` 上，2026-11-28 经 PR #294 合入 `main`（合并提交 `3d5691a3`）。合入前在分支上跑过的:
+
+| 命令 | 结果 |
+|---|---|
+| `cargo test -p <crate>`（逐条修完后） | slab-server 123 过、slab-app-core 674 过、slab-config 82 过、slab-runtime 80 过、slab-js-runtime 68 过、slab-app 35 过，都没有失败 |
+| `bun run test:rust:cargo` | 2768 过、0 败、14 忽略（120 个测试二进制） |
+| `bun run check:rust` | 通过 |
+| `bun run lint:rust` | **失败**: 批次 0 新增的测试代码触发 clippy 9 处（`missing_panics_doc` 1、`large_stack_arrays` 1、`err_expect` 7）。合入之后才修，见本节末尾 |
+| `bun run test:sandbox` | 32 过 |
+| `bun run test:server` | 14 过、1 败。失败的是 `smoke/server-api.smoke.test.ts` 的 "serves health, OpenAPI docs, and a complete smoke coverage map"，基线上就失败（覆盖表比 OpenAPI 的路由少一条） |
+| `bun run test:e2e:core` | 13 过、1 败。失败的是 `agent.test.ts` 的 "completes a shell turn that backgrounds a long-lived child"，基线上就失败（153 秒，上限 150 秒） |
+| `bun run check:mobile` | 分析器输出与基线逐行相同（36 条存量提示） |
+| `bun run test:mobile` | 150 过（基线 148 过，多出来的 2 个是 MB-01 的回归测试） |
+
+在真实构建的 `slab-server` 上做过的手动对照（就是上面"批次 0"那张表里的手动步骤，由脚本发起）: DB-01——被结束的进程留下的 `running` 任务在下次启动后变成 `interrupted`; SEC-03——向 `POST /health` 发 256 MiB 的请求体，立即得到 405、实际上传 0 字节，向不存在的路径发无限长的请求体，8 MiB 时得到 404; SEC-05——设置更新里的令牌和对话里的问题都不在日志里，请求行照常记录; RUN-11——`maxItems: 1000000` 得到 400，30 个可选属性的对象不再报错，进程始终存活。
+
+没有验证到的: SBX-04 的运行时行为（这台机器是 Windows，只做了类型检查）; HOST-01 的手动步骤（没有在真实桌面应用里结束再启动 slab-server）; RUN-08 与 RUN-12 在真实模型上的触发（只有单元测试）; MB-01 没有在真机上跑; PLG-01 / 02 / 08 / 09 只有单元测试。
+
+`lint:rust` 的收尾（2026-12-04）: 分支 `fix/logic-defects-batch-0-followups` 的提交 `b7a72c3f` 改掉那 9 处（都是测试代码，不改行为），之后 `bun run lint:rust` 通过，slab-js-runtime、slab-app、slab-app-core 的 `cargo test` 重跑无失败。
 
 **批次 1 · 网关的信任边界与沙盒闸门**
 
@@ -334,7 +359,7 @@ POL-04 已撤销，不需要处理。前八件事的对应关系: 第 1 件是�
 ### 4.2 置信度
 
 - 明细里的 `CONFIRMED` 指路径上每一行都读过、结论由代码直接给出；`PLAUSIBLE` 指有强证据但有一环没有证实，条目里写明是哪一环。
-- 整体为 `PLAUSIBLE` 的 4 条: RUN-01、RUN-08、RUN-09、RUN-10。其余 67 条为 `CONFIRMED`。第五阶段新增的 12 条全部是 `CONFIRMED`，但其中 SEC-07、SEC-08、SVC-04、UI-03 的实际表现同样没有在运行时看过。
+- 整体为 `PLAUSIBLE` 的 4 条: RUN-01、RUN-08、RUN-09、RUN-10。其余 67 条为 `CONFIRMED`。第五阶段新增的 12 条全部是 `CONFIRMED`，但其中 SEC-07、SEC-08、SVC-04、UI-03 的实际表现同样没有在运行时看过。批次 0 修复的 16 条里，RUN-08 的触发条件（引擎拒绝装载快照）在真实模型上没有出现过，修复只在单元测试里用构造出来的失败验证过。
 - 即便是 `CONFIRMED`，也有相当一部分含有一环依赖真机行为而未实测: POL-02、SBX-06、SBX-07、DB-01 各有一个子点；SBX-03、SBX-05、PLG-03、PLG-04、PLG-05、FE-01、HOST-02 的实际表现没有在运行时看过；收尾复核新增的 6 条（除 PLG-09）同样如此。
 - "没有守卫"这类否定结论的可靠程度以读过的范围为界。
 
@@ -346,6 +371,7 @@ POL-04 已撤销，不需要处理。前八件事的对应关系: 第 1 件是�
 |---|---|
 | macOS | seatbelt 下 `/dev/null` 可能不可写 |
 | Linux | bwrap 的只读 bind mount 可能被硬链接绕过；沙盒内可能经 AF_UNIX 到达用户会话总线 |
+| Linux | SBX-04 修复后的运行时行为: 没有 bwrap 的主机上，只读基线下 `touch x` 是否被内核拒绝（批次 0 只做了类型检查，那三个测试没有运行过） |
 | Windows 真机 | 提权 provisioning 在大目录上可能超过 30 秒 |
 | 真实云模型 | 原生流式 tool call 缺 id 时的兜底 id 会跨轮重复 |
 | 真实本地模型 | RUN-01 的前提——模型是否输出固定的 `call_id` |
@@ -355,9 +381,9 @@ POL-04 已撤销，不需要处理。前八件事的对应关系: 第 1 件是�
 | 真机 | git 面板再次点同一个文件时，diff 编辑器是否复用旧内容 |
 | 真机 | 删除已加载的模型之后，显存何时释放 |
 
-后四项是第五阶段新增的，验证步骤在明细第 5 节的第 16–19 项。
+后四项是第五阶段新增的，验证步骤在明细第 5 节的第 16–19 项。Linux 一栏的第二行是批次 0 留下的。
 
-另外有一项没有计入发现，但会影响上面几条的后果: 桌面宿主在 slab-server 异常退出时只打一条日志，不重启（[`setup/sidecar.rs:154-162`](../../../bin/slab-app/src-tauri/src/setup/sidecar.rs#L154-L162)）。SEC-03 与 RUN-11 修完后，建议把"崩溃后自动重启或给出明确提示"作为加固项一起做。
+另外有一项没有计入发现，但会影响上面几条的后果: 桌面宿主在 slab-server 异常退出时只打一条日志，不重启（[`setup/sidecar.rs:154-162`](../../../bin/slab-app/src-tauri/src/setup/sidecar.rs#L154-L162)）。SEC-03 与 RUN-11 修完后，建议把"崩溃后自动重启或给出明确提示"作为加固项一起做。（这两条已在批次 0 修复，这项加固还没有做。）
 
 ### 4.4 复核怎么做的
 
@@ -366,6 +392,7 @@ POL-04 已撤销，不需要处理。前八件事的对应关系: 第 1 件是�
 - 整个过程只读代码。本次会话不能运行 git、构建与测试，提交号是从 `.git` 的引用文件读出来的，"工作区没有未提交的源码改动"依据的是会话开始时的状态。
 - 待确认项与遗留线索的定论同样只靠读代码；需要 wry、minijinja 这类第三方行为的地方，读的是本机 cargo registry 里的对应版本源码（wry 0.57.0、minijinja 2.24.0）。
 - 第五阶段（11-28）同样只读代码，提交仍是 `225a9aa7`，没有行号漂移。那个会话里 Bash 可用，但只跑了 `grep` / `wc` / `find` 这类只读命令，没有跑构建与测试; 第三方行为核对的是 genai 0.6.5、tungstenite 0.28.0 / 0.29.0、axum 0.8.9、tonic 0.14.6 的源码。
+- 批次 0 的修复（2026-11-28）不再是只读: 改了源码，运行了构建与测试。明细里写"修改前的复现"的，是在未修改的代码上实际跑出的失败; 在真实构建的 `slab-server` 上做过的对照和全量验证的数字见 3.3。没有在运行时验证过的: SBX-04（这台机器是 Windows）、HOST-01 的手动步骤、MB-01 在真机上的表现、RUN-08 与 RUN-12 在真实模型上的触发。
 
 ## 5. 已排除的线索
 
