@@ -131,6 +131,7 @@ export async function createE2eEnvironment(
   const serverBind = `127.0.0.1:${serverPort}`
   const serverBaseUrl = `http://${serverBind}`
   const uiBaseUrl = `http://127.0.0.1:${uiPort}`
+  const corsOrigins = e2eCorsOrigins(uiBaseUrl, uiPort)
 
   mkdirSync(persistentE2eRootDir, { recursive: true })
   const rootDir = mkdtempSync(join(persistentE2eRootDir, "run-"))
@@ -172,6 +173,7 @@ export async function createE2eEnvironment(
     ? { enabled: true, memoryRoot: join(rootDir, "memories"), model: "slab-llama" }
     : undefined
   writeSettingsDocument(settingsPath, {
+    corsOrigins,
     databaseUrl: sqliteUrlForPath(databasePath),
     modelConfigDir,
     pluginsDir,
@@ -181,6 +183,7 @@ export async function createE2eEnvironment(
     ...(agentMemories ? { agentMemories } : {}),
   })
   writeSettingsDocument(settingsOverlayPath, {
+    corsOrigins,
     databaseUrl: sqliteUrlForPath(databasePath),
     modelConfigDir,
     pluginsDir,
@@ -365,7 +368,7 @@ export async function startE2eRuntime(
     // hit the 30s GPU-acquire timeout and fail. The model loads once; this only
     // sets how many concurrent inference sequences the n_ctx budget serves.
     SLAB_BACKEND_CAPACITY: String(process.env.SLAB_E2E_CONCURRENCY ?? 2),
-    SLAB_CORS_ORIGINS: `${testEnv.uiBaseUrl},http://localhost:${testEnv.uiPort}`,
+    SLAB_CORS_ORIGINS: e2eCorsOrigins(testEnv.uiBaseUrl, testEnv.uiPort).join(","),
     SLAB_DATABASE_URL: testEnv.databaseUrl,
     SLAB_ENABLE_SWAGGER: "true",
     SLAB_LOG: e2eLogLevel,
@@ -457,7 +460,7 @@ export async function startScriptedE2eRuntime(
     CARGO: cargoShimPath,
     NO_COLOR: "1",
     SLAB_BIND: testEnv.serverBind,
-    SLAB_CORS_ORIGINS: `${testEnv.uiBaseUrl},http://localhost:${testEnv.uiPort}`,
+    SLAB_CORS_ORIGINS: e2eCorsOrigins(testEnv.uiBaseUrl, testEnv.uiPort).join(","),
     SLAB_DATABASE_URL: testEnv.databaseUrl,
     SLAB_E2E_MODE: "1",
     SLAB_ENABLE_SWAGGER: "true",
@@ -857,10 +860,19 @@ function isFailedTaskStatus(status: string): boolean {
   return status === "failed" || status === "cancelled" || status === "interrupted"
 }
 
+/** Browser origins the e2e UI is served from. The dev shells sit on fixed ports
+ * that the gateway's built-in origin list names; this stack's Vite listens on a
+ * random one, so the origin has to be declared through the configured list —
+ * the gateway refuses a WebSocket whose `Origin` names neither. */
+function e2eCorsOrigins(uiBaseUrl: string, uiPort: number): string[] {
+  return [uiBaseUrl, `http://localhost:${uiPort}`]
+}
+
 function writeSettingsDocument(
   path: string,
   options: {
     agentMemories?: { enabled: boolean; memoryRoot?: string; model?: string }
+    corsOrigins: string[]
     databaseUrl: string
     modelConfigDir: string
     pluginsDir: string
@@ -946,6 +958,9 @@ function writeSettingsDocument(
         },
         server: {
           address: options.serverBind,
+          cors: {
+            allowed_origins: options.corsOrigins,
+          },
           swagger: {
             enabled: true,
           },
