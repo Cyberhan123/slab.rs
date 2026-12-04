@@ -658,7 +658,7 @@ async fn package_sources_other_than_http_are_rejected() {
 
     for source in sources {
         let error =
-            load_package_bytes(&source).await.err().expect("only http(s) sources are accepted");
+            load_package_bytes(&source).await.expect_err("only http(s) sources are accepted");
         assert!(matches!(error, AppCoreError::BadRequest(_)), "{source}: {error}");
     }
 }
@@ -686,8 +686,7 @@ async fn package_downloads_stop_at_the_size_limit() {
     let error =
         load_package_bytes_limited(&format!("http://{addr}/example.plugin.slab"), 64 * 1024)
             .await
-            .err()
-            .expect("an oversized package must be rejected");
+            .expect_err("an oversized package must be rejected");
 
     assert!(
         matches!(&error, AppCoreError::BadRequest(message) if message.contains("exceeds")),
@@ -715,8 +714,7 @@ async fn a_declared_length_above_the_limit_is_rejected_before_reading() {
     let started = std::time::Instant::now();
     let error = load_package_bytes(&format!("http://{addr}/example.plugin.slab"))
         .await
-        .err()
-        .expect("an oversized package must be rejected");
+        .expect_err("an oversized package must be rejected");
 
     assert!(
         matches!(&error, AppCoreError::BadRequest(message) if message.contains("exceeds")),
@@ -805,7 +803,7 @@ async fn url_installs_require_a_hash_unless_they_reinstall_the_recorded_source()
         ("a wrong hash", install("recorded-plugin", &recorded, Some(&"0".repeat(64)))),
     ];
     for (label, command) in cases {
-        let error = service.install_plugin(command).await.err().expect(label);
+        let error = service.install_plugin(command).await.expect_err(label);
         assert!(matches!(error, AppCoreError::BadRequest(_)), "{label}: {error}");
     }
 }

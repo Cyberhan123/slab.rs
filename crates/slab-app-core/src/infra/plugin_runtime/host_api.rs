@@ -141,15 +141,14 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
                 .await
                 .expect("response head");
-            let chunk = [b'x'; 64 * 1024];
+            let chunk = vec![b'x'; 64 * 1024];
             while socket.write_all(&chunk).await.is_ok() {}
         });
 
         let error =
             execute_plugin_api_request(&format!("http://{addr}"), &request("GET", "/v1/models"))
                 .await
-                .err()
-                .expect("an oversized response must be rejected");
+                .expect_err("an oversized response must be rejected");
 
         assert!(error.contains("exceeds"), "{error}");
     }

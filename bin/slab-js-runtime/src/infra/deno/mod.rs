@@ -468,6 +468,12 @@ pub struct DenoPluginExecutor {
 
 impl DenoPluginExecutor {
     /// Creates a new executor bound to the provided runtime host.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the HTTP client used for plugin `fetch` cannot be built. The
+    /// builder is only given a timeout and a redirect policy, so this is a
+    /// programming error rather than a runtime condition.
     pub fn new(host: Arc<dyn RuntimeHost>) -> Self {
         let http = reqwest::Client::builder()
             .timeout(FETCH_TIMEOUT)
@@ -1439,7 +1445,7 @@ mod tests {
             let mut buffer = [0u8; 1024];
             let _ = socket.read(&mut buffer).await.unwrap();
             socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").await.unwrap();
-            let chunk = [b'x'; 64 * 1024];
+            let chunk = vec![b'x'; 64 * 1024];
             while socket.write_all(&chunk).await.is_ok() {}
         });
 

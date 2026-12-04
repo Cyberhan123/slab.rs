@@ -337,7 +337,7 @@ mod tests {
         });
         let client = PluginRpcWsClient::new(endpoint);
 
-        let error = client.call(&call("first.fn")).await.err().expect("the dropped call fails");
+        let error = client.call(&call("first.fn")).await.expect_err("the dropped call fails");
         assert!(!error.contains("failed to send"), "{error}");
         let response = client.call(&call("second.fn")).await.expect("the next call redials");
 
@@ -388,8 +388,7 @@ mod tests {
         let error = tokio::time::timeout(Duration::from_secs(2), client.call(&call("silent.fn")))
             .await
             .expect("a call does not wait for the server's own five-minute limit")
-            .err()
-            .expect("an unanswered call fails");
+            .expect_err("an unanswered call fails");
 
         assert!(error.contains("timed out"), "{error}");
     }
