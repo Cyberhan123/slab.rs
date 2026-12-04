@@ -111,9 +111,12 @@ export function usePluginsPage() {
   // Require an explicit "I've reviewed the permissions" acknowledgement before
   // installing, so users never import a pack without at least seeing its asks.
   const canImport = Boolean(importFile && !importPluginPending && hasReviewedPermissions);
+  // The server verifies a URL install against the package's SHA256 and refuses
+  // one without it, so the hash is part of what makes the form complete.
   const canInstallFromUrl =
     urlInstallPluginId.trim().length > 0 &&
     urlInstallPackageUrl.trim().length > 0 &&
+    urlInstallPackageSha256.trim().length > 0 &&
     !installPluginMutation.isPending;
 
   const deferredSearchQuery = useDeferredValue(searchQuery);
@@ -384,7 +387,7 @@ export function usePluginsPage() {
         body: {
           pluginId: urlInstallPluginId.trim(),
           packageUrl: urlInstallPackageUrl.trim(),
-          packageSha256: urlInstallPackageSha256.trim() || undefined,
+          packageSha256: urlInstallPackageSha256.trim(),
           version: urlInstallVersion.trim() || undefined,
         },
       });

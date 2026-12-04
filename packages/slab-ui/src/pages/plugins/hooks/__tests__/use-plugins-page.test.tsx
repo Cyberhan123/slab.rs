@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderHook } from "vitest-browser-react";
 import type { ReactNode } from "react";
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 
-const { parsePluginPackManifestMock } = vi.hoisted(() => ({
+const { parsePluginPackManifestMock, installMutationMock } = vi.hoisted(() => ({
   parsePluginPackManifestMock: vi.fn<(file: File) => Promise<null>>(),
+  installMutationMock: vi.fn<(variables: unknown) => Promise<unknown>>(),
 }))
 
 vi.mock("@slab/i18n", () => ({
@@ -20,7 +21,8 @@ vi.mock("@slab/ui/hooks/use-header", () => ({
 vi.mock("@slab/api", () => ({
   default: {
     useMutation: () => ({
-      mutateAsync: vi.fn<() => Promise<void>>(),
+      mutateAsync: installMutationMock,
+      isPending: false,
     }),
     useQuery: () => ({
       data: [],
@@ -55,6 +57,10 @@ function wrapper({ children }: { children: ReactNode }) {
 }
 
 describe("usePluginsPage", () => {
+  beforeEach(() => {
+    installMutationMock.mockReset();
+  });
+
   it("treats a null import preview as a reviewable parse failure", async () => {
     parsePluginPackManifestMock.mockResolvedValueOnce(null);
     const { result, act } = await renderHook(() => usePluginsPage(), { wrapper });
@@ -73,4 +79,53 @@ describe("usePluginsPage", () => {
 
     expect(result.current.canImport).toBe(true);
   });
+
+  it("keeps a URL install unavailable until the package SHA256 is filled in", async () => {
+    const { result, act } = await renderHook(() => usePluginsPage(), { wrapper });
+
+    await act(async () => {
+      result.current.setUrlInstallPluginId("demo");
+      result.current.setUrlInstallPackageUrl("https://example.com/demo.plugin.slab");
+    });
+
+    // The server refuses a URL install that carries no hash; offering the
+    // button anyway would only hand the user a 400.
+    expect(result.current.canInstallFromUrl).toBe(false);
+
+    await act(async () => {
+      await result.current.handleInstallFromUrl();
+    });
+    expect(installMutationMock).not.toHaveBeenCalled();
+
+    await act(async () => {
+      result.current.setUrlInstallPackageSha256(SHA256);
+    });
+    expect(result.current.canInstallFromUrl).toBe(true);
+  });
+
+  it("sends the package SHA256 with a URL install", async () => {
+    installMutationMock.mockResolvedValue({ name: "Demo" });
+    const { result, act } = await renderHook(() => usePluginsPage(), { wrapper });
+
+    await act(async () => {
+      result.current.setUrlInstallPluginId("demo");
+      result.current.setUrlInstallPackageUrl("https://example.com/demo.plugin.slab");
+      result.current.setUrlInstallPackageSha256(`  ${SHA256}  `);
+    });
+
+    await act(async () => {
+      await result.current.handleInstallFromUrl();
+    });
+
+    expect(installMutationMock).toHaveBeenCalledWith({
+      body: {
+        pluginId: "demo",
+        packageUrl: "https://example.com/demo.plugin.slab",
+        packageSha256: SHA256,
+        version: undefined,
+      },
+    });
+  });
 });
+
+const SHA256 = "ab".repeat(32);

@@ -90,8 +90,14 @@ export function InstallPluginUrlDialog({
               value={packageSha256}
               onChange={(event) => onPackageSha256Change(event.currentTarget.value)}
               disabled={pending}
+              required
+              aria-required="true"
+              aria-describedby="plugin-url-install-sha-hint"
               data-testid="plugin-url-install-sha"
             />
+            <p id="plugin-url-install-sha-hint" className="text-xs text-muted-foreground">
+              {t('pages.plugins.dialogs.urlInstall.packageSha256Hint')}
+            </p>
           </label>
 
           <label className="grid gap-2">
