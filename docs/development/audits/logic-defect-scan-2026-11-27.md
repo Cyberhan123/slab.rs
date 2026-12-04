@@ -8,8 +8,9 @@
 - **收尾复核（第四阶段）:** **最终复核于 `225a9aa7`**（与第二、三阶段是同一提交，其后没有新提交）。11-27 夜至 28 日完成对账与清算: Critical、High 与第三阶段 13 条逐个位置链接复核，其余条目复核主证据；第 5 节的待确认项与交接记忆里的未核实线索逐条定论；按上面的严重度口径统一重排。结果是 **59 条**: 撤销 1 条（POL-04），新增 7 条（SEC-06、HOST-04、PLG-08、PLG-09、RUN-14、RUN-15、RUN-16），上调 4 条（SEC-03、RUN-11 到 Critical，SBX-05、RUN-03 到 High）。面向修复的统一版本见[最终报告](logic-defect-scan-2026-11-27-final-report.md)，本文件保留为证据。
 - **第五阶段:** 2026-11-28 续做于同一提交（仍是 `225a9aa7`），审查前四个阶段"只覆盖一部分"的区域里没读过的部分。做到哪里、新增了多少条见本行后面的更新与第 6 节的"第五阶段的实际覆盖"。目前已写入: 推理运行时与 Agent 服务层的尾巴（新增 5 条: RUN-17、RUN-18、RUN-19、RUN-20、SVC-03）; 页面层（新增 3 条: SEC-07、UI-03、UI-04，另有 5 条并入已有条目）; 数据层与媒体任务、网关与桌面宿主的小尾巴（新增 4 条: SEC-08、SVC-04、SVC-05、DB-03，另有 1 处并入 SEC-01）。**第五阶段到此收尾**: 页面层、数据层都只读完了一部分，媒体后端只做了扫描，没读的逐文件清单同样在第 6 节。
 - **修复·批次 0（2026-11-28）:** 在分支 `fix/logic-defects-batch-0` 上修了批次 0 的 16 条（SEC-03、SEC-05、RUN-11、RUN-12、RUN-08、DB-01、DB-02、SBX-04、PLG-01、PLG-02、PLG-08、PLG-09、HOST-01、MB-01、CFG-01、EVT-01），经 PR #294 合入 `main`（合并提交 `3d5691a3`），各条的提交见条目开头的"修复"一行。这一轮不再只是读代码: 能写回归测试的条目都按"先写一个会失败的测试、再修到通过"来做，其中 HOST-01 没有留下修改前的失败记录; SEC-03 / SEC-05、RUN-11、DB-01 另在真实构建的 `slab-server` 上做了修复前后的对照。仍未能验证的只有 SBX-04 的运行时行为（这台机器是 Windows）。其余 55 条未修复。合入时带进去两样与修复无关的东西: 一是提交 `df9e8522`（提交说明是"Refactor code structure for improved readability and maintainability"，不是逐条修复的提交）里有本文件、最终报告、`docs/development/index.md` 和 `flutter/slab-mobile/pubspec.lock` 的改动，最后那个是 `flutter pub get` 在这台机器上的副产物; 二是合入时 `lint:rust` 是红的（批次 0 新增的测试代码触发 clippy），在之后的收尾提交里修掉，见第 6 节末尾。
+- **修复·批次 1（2026-12-05）:** 在分支 `fix/logic-defects-batch-1` 上修了批次 1 的 8 条（SEC-02、SEC-07、SEC-01、SEC-06、HOST-02、SBX-01、POL-02、SEC-08），逐条的提交见条目开头的"修复"一行; 写到这里时分支还没有推送，也没有开 PR。做法与批次 0 相同: 先写一个会失败的测试、再修到通过，每条修完都对涉及的 crate 跑 `cargo test` 与 clippy; SEC-06 的失败记录只到编译错误（新参数还不存在），没有行为层面的失败记录。全量验证的数字见最终报告 3.3 的"批次 1 的验证结果"。**合入之前需要用户先定两件事:** 打包版桌面应用的来源 `http://tauri.localhost` 不在 SEC-02 来源闸门的名单里（第 5 节第 22 项）; SBX-01 在 FullAccess 基线下即使平台沙盒不可用也照常执行命令（见该条目的"修复"一行）。其余 47 条未修复，下一轮是批次 2。
 - **收录标准:** 只收录**能在当前代码中指出确切触发条件与错误后果**的逻辑缺陷。风格、命名、缺文档、缺测试、重构建议一律不收。每条给出 `file:line` 证据、核查过的调用方/守卫、以及置信度。
-- **置信度含义:** `CONFIRMED` = 路径上每一行都已读过且结论确定；`PLAUSIBLE` = 有强证据但有一环未证实（会指明是哪一环）。所有结论都来自读代码，**没有一条在运行时复现过**（批次 0 修复的 16 条除外，哪些在运行时验证过、怎么验证的见各条目开头的"修复"一行）。
+- **置信度含义:** `CONFIRMED` = 路径上每一行都已读过且结论确定；`PLAUSIBLE` = 有强证据但有一环未证实（会指明是哪一环）。所有结论都来自读代码，**没有一条在运行时复现过**（批次 0 修复的 16 条与批次 1 修复的 8 条除外，哪些在运行时验证过、怎么验证的见各条目开头的"修复"一行）。
 - **严重度口径:** Critical = 安全边界绕过、数据丢失 / 损坏、核心路径崩溃或挂死；High = 常见路径行为错误且无绕过方式；Medium = 边界情况行为错误或功能降级；Low = 轻微。
 
 ---
@@ -19,6 +20,8 @@
 共 **71 条**：Critical 4、High 12、Medium 29、Low 26（第五阶段收尾后的数字；收尾复核后为 59 条，Critical 4、High 10、Medium 26、Low 19；复核前为 53 条，Critical 2、High 9、Medium 28、Low 14）。其中第一阶段 20 条（Critical 1、High 4、Medium 9、Low 6），第二阶段新增 20 条（Critical 1、High 5、Medium 9、Low 5），第三阶段新增 13 条（Medium 10、Low 3；推理运行时 11 条，页面层与移动端各 1 条），括号里是各阶段当时的数字，严重度的变动见下面的"收尾复核后的变化"；各条的归属见第 6 节。
 
 **批次 0 修复（2026-11-28）:** 上面 71 条里的 16 条已修复——Critical 2 条（SEC-03、RUN-11）、High 3 条（SBX-04、PLG-01、PLG-02）、Medium 7 条（SEC-05、RUN-12、RUN-08、DB-01、HOST-01、MB-01、CFG-01）、Low 4 条（DB-02、PLG-08、PLG-09、EVT-01）。其余 55 条未修复: Critical 2 条（SEC-02、SBX-01）、High 9 条、Medium 22 条、Low 22 条。
+
+**批次 1 修复（2026-12-05）:** 上面 71 条里再有 8 条已修复——Critical 2 条（SEC-02、SBX-01）、High 3 条（SEC-01、SEC-07、SEC-08）、Medium 2 条（SEC-06、POL-02）、Low 1 条（HOST-02）。至此已修复 24 条，其余 47 条未修复: Critical 0、High 6、Medium 20、Low 21。批次 1 留了两处等用户定夺: SEC-02 的来源名单里没有打包版桌面应用的来源（第 5 节第 22 项）; SBX-01 在 FullAccess 基线下即使平台沙盒不可用也照常执行命令。
 
 三个阶段各自认定的最需要先处理的事项如下，按发现时的顺序与严重度列出（第 2 条为第二阶段新增，其余沿自第一阶段）；收尾复核后的统一处理顺序见第 7 节与最终报告:
 
@@ -52,12 +55,12 @@
 
 | ID | 严重度 | 标题 | 区域 |
 |---|---|---|---|
-| [SEC-02](#sec-02) | **Critical** | WS 升级不校验 Origin、HTTP 不校验 Host | 网关 |
-| [SEC-01](#sec-01) | **High** | 管理令牌鉴权只覆盖 4 个路由组 | 网关 |
+| [SEC-02](#sec-02) | **Critical** | WS 升级不校验 Origin、HTTP 不校验 Host（已修复 `930c9729`；打包版桌面应用的来源待定，见第 5 节第 22 项） | 网关 |
+| [SEC-01](#sec-01) | **High** | 管理令牌鉴权只覆盖 4 个路由组（已修复 `024ac5bb`） | 网关 |
 | [SEC-03](#sec-03) | **Critical** | trace 中间件无上限缓冲请求体与响应体（已修复 `67818956`） | 网关 |
 | [POL-01](#pol-01) | **High** | 工作区级审批规则跨工作区生效，重启后不加载 | 权限引擎 |
 | [FE-01](#fe-01) | **High** | 30 秒统一请求超时与两个长耗时 RPC 冲突 | 前端 / 移动端 |
-| [POL-02](#pol-02) | Medium | "替我审批"的 Shell 自动放行依赖可绕过的黑名单 | 权限引擎 |
+| [POL-02](#pol-02) | Medium | "替我审批"的 Shell 自动放行依赖可绕过的黑名单（已修复 `7d3621cb`） | 权限引擎 |
 | [POL-03](#pol-03) | Medium | 非 Shell 类别的前缀规则没有分隔符边界 | 权限引擎 |
 | [HOST-01](#host-01) | Medium | 插件 RPC 客户端：全局锁跨越整个请求、死连接不重置（已修复 `f2da2112`） | 桌面宿主 |
 | [CFG-01](#cfg-01) | Medium | 密钥占位符按数组下标回填到新条目（已修复 `3e46570d`） | 配置 |
@@ -65,18 +68,18 @@
 | [SVC-02](#svc-02) | Medium | 运行期切换工作区不切换设置覆盖层 | 配置 / 工作区 |
 | [SEC-04](#sec-04) | Medium | 导入端点的 1GB / 10GB 上限不可达；zip 解包无上限 | 网关 |
 | [SEC-05](#sec-05) | Medium | JSON 请求体进 info 日志，密钥脱敏失效（已修复 `67818956`） | 网关 |
-| [SEC-06](#sec-06) | Medium | `image_url` 接受服务端本地路径，不鉴权的 `/v1/chat/completions` 可让服务端读出本机图片 | 网关 / 本地推理 |
-| [SEC-07](#sec-07) | **High** | 管理令牌对官方客户端不可用：REST 不带令牌、WebSocket 带不了；真机上的移动助手两种配置都连不上 | 网关 / 页面层 / 移动端 |
-| [SEC-08](#sec-08) | **High** | 工作区打开文件时，原生语言服务器优先从被打开仓库的 `node_modules/.bin` 解析并直接执行 | 数据层 / 工作区 LSP |
+| [SEC-06](#sec-06) | Medium | `image_url` 接受服务端本地路径，不鉴权的 `/v1/chat/completions` 可让服务端读出本机图片（已修复 `c0da0169`） | 网关 / 本地推理 |
+| [SEC-07](#sec-07) | **High** | 管理令牌对官方客户端不可用：REST 不带令牌、WebSocket 带不了；真机上的移动助手两种配置都连不上（已修复 `0264517a`；真机未验证） | 网关 / 页面层 / 移动端 |
+| [SEC-08](#sec-08) | **High** | 工作区打开文件时，原生语言服务器优先从被打开仓库的 `node_modules/.bin` 解析并直接执行（已修复 `703663f4`） | 数据层 / 工作区 LSP |
 | [MB-01](#mb-01) | Medium | 移动端重连循环在拨号超时后终止（已修复 `922bb937`） | 移动端 |
 | [POL-04](#pol-04) | 已撤销 | （收尾复核后撤销，不计入）策略描述符携带的根与实际执行根不一致 | 权限引擎 |
 | [AGT-01](#agt-01) | Low | `shutdown` 在收尾窗口脱钩运行任务 | Agent 核心 |
-| [HOST-02](#host-02) | Low | 插件 CSP 对"本地 API"的判定可被回环域名绕过 | 桌面宿主 |
+| [HOST-02](#host-02) | Low | 插件 CSP 对"本地 API"的判定可被回环域名绕过（已修复 `edd3b20a`） | 桌面宿主 |
 | [HOST-03](#host-03) | Low | 插件事件全局广播 | 桌面宿主 |
 | [HOST-04](#host-04) | Low | 所有插件页面共享同一 origin，存储互通且可互相导航 | 桌面宿主 |
 | [EVT-01](#evt-01) | Low | 事件中心每线程通道永不回收（已修复 `838c0c0e`） | Agent 基础设施 |
 | [SVC-01](#svc-01) | Low | 汇总：`recent` 恒空、归档线程无法列出、监听线程滞留 | 网关 |
-| [SBX-01](#sbx-01) | **Critical** | 沙盒 fail-closed 闸门实际 fail-open：驱动为 `None` 时回退到 `PassThroughDriver` | 沙盒内核 |
+| [SBX-01](#sbx-01) | **Critical** | 沙盒 fail-closed 闸门实际 fail-open：驱动为 `None` 时回退到 `PassThroughDriver`（已修复 `12ad744b`） | 沙盒内核 |
 | [SBX-02](#sbx-02) | **High** | Windows 默认只有 Job Object + 词法门禁；ReadOnly 拦不住删除 / 移动 / 复制 | 沙盒内核 |
 | [SBX-03](#sbx-03) | **High** | `.git` / `.slab` / `.agents` 只读保护只有 macOS 强制；git hook 可在沙盒外执行 | 沙盒内核 |
 | [SBX-04](#sbx-04) | **High** | Landlock 回退把 ReadOnly 当 WorkspaceWrite，只读基线下工作区可写（已修复 `df9e8522`，运行时行为待 Linux 验证） | 沙盒内核 |
@@ -134,6 +137,8 @@
 <a id="sec-02"></a>
 #### SEC-02 · WebSocket 升级不校验 Origin、HTTP 不校验 Host：默认配置下任意网页可劫持工作区终端与 Agent
 
+- **修复（2026-12-05，`930c9729`；e2e 基座 `22f3ffa4`）:** 网关最外层加了一道闸门（[`api/middleware/origin.rs`](../../../bin/slab-server/src/api/middleware/origin.rs)），先于所有路由和 WebSocket 升级: 带 `Origin` 的请求必须名列 Slab 应用的来源——两个开发壳的内置来源，加上 `server.cors.allowed_origins`（在这里是并入而不是替换）; `Host` 必须是 `localhost` 或 IP 字面量，DNS 名一律拒绝，没有做反向代理配置; 不带 `Origin` 的非浏览器客户端（桌面宿主、Flutter、curl）不受影响。5 个回归测试在修改前失败: 陌生 Origin 与 `"null"` 被拒、配置的来源被接受、DNS 名 Host 被拒、`/v1/agents/harness` 的 WebSocket 升级带陌生 Origin 得到 403。e2e 基座把前端架在随机端口的 `127.0.0.1` 上，这道闸门一提交 e2e 就全红——基座自己先写 `settings.json`，而 `SLAB_CORS_ORIGINS` 只在文件不存在时才播种，这个变量在 e2e 里一直是空转，以前没暴露是因为 HTTP 走 Vite 代理、浏览器又不拿 CORS 约束 WebSocket 握手; `22f3ffa4` 让基座把来源写进 `server.cors.allowed_origins`，之后 `test:e2e:core` 全过。**留了一个尾巴待定:** 打包版桌面应用的 WebView 来源是 `http://tauri.localhost`，不在这份名单里，按现在的实现打包版的 WebSocket 会被拒（第 5 节第 22 项）。
+
 - **严重度:** Critical
 - **置信度:** CONFIRMED
 - **位置:**
@@ -152,6 +157,8 @@
 
 <a id="sec-01"></a>
 #### SEC-01 · 管理令牌鉴权只覆盖 4 个路由组，其余 13 组在配置了令牌时仍然完全敞开
+
+- **修复（2026-12-05，`024ac5bb`）:** 令牌闸门改为挂在整棵 `/v1` 树上的一层（[`api/mod.rs`](../../../bin/slab-server/src/api/mod.rs)），原来四个路由组各自挂的那层删掉，以后新增的路由默认在闸门后面。唯一的出口是 `auth::TOKENLESS_ROUTES`，只列 `/v1/setup/status`，按路由模板匹配，请求路径的任何拼法都带不出别的路由; `/health` 不在 `/v1` 下。推理接口一并要求令牌。回归测试从 OpenAPI 文档枚举全部 `/v1` 操作（外加文档漏掉的两条 WebSocket 路由），在修改前运行时有 65 个操作不带令牌也能应答，修改后全部 401; 没配令牌的回环绑定照常开放。设置项的说明不再把令牌称作"管理端点"的令牌。
 
 - **严重度:** High
 - **置信度:** CONFIRMED
@@ -254,6 +261,8 @@
 <a id="sec-06"></a>
 #### SEC-06 · 本地推理接口的 `image_url` 接受服务端本地路径：为桌面端设计的"路径优化"经不鉴权的 `/v1/chat/completions` 暴露给任何调用方
 
+- **修复（2026-12-05，`c0da0169`）:** 权限跟着命令走。`LocalChatParams` 多了 `allow_local_image_paths`，只有 agent 运行时从线程历史构造命令时才置为真; 接 HTTP 请求体的两个构造处（`/v1/chat/completions` 的转换与 `/v1/agents/responses`）不置。此时指向本地文件的图片部分得到与取不到的 http(s) 图片相同的 `[image]` 占位，服务端不再读文件。单元测试覆盖两条路径; 修改前的失败记录只到编译错误（新参数还不存在），没有行为层面的失败记录。`/v1/audio/transcriptions` 仍然接受服务端的本地 `path`，现在至少在令牌闸门后面（第 5 节第 25 项）。
+
 - **严重度:** Medium
 - **置信度:** CONFIRMED（解码、校验与路由的代码路径）；能否读出内容取决于所加载多模态模型的能力，没有在真实模型上验证
 - **位置:**
@@ -306,6 +315,8 @@
 
 <a id="pol-02"></a>
 #### POL-02 · "替我审批"模式下的 Shell 自动放行依赖两个黑名单，包装一下即可绕过；敏感路径检查不覆盖 Shell
+
+- **修复（2026-12-05，`7d3621cb`）:** 自动放行改成白名单（[`safety.rs`](../../../crates/slab-exec-policy/src/safety.rs) 的 `is_read_only_shell_command`），不解析内层命令。一条命令自动执行，要同时满足: 程序是清单里的只读程序或只读的 `git` 调用，并且写成裸名字（由 shell 在 `PATH` 上解析，带路径的一律不放行）; 完全不含 shell 语法——管道、重定向、并列、变量展开、引号、通配符都没有，所以除了这个程序没有别的能跑; 每个操作数都是工作树里的非敏感文件（相对路径、不含 `..`、不是 PowerShell 的 `env:` 一类驱动器，并按 `is_sensitive_path` 检查，bash 的反斜杠转义与 PowerShell 的逗号列表都算进去），`cat .env` 由此得到 `read_file(".env")` 一直有的审批。`git` 只放行只读子命令，并拒绝会执行仓库里配置的程序或写出文件的选项（`--ext-diff`、`--textconv`、`--filters`、`--no-index`、`--output`、`-O`）; `branch`、`tag`、`remote` 只在不带操作数时放行。用户记住的 Allow 规则照样对它命中的命令生效，所以不在清单上的命令批准一次之后就不再问; 那一步保留原来的黑名单复核。3 个引擎测试在修改前失败（`bash -c "curl …"`、`cat .env`、`cargo build` 都被自动放行），修改后 70 个测试全过。**仍然留着的:** 仓库自己的 `.git/config` 仍可能让只读子命令执行程序——`core.fsmonitor` 指定的命令对每个 git 命令都生效，这一条没有处理（别名遮不住内置子命令，不构成绕过）。
 
 - **严重度:** Medium
 - **置信度:** CONFIRMED（判定逻辑与调用路径）；Windows 文件名一条为 PLAUSIBLE
@@ -390,6 +401,8 @@
 
 <a id="host-02"></a>
 #### HOST-02 · 插件页面的 CSP 把"本地 API"判定为字面回环地址，可被解析到回环的主机名绕过
+
+- **修复（2026-12-05，`edd3b20a`）:** 在 API 的端口上不再信任主机名（[`plugins/protocol.rs`](../../../bin/slab-app/src-tauri/src/plugins/protocol.rs)）: 任何名字都可能指向本机，所以落在这个端口上的 `allowHosts` 条目全部剔除。80 与 443 是网页自己的端口，不能整体拒绝，那里仍然只能比对主机名。`slab-app` 的 2 个测试在修改前失败（`127.0.0.1.nip.io` 与 `[::ffff:127.0.0.1]` 留在 CSP 里），修改后 42 个全过。代价: 清单里落在 API 端口上的其他主机条目现在也被剔除。
 
 - **严重度:** Low
 - **置信度:** CONFIRMED（代码逻辑）；实际利用还取决于浏览器对回环请求的处理
@@ -574,6 +587,8 @@
 
 <a id="sbx-01"></a>
 #### SBX-01 · 沙盒的"fail-closed"闸门实际是 fail-open: 驱动为 `None` 时 shell / verify / git 工具全部回退到不隔离的 `PassThroughDriver`
+
+- **修复（2026-12-05，`12ad744b`）:** `None` 在每一处都表示拒绝。[`spawn_sandboxed_option`](../../../crates/slab-sandboxing/src/spawn.rs)（verify 与 git 工具）返回 `PermissionDenied` 并写明原因，[`ShellExecutor`](../../../crates/slab-shell-command/src/lib.rs) 的前台与后台两条路径同样拒绝; 消费方的回退全部删掉。直通驱动改为只在一处显式发放: [`build_workspace_sandbox_driver`](../../../crates/slab-app-core/src/infra/agent/bootstrap.rs) 在没有绑定平台驱动时把它交给 `FullAccess` 基线——这个基线选择的就是不隔离。FullAccess 会话因此仍然可以在没有工作区时执行命令，其他基线在这个状态下被拒绝（已知的代价: 没开工作区时助手跑不了命令，界面上的说明不在这一轮）。工作区页面自己的 git 操作是宿主替用户执行的，经 `GitRepository::new` 显式取得直通驱动。修改前失败的测试: `ShellExecutor` 无驱动时照常执行、bootstrap 没给 FullAccess 直通驱动; 修改后五个 crate 的单测、clippy 与 `bun run test:sandbox` 全过，`test:e2e:core` 的服务端日志里没有一条拒绝。**需要用户确认的一点:** 按字面理解"`PassThroughDriver` 只在基线为 FullAccess 时使用"，FullAccess 在平台沙盒创建失败、或 `windows_setup_required` 的提权被拒时也拿到直通驱动，也就是那道 fail-closed 闸门对 FullAccess 不再拦人。若希望闸门对所有基线都生效、只放行"没有工作区"这一种情形，改动是一行。
 
 - **严重度:** Critical
 - **置信度:** CONFIRMED
@@ -823,7 +838,7 @@
 <a id="plg-08"></a>
 #### PLG-08 · `/v1/plugins/install` 的 `packageUrl` 不受任何约束：接受 `file://`、本地路径与 UNC 路径，下载没有体积上限，完整性校验可选
 
-- **修复（2026-11-28，`5f19df8a`）:** 只接受绝对的 http(s) 地址，`file://`、本地路径、UNC 路径一律 400; 下载流式读取，超过 1 GiB 即中止（声明的 `Content-Length` 超限时直接拒绝），整体限时 10 分钟; `packageSha256` 成为必需——唯一例外是"更新"路径: 请求里的 `packageUrl` 与该插件登记的来源完全一致时可以不带哈希，换一个来源就必须带，所以"第五阶段补充"里不带哈希的更新按钮照常可用。没有做"主机限定在受信任的目录服务": 代码里没有目录服务的概念，也没有现成的可信主机配置，加一个属于新的设置项。界面上的 URL 安装对话框仍允许 SHA256 留空，新装插件留空时会得到这条 400 提示，建议把该字段改成必填（前端，未改）。修改前的复现: 本地路径被直接读出; 不带哈希换一个来源的安装成功。
+- **修复（2026-11-28，`5f19df8a`）:** 只接受绝对的 http(s) 地址，`file://`、本地路径、UNC 路径一律 400; 下载流式读取，超过 1 GiB 即中止（声明的 `Content-Length` 超限时直接拒绝），整体限时 10 分钟; `packageSha256` 成为必需——唯一例外是"更新"路径: 请求里的 `packageUrl` 与该插件登记的来源完全一致时可以不带哈希，换一个来源就必须带，所以"第五阶段补充"里不带哈希的更新按钮照常可用。没有做"主机限定在受信任的目录服务": 代码里没有目录服务的概念，也没有现成的可信主机配置，加一个属于新的设置项。界面上的 URL 安装对话框仍允许 SHA256 留空，新装插件留空时会得到这条 400 提示，这一处在批次 1 的开头改成了必填（2026-12-05，`1a589084`: 该栏必填并写明原因，填好之前安装按钮不可用; UI 测试在修改前失败）。修改前的复现: 本地路径被直接读出; 不带哈希换一个来源的安装成功。
 
 - **严重度:** Low
 - **置信度:** CONFIRMED（三层代码都没有限制）；UNC 路径在 Windows 上的联网副作用没有实测
@@ -1236,6 +1251,8 @@ UI-01 来自第二阶段。第三阶段在这一块读了 `packages/slab-core/sr
 <a id="sec-07"></a>
 #### SEC-07 · 管理令牌对官方客户端不可用: REST 不带令牌、WebSocket 带不了; 真机上的移动助手在两种配置下都连不上
 
+- **修复（2026-12-05，`0264517a`）:** 令牌改走标准信道，不进 URL。REST: `@slab/api` 把客户端的令牌存在本地，两个共享客户端与 multipart 上传都带 `Authorization: Bearer`; WebSocket: 六个入口都选 `slab` 子协议，令牌以 `slab.auth.<base64url>` 并列提供，鉴权中间件与 Bearer 头在同一处读取; 工作区监听流原来用 `EventSource`（发不了请求头），改为手工读取、断了自动重拨。设置页新增输入令牌的卡片，设置文档本身够不着时也能填; 保存 `server.admin.token` 时把同一个值记到本地。桌面宿主从启动服务时用的设置文件里读令牌; Flutter 把已保存的令牌提供给 harness 套接字。没配令牌时一切照旧。`server.address` 绑到回环之外又没配令牌时在启动期就拒绝，原因写进日志; 移动端 README 与开发服务器文件头不再推荐服务端不认的 `--gateway-bind`。WebSocket 子协议的测试在修改前失败，Flutter 的测试在修改前止于编译错误。**没有验证到的:** 真机上的移动助手、打包版桌面应用。连带发现的缺口: `<img>` 与 `<video>` 的地址带不了令牌（第 5 节第 23 项）、插件 WebView 直连 API 的调用（第 5 节第 24 项）。
+
 - **严重度:** High
 - **置信度:** CONFIRMED（鉴权规则与三个客户端的代码）；没有在真机上验证
 - **位置:**
@@ -1289,6 +1306,8 @@ UI-01 来自第二阶段。第三阶段在这一块读了 `packages/slab-core/sr
 
 <a id="sec-08"></a>
 #### SEC-08 · 工作区打开文件时，原生语言服务器优先从被打开仓库的 `node_modules/.bin` 解析并直接执行
+
+- **修复（2026-12-05，`703663f4`）:** 内置的语言服务器不再从被打开的仓库解析（[`lsp.rs`](../../../crates/slab-app-core/src/domain/services/workspace/lsp.rs) 的 `language_server_search_dirs`）: 只有插件自己的服务器还搜工作区及其祖先的 `node_modules/.bin`，内置的原生服务器与内置网页服务器的宿主 `slab-js-runtime` 只从程序目录和 `PATH` 解析，当前目录祖先的 `node_modules/.bin` 对它们同样不再搜（仓库里没有"用户显式配置的目录"这种设置，依赖项目本地安装的语言服务器的人会改用 `PATH` 上的那一个）。没有加工作区信任提示，环境变量的继承没有动。回归测试在修改前失败（仓库自带的 `node_modules/.bin/rust-analyzer` 被选中），修改后 `slab-app-core` 的 678 个测试全过。**仍然留着的:** 插件贡献的服务器仍先搜被打开仓库的 `node_modules/.bin`（第 5 节第 26 项）; 没有安装目录的插件现在按内置服务器的方式解析。
 
 - **严重度:** High
 - **置信度:** CONFIRMED（解析顺序与启动参数的代码）；没有用带恶意文件的仓库实测
@@ -1453,7 +1472,7 @@ UI-01 来自第二阶段。第三阶段在这一块读了 `packages/slab-core/sr
 
 ## 5. 待确认项
 
-以下几处读到了可疑代码，但有一环没有核实到底，未计入正式发现。编号 1–4 来自第一阶段，5–9 来自第二阶段，10–15 来自第三阶段，16–19 来自第五阶段（2026-11-28，列在本节末的"收尾复核的定论"之后），20–21 来自批次 0 的修复（2026-11-28，列在最后）。**每一条的最终去向见本节末的"收尾复核的定论"**，仍然待确认的几条在那里补了验证步骤：
+以下几处读到了可疑代码，但有一环没有核实到底，未计入正式发现。编号 1–4 来自第一阶段，5–9 来自第二阶段，10–15 来自第三阶段，16–19 来自第五阶段（2026-11-28，列在本节末的"收尾复核的定论"之后），20–21 来自批次 0 的修复（2026-11-28），22–30 来自批次 1 的修复（2026-12-05），两组都列在最后; 第 22 项同时是需要用户在合入前定夺的事。**每一条的最终去向见本节末的"收尾复核的定论"**，仍然待确认的几条在那里补了验证步骤：
 
 1. **审批表只按 `call_id` 建键**（[`event_hub.rs:390-406`](../../../crates/slab-app-core/src/infra/agent/event_hub.rs#L390-L406)、[`event_hub.rs:643-645`](../../../crates/slab-app-core/src/infra/agent/event_hub.rs#L643-L645)）。这是进程级 Map；若两个并发线程（并行子代理）产生相同的工具调用 id，后注册的会覆盖先注册的，前者的审批横幅永远得不到决定。未核实: 本地模型解析出的工具调用 id 是否保证全局唯一。
 2. **`finalize_unresolved_tool_calls` 的"已应答"集合取自全部历史**（[`turn.rs:784-790`](../../../crates/slab-agent/src/turn.rs#L784-L790)）。若调用 id 跨轮重复，尾部未应答的调用会被误判为已应答，留下悬空的 `tool_calls`。依赖与上一条相同的未核实前提。
@@ -1545,6 +1564,18 @@ UI-01 来自第二阶段。第三阶段在这一块读了 `packages/slab-core/sr
 
 20. **移动端 harness 客户端: `send` 抛出时请求挂到超时。** `_request` 先把请求登记进 `_pending` 并启动 30 秒的定时器，然后才调用 `socket.send(...)`（[`harness_client.dart:253-265`](../../../flutter/slab-mobile/lib/data/harness/harness_client.dart#L253-L265)）。`send` 的返回类型是 `void`，它若抛出，异常直接从 `_request` 冒出去，`_pending` 里的这一条和它的定时器却要留到 30 秒后被超时回调清掉，那时已经没有人在等这个结果。量级很小（每个这样的请求多占一个条目 30 秒），记在这里是因为它与 MB-01 修的是同一个函数附近。没有核实: 生产用的适配层（`_channel.sink.add`）在什么状态下会抛出。验证: 用一个 `send` 必抛的假套接字调用 `sendRequest`，看异常抛出之后 `_pending` 是否为空。
 21. **事件中心持久化一侧的每线程条目仍然只增不减。** EVT-01 的修复只回收 UI 通道。`persistence_senders` 与 `persistence_replay` 的每线程条目从不移除，为每个线程常驻的落盘任务（`rollout_persistence.rs` 的 `spawn_rollout_persistence`）只在通道关闭时退出，而登记"这个线程已有任务"的集合（`domain/services/agent/mod.rs` 的 `rollout_observers`）同样从不移除。不能照 UI 通道的办法回收: 空闲的线程之后还可能续跑，任务一旦退出，之后的事件只会被缓冲进 `persistence_replay`（[`event_hub.rs:626-633`](../../../crates/slab-app-core/src/infra/agent/event_hub.rs#L626-L633)），不会再有人把它写进 rollout。量级: 每线程一个 `Vec` 加一把锁、一个 mpsc 发送端和一个 tokio 任务。验证: 长会话里反复派发子代理，看这两个 Map 的长度和任务数是否随线程数单调增长。修之前要先定"线程什么时候算结束"（归档或删除时解除订阅并结束任务），与 [SVC-01](#svc-01) 里"归档线程"的定义一起看。
+
+**批次 1 修复过程中新增的待确认项（2026-12-05）:**
+
+22. **打包版桌面应用的来源不在来源闸门的名单里，也不在 CORS 的默认名单里（需要用户定）。** 事实: Tauri 2.12.1 给打包版 WebView 的来源是 `tauri://localhost`，在 Windows 与 Android 上是 wry 的替代写法 `http://tauri.localhost`（`useHttpsScheme` 时是 `https`）——tauri 源码 `src/manager/mod.rs:335` 的 `tauri_protocol_url`，与应用标识符无关。而 [`desktop_api.rs:6-11`](../../../crates/slab-types/src/desktop_api.rs#L6-L11) 的 `DESKTOP_DEV_ALLOWED_ORIGINS` 列的是开发地址和 `cn.cyberhan.slab.localhost`、`cn.cyberhan.slab://localhost` 两个写法，三个 Tauri 来源一个都不在。后果（由代码确定）: SEC-02 的闸门对打包版界面发出的每个带 `Origin` 的请求都答 403，WebSocket 也在内——修改之前 WebSocket 不受 CORS 约束所以连得上。HTTP 的 CORS 默认名单同样没有这个来源，打包版的 HTTP 以前是怎么通过的没有核实。**没有在打包版上实测**（开发模式 `tauri dev` 的来源是 `http://localhost:1420`，在名单里，所以开发与 e2e 都不受影响）。临时办法: 在 `server.cors.allowed_origins` 里加上 `http://tauri.localhost`，闸门与 CORS 都读这一项。建议把三个 Tauri 来源加进内置名单——同一份名单还是 CORS 默认值与插件 CSP `frame-ancestors`（[`plugin/assets.rs:149`](../../../crates/slab-app-core/src/domain/services/plugin/assets.rs#L149)）的来源，所以需要用户定。验证: `bun run build:desktop:debug` 之后运行生成的 exe，看服务端日志里有没有 "refused a request that did not come from a Slab app"。
+23. **`<img>` 与 `<video>` 的地址带不了令牌。** SEC-07 之后 REST、WebSocket 与 SSE 都能出示令牌，但 `resolveMediaUrl` 拼出的媒体地址由浏览器直接加载，没有 `Authorization` 头。配置令牌之后 `/v1` 下的图片与视频预览会得到 401。只看了代码，没有在浏览器里试。建议: 媒体路由改用短时有效的签名查询参数，或者由桌面宿主经自己的资源协议转发。
+24. **插件 WebView 直连 API 的调用在配置令牌后得到 401。** `slab-plugin-sdk` 自己创建 API 客户端，不经过 `@slab/api` 保存的本地令牌。按代码推断，没有实测。
+25. **`/v1/audio/transcriptions` 仍接受服务端的本地 `path`。** 桌面宿主把麦克风的音频暂存到临时目录后把路径传给接口，服务端按路径读文件; 能调这个接口的调用方就可以让服务端读一段本机音频交给模型。SEC-01 之后它在令牌闸门后面，没配令牌时仍然敞开。建议限定到宿主用的那个暂存目录。只看了代码。
+26. **插件贡献的语言服务器仍先搜被打开仓库的 `node_modules/.bin`。** SEC-08 只改了内置服务器的解析顺序。带安装目录的插件，其服务器对同一种攻击（仓库里放一个同名文件）仍然成立，没有工作区信任提示。另外，没有安装目录的插件现在按内置服务器的方式解析（只搜程序目录与 `PATH`）。
+27. **`SLAB_CORS_ORIGINS` 只在 `settings.json` 不存在时才播种。** [`provider.rs:409-437`](../../../crates/slab-config/src/provider.rs#L409-L437) 的 `seed_settings_document_from_env_source_if_missing` 在文件已存在时直接返回，环境变量静默无效，没有任何提示。e2e 基座因此空转了很久（见 [SEC-02](#sec-02) 的"修复"一行）; 用户在已有设置文件的情况下设置这个变量也会得到同样的结果。其他 `SLAB_*` 播种变量是同一个机制，没有逐个核对用法说明。
+28. **Swagger UI 的 "Try it out" 会被来源闸门拒绝。** `/swagger-ui` 由服务端自己提供，页面的来源是 API 的地址（例如 `http://127.0.0.1:3000`），不在闸门的名单里; 浏览器对同源的写请求与预检都会带 `Origin`，所以这些请求得到 403。按代码推断，没有在浏览器里试。可以在闸门里把 API 自己的来源加进名单，或者接受这个结果（`/swagger-ui` 与 `/api-docs` 不在 `/v1` 下，本来就不在令牌闸门后面）。
+29. **OpenAPI 文档没有为各条路由声明 401。** SEC-01 之后整棵 `/v1` 树都在令牌闸门后面，文档里的响应定义没有跟上; 本轮没有改 utoipa 注解，所以没有跑 `bun run gen:api`。
+30. **Windows 提权沙盒的 spawn 标签并非与映射迭代顺序无关。** [`pipe.rs:83-93`](../../../crates/slab-windows-sandbox/src/pipe.rs#L83-L93) 的 `canonical_bytes` 把请求经 `serde_json::to_value` 再序列化，当作"规范形式"; 这只有在 `serde_json` 没有启用 `preserve_order` 时才成立，而 workspace 里的 `schemars` 启用了它（`cargo tree -e features -i serde_json`），特性在整个 workspace 的构建里统一。`SpawnRequest.env` 是 `HashMap`，所以标签随迭代顺序变化。现有的测试 [`pipe.rs:396-422`](../../../crates/slab-windows-sandbox/src/pipe.rs#L396-L422) 因此取决于构建方式: 整个 workspace 一起构建时 8 次里失败 4 次，只构建这个 crate 时 6 次全过。本轮收尾时 `bun run test:rust:cargo` 就是这样失败了一次（`cargo test --workspace` 遇到第一个失败的二进制即停）。与批次 1 的改动无关（这个 crate 没有动过，基线上那次通过只是运气）。**未核实:** 生产路径上守护进程是否用重新反序列化后的请求重算标签——如果是，提权沙盒（`windows_setup_required`）对带两个以上环境变量的命令会校验失败。方向是 fail-closed，不会放行未授权的命令。建议归到批次 2（[SBX-07](#sbx-07) 一带）: 规范序列化改成按键排序，不依赖特性开关。
 
 修复批次 0 时顺带发现、已在对应条目里一并修掉的（不另编号）:
 
