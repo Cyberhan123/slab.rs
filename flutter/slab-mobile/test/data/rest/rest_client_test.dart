@@ -166,4 +166,29 @@ void main() {
     expect(adapter.requests.single.method, 'DELETE');
     expect(adapter.requests.single.uri.path, '/v1/sessions/s1');
   });
+
+  // FE-01: the server answers these only once the runtime has loaded or
+  // unloaded the model, so a large model outran the 30-second default.
+  test('model load, switch and unload wait thirty minutes for the answer', () async {
+    final adapter = FakeAdapter((_) async => _json({}));
+    final client = _client(adapter);
+    await client.loadModel('m1');
+    await client.switchModel('m1');
+    await client.unloadModel('m1');
+    expect(
+      adapter.requests.map((request) => request.uri.path),
+      ['/v1/models/load', '/v1/models/switch', '/v1/models/unload'],
+    );
+    for (final request in adapter.requests) {
+      expect(request.receiveTimeout, SlabRestClient.modelOperationTimeout);
+      expect(request.data, {'model_id': 'm1'});
+    }
+  });
+
+  test('other requests keep the default thirty-second answer timeout', () async {
+    final adapter = FakeAdapter((_) async => _json({'status': 'ok'}));
+    final client = _client(adapter);
+    await client.listModels();
+    expect(adapter.requests.single.receiveTimeout, const Duration(seconds: 30));
+  });
 }

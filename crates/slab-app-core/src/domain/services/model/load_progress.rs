@@ -121,6 +121,19 @@ impl ModelService {
         record.try_into().map_err(|error: String| AppCoreError::Internal(error))
     }
 
+    /// Whether [`Self::ensure_model_loaded_with_progress`] has anything to do
+    /// for `model_id` before a turn can run on it: `false` for a cloud model
+    /// and for a local model that is already resident, `true` while it still
+    /// has to be downloaded or loaded. Lets a caller answer its request first
+    /// and run the preparation afterwards.
+    pub async fn model_needs_preparation(&self, model_id: &str) -> Result<bool, AppCoreError> {
+        let model = self.resolve_model_for_load(model_id).await?;
+        if model.kind == UnifiedModelKind::Cloud {
+            return Ok(false);
+        }
+        Ok(!self.runtime_state_for_model(&model).await.is_some_and(|state| state.loaded))
+    }
+
     /// Trigger the (idempotent) download and poll its task status, forwarding
     /// byte-level progress until it terminates. Returns an error if the download
     /// ends without success.

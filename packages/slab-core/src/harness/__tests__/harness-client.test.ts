@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { setLocalAdminToken } from "@slab/api/admin-token"
 import { FakeWebSocket } from "../testing/fake-websocket"
@@ -142,5 +142,45 @@ describe("HarnessClient", () => {
     await driveInitialize()
     await plainOpened
     plainClient.close()
+  })
+
+  // FE-01: every request used to share one 30-second cap, but
+  // `thread/compact/start` only answers once the LLM has summarized the
+  // thread. It gets ten minutes; everything else keeps the cap.
+  it("waits ten minutes for thread/compact/start and thirty seconds for everything else", async () => {
+    vi.useFakeTimers()
+    try {
+      const client = makeClient()
+      const opened = client.open()
+      await vi.advanceTimersByTimeAsync(0)
+      const socket = FakeWebSocket.last!
+      socket.simOpen()
+      await vi.advanceTimersByTimeAsync(0)
+      const initialize = JSON.parse(socket.sent[0])
+      socket.simMessage(rpcResponse(initialize.id, { protocolVersion: "1.0" }))
+      await opened
+
+      const turn = client.turnStart({ threadId: "t", input: [], model: "m" })
+      const compact = client.threadCompactStart({ threadId: "t" })
+      // Both rejections are expected, but only once the timers have fired:
+      // claim them now so nothing is unhandled, and assert them below.
+      void turn.catch(() => {})
+      let compactOutcome: "pending" | "rejected" = "pending"
+      void compact.catch(() => {
+        compactOutcome = "rejected"
+      })
+
+      await vi.advanceTimersByTimeAsync(30_000)
+      await expect(turn).rejects.toThrow("harness request timed out: turn/start")
+      expect(compactOutcome).toBe("pending")
+
+      await vi.advanceTimersByTimeAsync(10 * 60_000 - 30_000 - 1)
+      expect(compactOutcome).toBe("pending")
+      await vi.advanceTimersByTimeAsync(1)
+      await expect(compact).rejects.toThrow("harness request timed out: thread/compact/start")
+      expect(compactOutcome).toBe("rejected")
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

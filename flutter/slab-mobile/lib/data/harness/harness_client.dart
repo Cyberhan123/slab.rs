@@ -79,6 +79,9 @@ enum HarnessStatus { idle, opening, ready, reconnecting, closed }
 const _wsOpenTimeoutDefault = Duration(seconds: 5);
 /// Default cap on how long we wait for any single JSON-RPC response.
 const _requestTimeoutDefault = Duration(seconds: 30);
+/// Default cap for `thread/compact/start`: it only answers once the LLM has
+/// summarized the thread, which outlasts the default cap by far.
+const _compactStartTimeoutDefault = Duration(minutes: 10);
 const _backoffBaseDefault = Duration(milliseconds: 500);
 const _backoffCap = Duration(seconds: 30);
 
@@ -108,13 +111,15 @@ class HarnessClient {
     Duration? backoffBase,
     Duration? wsOpenTimeout,
     Duration? requestTimeout,
+    Duration? compactStartTimeout,
   })  : _wsUri = harnessWebSocketUri(baseUrl, sessionId),
         _adminToken = adminToken,
         _socketFactory = socketFactory ?? _defaultSocketFactory,
         _random = random ?? Random(),
         _backoffBase = backoffBase ?? _backoffBaseDefault,
         _wsOpenTimeout = wsOpenTimeout ?? _wsOpenTimeoutDefault,
-        _requestTimeout = requestTimeout ?? _requestTimeoutDefault;
+        _requestTimeout = requestTimeout ?? _requestTimeoutDefault,
+        _compactStartTimeout = compactStartTimeout ?? _compactStartTimeoutDefault;
 
   final Uri _wsUri;
   final String sessionId;
@@ -129,6 +134,7 @@ class HarnessClient {
   final Duration _backoffBase;
   final Duration _wsOpenTimeout;
   final Duration _requestTimeout;
+  final Duration _compactStartTimeout;
 
   final _statusController = StreamController<HarnessStatus>.broadcast();
   final _notificationController = StreamController<NotificationFrame>.broadcast();
@@ -277,13 +283,18 @@ class HarnessClient {
     if (socket == null) throw StateError('harness socket is not open');
     final id = nextRequestId();
     final completer = Completer<Object?>();
-    final timer = Timer(_requestTimeout, () {
+    final timer = Timer(_timeoutFor(method), () {
       _settle(id, error: TimeoutException('harness request timed out: $method'));
     });
     _pending[id] = _Pending(completer, timer);
     socket.send(encodeFrame(buildRequestFrame(id, method, params)));
     return completer.future;
   }
+
+  /// How long one request may take: `thread/compact/start` has a cap of its
+  /// own, every other method shares the default one.
+  Duration _timeoutFor(String method) =>
+      method == HarnessMethod.threadCompactStart ? _compactStartTimeout : _requestTimeout;
 
   // ── Method wrappers (phase-1 subset) ──────────────────────────────────────
 

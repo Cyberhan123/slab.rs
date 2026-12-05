@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 import type { UIMessage, UIMessageChunk } from "ai"
 
 import { HarnessChatTransport } from "../harness-transport"
-import type { HarnessClient } from "../harness-client"
+import { HarnessRequestTimeoutError, type HarnessClient } from "../harness-client"
 import type { JsonRpcNotification, ThreadStartResult, TurnStartParams, TurnStartResult } from "@slab/api/harness"
 
 interface FakeClientOptions {
@@ -306,6 +306,120 @@ describe("HarnessChatTransport", () => {
 
     expect(started).not.toHaveBeenCalled()
     expect(chunks.some((chunk) => chunk.type === "error")).toBe(true)
+  })
+
+  // FE-01: the server answers a turn whose model still has to be loaded
+  // right away with a bare queue, prepares the model, and starts the turn
+  // only then. The turn counts as accepted only once the model is ready — a
+  // failed load has to read as a turn that never started, so the pane can put
+  // the draft back.
+  it("acks a turn queued behind its model only once the model is ready", async () => {
+    const fake = makeFakeClient({ currentThreadId: "hthread-1" })
+    const order: string[] = []
+    fake.turnStart = vi.fn<(params: TurnStartParams) => Promise<TurnStartResult>>(
+      async (params) => {
+        // The model is prepared after the reply (two microtasks in, so the
+        // reply's own handler has run).
+        queueMicrotask(() =>
+          queueMicrotask(() => {
+            fake.emitNotification("model/load/delta", {
+              threadId: params.threadId,
+              modelId: "slab-llama",
+              phase: "loading",
+            })
+            order.push("ready")
+            fake.emitNotification("model/load/completed", {
+              threadId: params.threadId,
+              modelId: "slab-llama",
+              status: "ready",
+            })
+            fake.emitNotification("turn/completed", {
+              threadId: params.threadId,
+              turn: { id: "0", items: [], status: "completed" },
+            })
+          }),
+        )
+        return { turn: { id: "0", items: [], status: "queued" } }
+      },
+    )
+    const transport = new HarnessChatTransport({
+      client: fake as unknown as HarnessClient,
+      onLocalTurnStarted: () => order.push("ack"),
+      onLocalStreamEnd: () => {},
+    })
+
+    const chunks = await collect(await transport.sendMessages({ messages: [userMessage("hi")] }))
+
+    expect(order).toEqual(["ready", "ack"])
+    expect(chunks.at(-1)).toMatchObject({ finishReason: "stop", type: "finish" })
+  })
+
+  it("ends the send with an error and no ack when the queued turn's model fails to load", async () => {
+    const fake = makeFakeClient({ currentThreadId: "hthread-1" })
+    fake.turnStart = vi.fn<(params: TurnStartParams) => Promise<TurnStartResult>>(
+      async (params) => {
+        queueMicrotask(() =>
+          queueMicrotask(() =>
+            fake.emitNotification("model/load/completed", {
+              threadId: params.threadId,
+              modelId: "slab-llama",
+              status: "error",
+              error: { code: "load_failed", message: "model file is corrupt" },
+            }),
+          ),
+        )
+        return { turn: { id: "0", items: [], status: "queued" } }
+      },
+    )
+    const started = vi.fn<() => unknown>()
+    const transport = new HarnessChatTransport({
+      client: fake as unknown as HarnessClient,
+      onLocalTurnStarted: started,
+      onLocalStreamEnd: () => {},
+    })
+
+    const chunks = await collect(await transport.sendMessages({ messages: [userMessage("hi")] }))
+
+    expect(started).not.toHaveBeenCalled()
+    expect(chunks).toContainEqual({ errorText: "model file is corrupt", type: "error" })
+    expect(chunks.at(-1)).toMatchObject({ finishReason: "error", type: "finish" })
+  })
+
+  // FE-01: with no answer at all the server may still be preparing the model
+  // for a turn it would start later — ask it not to.
+  it("sends turn/interrupt when turn/start times out", async () => {
+    const fake = makeFakeClient({ currentThreadId: "hthread-1" })
+    fake.turnStart = vi.fn<(params: TurnStartParams) => Promise<TurnStartResult>>(
+      async () => {
+        throw new HarnessRequestTimeoutError("turn/start")
+      },
+    )
+    const transport = new HarnessChatTransport({
+      client: fake as unknown as HarnessClient,
+      onLocalStreamEnd: () => {},
+    })
+
+    await collect(await transport.sendMessages({ messages: [userMessage("hi")] }))
+
+    expect(fake.turnInterrupt).toHaveBeenCalledOnce()
+    expect(fake.turnInterrupt).toHaveBeenCalledWith({ threadId: "hthread-1", turnId: "0" })
+  })
+
+  it("does not send turn/interrupt when turn/start is rejected", async () => {
+    const fake = makeFakeClient({ currentThreadId: "hthread-1" })
+    fake.turnStart = vi.fn<(params: TurnStartParams) => Promise<TurnStartResult>>(
+      async () => {
+        throw new Error("model not found")
+      },
+    )
+    const transport = new HarnessChatTransport({
+      client: fake as unknown as HarnessClient,
+      onLocalStreamEnd: () => {},
+    })
+
+    await collect(await transport.sendMessages({ messages: [userMessage("hi")] }))
+
+    expect(fake.turnInterrupt).not.toHaveBeenCalled()
   })
 
   it("replayed completed items mid-stream do not duplicate text parts", async () => {

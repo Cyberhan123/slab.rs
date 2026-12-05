@@ -333,6 +333,52 @@ async fn model_runtime_rejects_load_and_switch_while_inference_active() {
     );
 }
 
+/// FE-01: `turn/start` answers first and prepares the model afterwards, but
+/// only when there is something to prepare — the decision has to match what
+/// `ensure_model_loaded_with_progress` would do.
+#[tokio::test]
+async fn model_needs_preparation_only_while_a_local_model_is_not_resident() {
+    use crate::test_support::cloud_chat_model_command;
+
+    let app = TestAppCore::new().await;
+    let model_path = app.write_model_file("needs-preparation.gguf");
+    let model = app
+        .model
+        .create_model(ready_local_llama_command("needs-preparation", &model_path))
+        .await
+        .expect("create model");
+    app.runtime.allow_backend(RuntimeBackendId::GgmlLlama);
+
+    assert!(
+        app.model.model_needs_preparation(&model.id).await.expect("preparation check"),
+        "a local model that was never loaded has to be loaded"
+    );
+    app.model.load_model(load_command(&model.id)).await.expect("load model");
+    assert!(
+        !app.model.model_needs_preparation(&model.id).await.expect("preparation check"),
+        "a resident model is ready"
+    );
+    app.auto_unload.notify_model_unloaded(RuntimeBackendId::GgmlLlama).await;
+    assert!(
+        app.model.model_needs_preparation(&model.id).await.expect("preparation check"),
+        "an unloaded model has to be loaded again"
+    );
+
+    let cloud = app
+        .model
+        .create_model(cloud_chat_model_command("needs-preparation-cloud", "openai-main"))
+        .await
+        .expect("create cloud model");
+    assert!(
+        !app.model.model_needs_preparation(&cloud.id).await.expect("preparation check"),
+        "a cloud model is never loaded locally"
+    );
+    assert!(matches!(
+        app.model.model_needs_preparation("no-such-model").await,
+        Err(AppCoreError::NotFound(_))
+    ));
+}
+
 /// RUN-06: the runtime loads "unload old, then load new", so a failed switch
 /// leaves its slot empty. The backend must stop claiming the previous model
 /// is resident, and the next conversation must load it again through the

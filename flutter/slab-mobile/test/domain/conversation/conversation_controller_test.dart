@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:slab_mobile/domain/conversation/conversation_controller.dart';
 import 'package:slab_mobile/domain/conversation/turn_items.dart';
@@ -38,14 +40,38 @@ Map<String, Object?> threadPayload() => {
       },
     };
 
-ConversationController buildController(FakeSlabSocket socket) {
+ConversationController buildController(
+  FakeSlabSocket socket, {
+  Duration? requestTimeout,
+  Duration? compactStartTimeout,
+}) {
   final client = HarnessClient(
     baseUrl: Uri.parse('http://127.0.0.1:3000'),
     sessionId: 's1',
     socketFactory: FakeSocketFactory([socket]).call,
     backoffBase: const Duration(milliseconds: 1),
+    requestTimeout: requestTimeout,
+    compactStartTimeout: compactStartTimeout,
   );
   return ConversationController(sessionId: 's1', baseUrl: Uri.parse('http://127.0.0.1:3000'), client: client);
+}
+
+/// Records the requests for [silenced] methods without answering them, the
+/// way a server that never replies looks from the client.
+class _UnansweredSocket extends FakeSlabSocket {
+  _UnansweredSocket(this.silenced, {super.onRequest});
+
+  final Set<String> silenced;
+
+  @override
+  void send(String data) {
+    final frame = jsonDecode(data);
+    if (frame is Map<String, Object?> && silenced.contains(frame['method'])) {
+      requests.add(frame);
+      return;
+    }
+    super.send(data);
+  }
 }
 
 void main() {
@@ -209,6 +235,47 @@ void main() {
     await controller.dispose();
   });
 
+  // FE-01: a send whose model has to be loaded is acknowledged at once. When
+  // that load fails no turn ever starts, so the terminal notification has to
+  // end the wait instead of leaving the thread "running" for good.
+  test('a failed model load ends the send with the load error', () async {
+    final socket = FakeSlabSocket(onRequest: (method, params) => threadPayload());
+    final controller = buildController(socket);
+    await controller.start();
+
+    socket.push(HarnessNotification.modelLoadDelta, {'threadId': 't1', 'phase': 'loading', 'modelId': 'qwen'});
+    await pumpEventQueue();
+    expect(controller.state.turnPhase, TurnPhase.modelLoading);
+
+    socket.push(HarnessNotification.modelLoadCompleted, {
+      'threadId': 't1',
+      'modelId': 'qwen',
+      'status': 'error',
+      'error': {'code': 'runtime_failure', 'message': 'all compatible runtime engines failed to load model'},
+    });
+    await pumpEventQueue();
+    expect(controller.state.modelLoad, isNull);
+    expect(controller.state.turnPhase, TurnPhase.idle);
+    expect(controller.state.error, 'all compatible runtime engines failed to load model');
+    await controller.dispose();
+  });
+
+  // FE-01: the server may still be loading the model for a turn it would
+  // start later, so a send that got no answer is withdrawn explicitly.
+  test('a turn/start that never answers is withdrawn with turn/interrupt', () async {
+    final socket = _UnansweredSocket({HarnessMethod.turnStart}, onRequest: (method, params) => threadPayload());
+    final controller = buildController(socket, requestTimeout: const Duration(milliseconds: 100));
+    await controller.start();
+
+    await controller.sendText('ping');
+
+    expect(socket.countRequests(HarnessMethod.turnStart), 1);
+    expect(socket.countRequests(HarnessMethod.turnInterrupt), 1);
+    expect(controller.state.turnPhase, TurnPhase.idle);
+    expect(controller.state.error, contains('harness request timed out: turn/start'));
+    await controller.dispose();
+  });
+
   test('restore exposes the user-message turn index for rollback affordances', () async {
     final socket = FakeSlabSocket(onRequest: (method, params) => threadPayload());
     final controller = buildController(socket);
@@ -346,6 +413,28 @@ void main() {
     expect(controller.state.compactionMarkers.single.phase, CompactionPhase.compacted);
     expect(controller.state.isCompacting, isFalse);
     expect(controller.state.actionError, isNull);
+    await controller.dispose();
+  });
+
+  // FE-01: only this client stopped waiting; the compaction itself runs on.
+  test('a compaction that outlives its request keeps its marker until the thread resumes', () async {
+    final socket = _UnansweredSocket({HarnessMethod.threadCompactStart}, onRequest: (method, params) => threadPayload());
+    final controller = buildController(socket, compactStartTimeout: const Duration(milliseconds: 100));
+    await controller.start();
+
+    await controller.compactThread();
+
+    expect(socket.countRequests(HarnessMethod.threadCompactStart), 1);
+    expect(controller.state.isCompacting, isFalse);
+    final marker = controller.state.compactionMarkers.single;
+    expect(marker.mode, CompactionMode.manual);
+    expect(marker.phase, CompactionPhase.compacting);
+    expect(marker.awaitingResume, isTrue);
+    expect(controller.state.actionError?.message, 'compaction is still running; the history catches up once it finishes');
+
+    // The compaction finishes later: the next resume of the thread settles it.
+    await controller.reconnect();
+    expect(controller.state.compactionMarkers, isEmpty);
     await controller.dispose();
   });
 

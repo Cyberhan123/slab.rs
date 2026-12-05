@@ -37,6 +37,8 @@ mod body;
 mod host;
 mod session;
 mod transform;
+#[cfg(test)]
+mod turn_start_tests;
 
 use host::HarnessHost;
 

@@ -75,8 +75,38 @@ export type HarnessStatusListener = (status: HarnessClientStatus) => void
 
 /** Cap on how long we wait for the WS handshake before failing `open()`. */
 const WS_OPEN_TIMEOUT_MS = 5000
-/** Cap on how long we wait for any single JSON-RPC response. */
+/** Cap on how long we wait for a single JSON-RPC response, unless overridden below. */
 const REQUEST_TIMEOUT_MS = 30000
+/**
+ * Per-method request timeouts. `thread/compact/start` answers only once the
+ * LLM has summarized the thread, which outlasts the default cap by far.
+ */
+const REQUEST_TIMEOUTS_MS: Partial<Record<HarnessMethod, number>> = {
+  [HARNESS_METHOD.THREAD_COMPACT_START]: 10 * 60_000,
+}
+
+function requestTimeoutMs(method: string): number {
+  const timeout = REQUEST_TIMEOUTS_MS[method as HarnessMethod]
+  return timeout ?? REQUEST_TIMEOUT_MS
+}
+
+/** A request whose response did not arrive within its timeout (see {@link HarnessRequestTimeoutError.method}). */
+export class HarnessRequestTimeoutError extends Error {
+  readonly method: string
+
+  constructor(method: string) {
+    super(`harness request timed out: ${method}`)
+    this.name = "HarnessRequestTimeoutError"
+    this.method = method
+  }
+}
+
+/** Whether `error` is the timeout of a `method` request. */
+export function isRequestTimeout(error: unknown, method: string): boolean {
+  return error instanceof HarnessRequestTimeoutError && error.method === method
+}
+
+type HarnessMethod = (typeof HARNESS_METHOD)[keyof typeof HARNESS_METHOD]
 
 interface PendingRequest {
   resolve: (value: unknown) => void
@@ -278,8 +308,8 @@ export class HarnessClient {
     }
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.settle(id, undefined, new Error(`harness request timed out: ${method}`))
-      }, REQUEST_TIMEOUT_MS)
+        this.settle(id, undefined, new HarnessRequestTimeoutError(method))
+      }, requestTimeoutMs(method))
       this.pending.set(id, {
         resolve: resolve as (value: unknown) => void,
         reject,
