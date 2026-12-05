@@ -472,7 +472,8 @@ fn build_agent_control(
 /// isolation. The tools read it as a refusal; nothing falls back to running
 /// unsandboxed. `FullAccess` is the one baseline that asks for no isolation, so
 /// it is handed the pass-through driver whenever no platform driver is bound —
-/// running as the server process is what that baseline selects.
+/// running as the server process is what that baseline selects — except for a
+/// setup the user explicitly required (see [`pass_through_allowed`]).
 pub(crate) fn build_workspace_sandbox_driver(
     permissions: &slab_config::AgentPermissionsConfig,
     root: Option<&Path>,
@@ -490,7 +491,7 @@ pub(crate) fn build_workspace_sandbox_driver(
     };
     let full_access =
         matches!(permissions.baseline, slab_config::AgentPermissionBaseline::FullAccess);
-    root.and_then(|root| {
+    let platform = root.and_then(|root| {
         let env = SandboxEnvironment::with_permissions(
             Some(root.to_path_buf()),
             sandbox_policy,
@@ -503,15 +504,26 @@ pub(crate) fn build_workspace_sandbox_driver(
                 None
             }
         }
+    });
+    platform.or_else(|| {
+        if !pass_through_allowed(
+            full_access,
+            root.is_some(),
+            permissions.platform.windows_setup_required,
+        ) {
+            return None;
+        }
+        tracing::warn!("no sandbox is bound; the FullAccess baseline runs commands unsandboxed");
+        Some(Arc::new(slab_sandboxing::PassThroughDriver) as Arc<dyn slab_sandboxing::SandboxDriver>)
     })
-    .or_else(|| {
-        full_access.then(|| {
-            tracing::warn!(
-                "no sandbox is bound; the FullAccess baseline runs commands unsandboxed"
-            );
-            Arc::new(slab_sandboxing::PassThroughDriver) as Arc<dyn slab_sandboxing::SandboxDriver>
-        })
-    })
+}
+
+/// Whether the tools may run as the server process because no platform driver is bound. Only the
+/// `FullAccess` baseline selects that — and not for a workspace whose setup the user explicitly
+/// required (`windows_setup_required`): when that setup was not achieved, refusing is what the
+/// requirement asked for, while falling through would silently run unisolated.
+fn pass_through_allowed(full_access: bool, has_root: bool, setup_required: bool) -> bool {
+    full_access && !(has_root && setup_required)
 }
 
 /// Decouple contract: the agent trace directory (and therefore the
@@ -803,6 +815,22 @@ mod tests {
                 "{baseline:?} without a workspace must not run unsandboxed"
             );
         }
+    }
+
+    #[test]
+    fn a_setup_the_user_required_blocks_full_access_when_it_was_not_achieved() {
+        use super::pass_through_allowed;
+        // `windows_setup_required` opted in, a workspace, no ready driver: refusing is
+        // what the requirement asked for; running as the server process would undo it.
+        assert!(!pass_through_allowed(true, true, true));
+        // Without that requirement FullAccess keeps running as the server process when the
+        // platform has no sandbox at all, or its driver could not be created.
+        assert!(pass_through_allowed(true, true, false));
+        // No workspace: nothing is protected either way; unchanged.
+        assert!(pass_through_allowed(true, false, true));
+        // The other baselines never get the pass-through driver.
+        assert!(!pass_through_allowed(false, true, false));
+        assert!(!pass_through_allowed(false, false, false));
     }
 
     #[test]
