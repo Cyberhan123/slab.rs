@@ -9,9 +9,9 @@ use chrono::Utc;
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use slab_config::{
-    LaunchProfile, PluginJsRuntimeTransport, PluginPythonRuntimeTransport, ProviderFamily,
-    ProviderRegistryEntry, ResolvedLaunchSpec, ResolvedRuntimeEndpoints, RuntimeTransportMode,
-    SettingsDocument,
+    ApiStyle, LaunchProfile, PluginJsRuntimeTransport, PluginPythonRuntimeTransport,
+    ProviderFamily, ProviderRegistryEntry, ResolvedLaunchSpec, ResolvedRuntimeEndpoints,
+    RuntimeTransportMode, SettingsDocument,
 };
 use slab_types::{Capability, RuntimeBackendId, RuntimeBackendLoadSpec, sqlite_url_for_path};
 use tempfile::TempDir;
@@ -435,7 +435,8 @@ impl TestAppCore {
     /// Test app whose config carries an explicit workspace root (or `None`
     /// for the workspace-less/global shape, the default).
     pub(crate) async fn new_with_workspace_root(workspace_root: Option<PathBuf>) -> Self {
-        Self::new_inner(Arc::new(slab_gpu_memory_scheduler::NoopGpuProbe), workspace_root).await
+        Self::new_inner(Arc::new(slab_gpu_memory_scheduler::NoopGpuProbe), workspace_root, None)
+            .await
     }
 
     /// Test app whose GPU scheduler probes a scripted backend instead of the
@@ -443,12 +444,25 @@ impl TestAppCore {
     pub(crate) async fn new_with_gpu_probe(
         probe: Arc<dyn slab_gpu_memory_scheduler::GpuProbe>,
     ) -> Self {
-        Self::new_inner(probe, None).await
+        Self::new_inner(probe, None, None).await
+    }
+
+    /// Test app whose test provider is a local fake cloud (see
+    /// `domain::services::llm/fake_openai.rs`), reached with an explicit wire
+    /// protocol so no capability probe is made.
+    pub(crate) async fn new_with_cloud_provider(api_base: &str, api_style: ApiStyle) -> Self {
+        Self::new_inner(
+            Arc::new(slab_gpu_memory_scheduler::NoopGpuProbe),
+            None,
+            Some((api_base, api_style)),
+        )
+        .await
     }
 
     async fn new_inner(
         probe: Arc<dyn slab_gpu_memory_scheduler::GpuProbe>,
         workspace_root: Option<PathBuf>,
+        cloud_provider: Option<(&str, ApiStyle)>,
     ) -> Self {
         let temp_dir = tempfile::tempdir().expect("test app-core temp dir");
         let root = temp_dir.path();
@@ -474,7 +488,13 @@ impl TestAppCore {
 
         let settings_path = settings_dir.join("settings.json");
         let database_url = sqlite_url_for_path(&root.join("slab.db"));
-        write_test_settings(&settings_path, &model_cache_dir, &model_config_dir, &plugins_dir);
+        write_test_settings(
+            &settings_path,
+            &model_cache_dir,
+            &model_config_dir,
+            &plugins_dir,
+            cloud_provider,
+        );
 
         let pmid = Arc::new(
             PmidService::load_from_path(settings_path.clone()).await.expect("load test settings"),
@@ -777,12 +797,13 @@ fn write_test_settings(
     model_cache_dir: &Path,
     model_config_dir: &Path,
     plugins_dir: &Path,
+    cloud_provider: Option<(&str, ApiStyle)>,
 ) {
     let mut document = SettingsDocument::default();
     document.models.cache_dir = Some(model_cache_dir.to_string_lossy().into_owned());
     document.models.config_dir = Some(model_config_dir.to_string_lossy().into_owned());
     document.plugin.install_dir = Some(plugins_dir.to_string_lossy().into_owned());
-    document.providers.registry.push(ProviderRegistryEntry {
+    let mut provider = ProviderRegistryEntry {
         id: TEST_PROVIDER_ID.to_owned(),
         family: ProviderFamily::OpenaiCompatible,
         display_name: "OpenAI Test".to_owned(),
@@ -791,7 +812,14 @@ fn write_test_settings(
         api_base: "http://127.0.0.1:9/v1".to_owned(),
         api_style: Default::default(),
         auth: Default::default(),
-    });
+    };
+    if let Some((api_base, api_style)) = cloud_provider {
+        // Still localhost: the fake cloud binds 127.0.0.1. The key is never checked.
+        provider.api_base = api_base.to_owned();
+        provider.api_style = api_style;
+        provider.auth.api_key = Some("test-key".to_owned());
+    }
+    document.providers.registry.push(provider);
 
     let raw = serde_json::to_string_pretty(&document).expect("serialize test settings");
     std::fs::write(settings_path, format!("{raw}\n")).expect("write test settings");

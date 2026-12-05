@@ -12,6 +12,11 @@ Two outbound-network seams are the sanctioned exceptions to "no HTTP here":
   implements `FromRef` extractors for the service context (`context/mod.rs`).
   It adds no routing; it only lets axum handlers pull services out of state.
 
+Tests only: `axum` is also a dev-dependency, used by a local fake
+OpenAI-compatible server (`domain/services/llm/fake_openai.rs`) that stands in
+for a cloud provider. It binds 127.0.0.1 on an OS-chosen port, is compiled
+only for tests, and must stay offline.
+
 ## Role
 
 `slab-app-core` is the shared domain layer consumed by `bin/slab-server`. It contains:

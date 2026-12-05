@@ -13,10 +13,11 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use futures::StreamExt;
+use futures::{StreamExt, stream};
 use genai::adapter::AdapterKind;
 use genai::chat::{
     ChatMessage as GenaiChatMessage, ChatOptions as GenaiChatOptions,
@@ -318,6 +319,9 @@ pub(crate) struct CloudChatRequestConfig {
 }
 
 /// Cloud streaming delta (content, reasoning, or the terminal completion).
+///
+/// A stream that ends without the provider's terminal event yields no
+/// `Completed`: it ends with an error instead, because the reply was cut off.
 #[derive(Debug)]
 pub(crate) enum CloudDelta {
     Content(String),
@@ -460,8 +464,15 @@ pub(crate) async fn cloud_chat_stream(
             map_genai_error("chat_stream", error)
         })?;
 
+    // genai ends a stream whose response body closed early exactly like a finished
+    // one. The Chat Completions and Anthropic streamers emit their end event only
+    // for the provider's terminal event, so a stream without it was cut off; the
+    // Responses streamer adds an end event without a stop reason instead.
+    let synthesized_end_means_cut_off = matches!(target.adapter_kind, AdapterKind::OpenAIResp);
+    let saw_terminal_event = Arc::new(AtomicBool::new(false));
+    let events_saw_terminal_event = Arc::clone(&saw_terminal_event);
     let trace_target = target.clone();
-    let stream = response.stream.filter_map(move |item| {
+    let events = response.stream.filter_map(move |item| {
         let mapped = match item {
             Ok(GenaiChatStreamEvent::Chunk(chunk)) => {
                 let token = chunk.content;
@@ -472,14 +483,19 @@ pub(crate) async fn cloud_chat_stream(
                 if token.is_empty() { None } else { Some(Ok(CloudDelta::Reasoning(token))) }
             }
             Ok(GenaiChatStreamEvent::End(end)) => {
+                events_saw_terminal_event.store(true, Ordering::SeqCst);
                 let stop_reason =
                     end.captured_stop_reason.as_ref().map(|reason| reason.raw().to_owned());
-                // Read before `captured_into_tool_calls` consumes `end`.
-                let usage = end.captured_usage.as_ref().and_then(genai_usage_to_text_usage);
-                let captured = end.captured_into_tool_calls().unwrap_or_default();
-                let tool_calls =
-                    captured.iter().map(genai_tool_call_to_conversation).collect::<Vec<_>>();
-                Some(Ok(CloudDelta::Completed { tool_calls, stop_reason, usage }))
+                if stop_reason.is_none() && synthesized_end_means_cut_off {
+                    Some(Err(cut_off_stream(RESPONSES_STREAM_INCOMPLETE)))
+                } else {
+                    // Read before `captured_into_tool_calls` consumes `end`.
+                    let usage = end.captured_usage.as_ref().and_then(genai_usage_to_text_usage);
+                    let captured = end.captured_into_tool_calls().unwrap_or_default();
+                    let tool_calls =
+                        captured.iter().map(genai_tool_call_to_conversation).collect::<Vec<_>>();
+                    Some(Ok(CloudDelta::Completed { tool_calls, stop_reason, usage }))
+                }
             }
             Ok(GenaiChatStreamEvent::ToolCallChunk(_))
             | Ok(GenaiChatStreamEvent::ThoughtSignatureChunk(_))
@@ -493,8 +509,34 @@ pub(crate) async fn cloud_chat_stream(
         };
         futures::future::ready(mapped)
     });
+    // A stream that ends without its terminal event is not a finished reply: the
+    // text that arrived may be half an answer and a tool call in flight is lost,
+    // since native calls only finalize in the terminal event.
+    let tail_saw_terminal_event = Arc::clone(&saw_terminal_event);
+    let cut_off = stream::once(async move {
+        if tail_saw_terminal_event.load(Ordering::SeqCst) {
+            None
+        } else {
+            Some(Err(cut_off_stream(STREAM_WITHOUT_TERMINAL_EVENT)))
+        }
+    })
+    .filter_map(futures::future::ready);
 
-    Ok(Box::pin(stream))
+    Ok(Box::pin(events.chain(cut_off)))
+}
+
+// Wording matters: `classify_llm_error` must not read either as transient — a
+// cut-off reply fails the turn and is not retried on its own.
+/// The body of a cloud stream ended without the provider's terminal event.
+const STREAM_WITHOUT_TERMINAL_EVENT: &str =
+    "cloud chat_stream failed: the model stream ended before a terminal event";
+/// The Responses adapter closed a stream that ended without `response.completed`.
+const RESPONSES_STREAM_INCOMPLETE: &str =
+    "cloud chat_stream failed: the response ended before it was completed";
+
+fn cut_off_stream(message: &'static str) -> AppCoreError {
+    warn!(message, "cloud model stream was cut off");
+    AppCoreError::BackendNotReady(message.to_owned())
 }
 
 fn build_genai_client_for_target(target: &ResolvedCloudModel) -> Result<GenaiClient, AppCoreError> {
@@ -1698,5 +1740,297 @@ mod test {
         );
         tool.description = Some(Some("Search the web".to_owned()));
         tool
+    }
+
+    /// Streams against a local fake provider: what a cloud stream looks like
+    /// when the provider ends the response body without its terminal event.
+    mod cut_off_streams {
+        use super::{
+            CloudChatRequestConfig, ResolvedCloudModel, make_function_tool, make_message,
+            make_target,
+        };
+        use crate::domain::models::{
+            ChatCompletionCommand, ChatCompletionOutput, ChatStreamOptions, CloudChatParams,
+            CommonChatParams, LocalChatParams,
+        };
+        use crate::domain::services::ChatService;
+        use crate::domain::services::llm::cloud::{CloudDelta, cloud_chat_stream};
+        use crate::domain::services::llm::fake_openai::{FakeCloud, Reply, spawn_fake_cloud};
+        use crate::error::AppCoreError;
+        use crate::test_support::{TEST_PROVIDER_ID, TestAppCore, cloud_chat_model_command};
+        use futures::StreamExt;
+        use genai::adapter::AdapterKind;
+        use serde_json::{Value, json};
+        use slab_config::ApiStyle;
+        use slab_types::{ConversationMessage, ConversationMessageContent};
+
+        type Events = Vec<Result<CloudDelta, AppCoreError>>;
+
+        /// One Chat Completions chunk. `finish_reason` is the provider's stop
+        /// reason on the last chunk of the choice and `None` before it.
+        fn chat_chunk(delta: Value, finish_reason: Option<&str>) -> String {
+            json!({
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-4.1-mini",
+                "choices": [{ "index": 0, "delta": delta, "finish_reason": finish_reason }],
+            })
+            .to_string()
+        }
+
+        fn tool_call() -> Value {
+            json!({
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_1",
+                    "function": { "name": "web_search", "arguments": "{\"q\":\"slab\"}" },
+                }],
+            })
+        }
+
+        /// A complete reply: two text chunks, the finish chunk, `[DONE]`.
+        fn complete_text_frames() -> Vec<String> {
+            vec![
+                chat_chunk(json!({ "content": "Hel" }), None),
+                chat_chunk(json!({ "content": "lo" }), None),
+                chat_chunk(json!({}), Some("stop")),
+                "[DONE]".to_owned(),
+            ]
+        }
+
+        fn responses_delta(text: &str) -> String {
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": text,
+            })
+            .to_string()
+        }
+
+        async fn stream_from_fake(
+            fake: &FakeCloud,
+            adapter_kind: AdapterKind,
+            with_tools: bool,
+        ) -> Events {
+            let target = ResolvedCloudModel {
+                adapter_kind,
+                api_base: fake.api_base.clone(),
+                ..make_target()
+            };
+            let config = CloudChatRequestConfig {
+                max_tokens: None,
+                temperature: 0.7,
+                top_p: None,
+                structured_output: None,
+                reasoning_effort: None,
+                verbosity: None,
+                tools: if with_tools { vec![make_function_tool()] } else { Vec::new() },
+                stream: true,
+                include_usage: true,
+            };
+            let stream =
+                cloud_chat_stream(&target, &[make_message("user", "hello")], config, false)
+                    .await
+                    .expect("the stream opens");
+            let mut events = Events::new();
+            let mut stream = stream;
+            while let Some(event) = stream.next().await {
+                events.push(event);
+            }
+            events
+        }
+
+        fn text_of(events: &Events) -> String {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    Ok(CloudDelta::Content(text)) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn ends_with_a_cut_off_error(events: &Events, expected: &str) {
+            assert!(
+                !events.iter().any(|event| matches!(event, Ok(CloudDelta::Completed { .. }))),
+                "a cut-off reply must not pass for a finished one: {events:?}"
+            );
+            match events.last() {
+                Some(Err(AppCoreError::BackendNotReady(message))) => {
+                    assert!(message.contains(expected), "unexpected error: {message}");
+                }
+                other => panic!("the stream must end with an error, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_stream_that_ends_before_done_is_an_error_not_a_finished_reply() {
+            let fake = spawn_fake_cloud(
+                Reply::Sse(vec![
+                    chat_chunk(json!({ "content": "Hel" }), None),
+                    chat_chunk(json!({ "content": "lo" }), None),
+                ]),
+                Reply::Status(404, "no responses route"),
+            )
+            .await;
+
+            let events = stream_from_fake(&fake, AdapterKind::OpenAI, false).await;
+
+            assert_eq!(text_of(&events), "Hello", "the text that did arrive is kept");
+            ends_with_a_cut_off_error(&events, "ended before a terminal event");
+        }
+
+        #[tokio::test]
+        async fn a_complete_stream_ends_with_the_stop_reason() {
+            let fake = spawn_fake_cloud(
+                Reply::Sse(complete_text_frames()),
+                Reply::Status(404, "no responses route"),
+            )
+            .await;
+
+            let events = stream_from_fake(&fake, AdapterKind::OpenAI, false).await;
+
+            assert_eq!(text_of(&events), "Hello");
+            match events.last() {
+                Some(Ok(CloudDelta::Completed { stop_reason, tool_calls, usage })) => {
+                    assert_eq!(stop_reason.as_deref(), Some("stop"));
+                    assert!(tool_calls.is_empty());
+                    assert!(usage.is_none(), "the fake reports no usage");
+                }
+                other => panic!("the stream must end with the completion, got {other:?}"),
+            }
+        }
+
+        /// The native tool calls only finalize in the terminal event: a stream that
+        /// ends before it used to turn a tool call into a finished plain reply.
+        #[tokio::test]
+        async fn a_tool_call_cut_off_before_done_is_not_dropped_silently() {
+            let fake = spawn_fake_cloud(
+                Reply::Sse(vec![
+                    chat_chunk(json!({ "content": "Let me look." }), None),
+                    chat_chunk(tool_call(), None),
+                ]),
+                Reply::Status(404, "no responses route"),
+            )
+            .await;
+
+            let events = stream_from_fake(&fake, AdapterKind::OpenAI, true).await;
+
+            assert_eq!(text_of(&events), "Let me look.");
+            ends_with_a_cut_off_error(&events, "ended before a terminal event");
+        }
+
+        /// The Responses adapter closes a body that ended early with an end event
+        /// that carries no stop reason; a real one always names the outcome.
+        #[tokio::test]
+        async fn a_responses_stream_that_never_completes_is_an_error() {
+            let fake = spawn_fake_cloud(
+                Reply::Status(404, "no chat completions route"),
+                Reply::Sse(vec![responses_delta("Hel"), responses_delta("lo")]),
+            )
+            .await;
+
+            let events = stream_from_fake(&fake, AdapterKind::OpenAIResp, false).await;
+
+            assert_eq!(text_of(&events), "Hello");
+            ends_with_a_cut_off_error(&events, "ended before it was completed");
+        }
+
+        #[tokio::test]
+        async fn a_completed_responses_stream_ends_normally() {
+            let completed = json!({
+                "type": "response.completed",
+                "response": { "id": "resp_1", "status": "completed", "model": "gpt-4.1-mini", "output": [] },
+            })
+            .to_string();
+            let fake = spawn_fake_cloud(
+                Reply::Status(404, "no chat completions route"),
+                Reply::Sse(vec![responses_delta("Hel"), responses_delta("lo"), completed]),
+            )
+            .await;
+
+            let events = stream_from_fake(&fake, AdapterKind::OpenAIResp, false).await;
+
+            assert_eq!(text_of(&events), "Hello");
+            match events.last() {
+                Some(Ok(CloudDelta::Completed { stop_reason, tool_calls, .. })) => {
+                    assert_eq!(stop_reason.as_deref(), Some("completed"));
+                    assert!(tool_calls.is_empty());
+                }
+                other => panic!("the stream must end with the completion, got {other:?}"),
+            }
+        }
+
+        /// Through the chat route: the reply a client receives for a cut-off
+        /// stream ends with an error chunk and carries no finish chunk.
+        #[tokio::test]
+        async fn a_cut_off_cloud_reply_ends_the_chat_stream_with_an_error() {
+            let fake = spawn_fake_cloud(
+                Reply::Sse(vec![
+                    chat_chunk(json!({ "content": "Hel" }), None),
+                    chat_chunk(json!({ "content": "lo" }), None),
+                ]),
+                Reply::Status(404, "no responses route"),
+            )
+            .await;
+            let app =
+                TestAppCore::new_with_cloud_provider(&fake.api_base, ApiStyle::ChatCompletions)
+                    .await;
+            app.model
+                .create_model(cloud_chat_model_command("cloud-cut-off", TEST_PROVIDER_ID))
+                .await
+                .expect("create the cloud model");
+
+            let output = ChatService::new(app.model_state.clone())
+                .create_chat_completion(streaming_command("cloud-cut-off"))
+                .await
+                .expect("the stream opens");
+            let ChatCompletionOutput::Stream(mut stream) = output else {
+                panic!("expected a stream");
+            };
+            let mut chunks = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                chunks.push(chunk);
+            }
+
+            let wire = chunks.join("\n");
+            assert!(wire.contains("Hel") && wire.contains("lo"), "{wire}");
+            assert!(wire.contains("ended before a terminal event"), "{wire}");
+            assert!(!wire.contains(r#""finish_reason":"stop""#), "{wire}");
+        }
+
+        fn streaming_command(model: &str) -> ChatCompletionCommand {
+            ChatCompletionCommand {
+                id: None,
+                model: model.to_owned(),
+                messages: vec![ConversationMessage {
+                    role: "user".to_owned(),
+                    content: ConversationMessageContent::Text("hello".to_owned()),
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                }],
+                tools: Vec::new(),
+                agent_trace: None,
+                continue_generation: false,
+                common: CommonChatParams {
+                    max_tokens: None,
+                    temperature: None,
+                    top_p: None,
+                    top_k: None,
+                    min_p: None,
+                    presence_penalty: None,
+                    repetition_penalty: None,
+                    n: 1,
+                    stream: true,
+                    stop: vec![],
+                    stream_options: ChatStreamOptions::default(),
+                },
+                local: LocalChatParams::default(),
+                cloud: CloudChatParams::default(),
+            }
+        }
     }
 }

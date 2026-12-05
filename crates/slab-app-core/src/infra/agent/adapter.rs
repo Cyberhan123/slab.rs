@@ -687,7 +687,7 @@ async fn llm_response_from_chat_stream(
             "chat_stream_chunk",
             serde_json::json!({ "data": &chunk }),
         );
-        for delta in assembler.ingest_data(&chunk)? {
+        for delta in assembler.ingest_data(&chunk).map_err(classify_stream_error)? {
             match delta {
                 AgentStreamDelta::Text(text) => observer.on_text_delta(&text).await?,
                 AgentStreamDelta::Reasoning(reasoning) => {
@@ -724,6 +724,16 @@ async fn llm_response_from_chat_stream(
         finish_reason: completion.finish_reason,
         usage: completion.usage,
     })
+}
+
+/// An error that arrives once the stream is open (`{"error": …}` chunk) parses
+/// as a plain `Llm` error. It gets the classification of a failed request, so
+/// the turn loop retries a transient one while nothing reached the client.
+fn classify_stream_error(error: AgentError) -> AgentError {
+    match error {
+        AgentError::Llm(message) => slab_agent::classify_llm_error(&message),
+        other => other,
+    }
 }
 
 impl From<crate::domain::models::TextGenerationUsage> for LlmUsage {
@@ -1292,5 +1302,55 @@ mod tests {
             Some("<think status=\"done\">\n\nplan done\n\n</think>\n\nanswer")
         );
         assert_eq!(response.usage.expect("usage").total_tokens, 5);
+    }
+
+    /// An error that arrives after the stream opened used to parse as a plain
+    /// `Llm` error, so a 429 or a reset was never retried even while nothing
+    /// had reached the client yet. It now gets the classification of a failed
+    /// request; a reply that was cut off stays fatal.
+    #[tokio::test]
+    async fn in_stream_errors_are_classified_like_failed_requests() {
+        struct TextCollector(Vec<String>);
+
+        #[async_trait]
+        impl LlmStreamObserver for TextCollector {
+            async fn on_text_delta(&mut self, delta: &str) -> Result<(), AgentError> {
+                self.0.push(delta.to_owned());
+                Ok(())
+            }
+        }
+
+        for (message, transient) in [
+            ("backend not ready: cloud chat_stream failed: Error code: 429 - rate limit", true),
+            (
+                "backend not ready: cloud chat_stream failed: the model stream ended before a \
+                 terminal event",
+                false,
+            ),
+        ] {
+            let error_chunk =
+                serde_json::json!({ "error": { "message": message, "type": "server_error", "code": null } })
+                    .to_string();
+            let stream = futures::stream::iter([
+                r#"{"choices":[{"delta":{"content":"Hi"}}]}"#.to_owned(),
+                error_chunk,
+            ])
+            .boxed();
+            let mut observer = TextCollector(Vec::new());
+
+            let error = llm_response_from_chat_stream(
+                stream,
+                &mut observer,
+                &AgentTraceContext::new("test-session"),
+            )
+            .await
+            .expect_err("the stream failed");
+
+            assert_eq!(observer.0, ["Hi"], "text that arrived before the error is kept");
+            assert!(
+                matches!(&error, AgentError::LlmTransient(_)) == transient,
+                "{message}: {error}"
+            );
+        }
     }
 }
