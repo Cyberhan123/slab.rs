@@ -267,6 +267,9 @@ fn extract_write_targets(command: &str) -> Vec<String> {
             targets.push(next.clone());
         }
     }
+    if git_creates_repository_in_cwd(&tokens) {
+        targets.push(".git".to_string());
+    }
     targets.extend(quoted_call_targets(command, "writeallbytes"));
     targets.extend(quoted_call_targets(command, "open"));
     targets
@@ -281,6 +284,77 @@ fn first_non_switch(tokens: &[String]) -> Option<&str> {
         .iter()
         .find(|token| !token.starts_with('/') && !token.starts_with('-'))
         .map(String::as_str)
+}
+
+/// `git` options that take their value as the next argument.
+const GIT_OPTIONS_WITH_VALUE: [&str; 12] = [
+    "-b",
+    "-c",
+    "-C",
+    "--config-env",
+    "--exec-path",
+    "--git-dir",
+    "--initial-branch",
+    "--namespace",
+    "--separate-git-dir",
+    "--super-prefix",
+    "--template",
+    "--work-tree",
+];
+
+/// Whether the command runs `git init` for the working directory, or clones a repository into it:
+/// both create the repository's `.git` right there. The options in front of the subcommand are
+/// skipped, and so are the ones after `init`; the first argument that is left is the directory.
+fn git_creates_repository_in_cwd(tokens: &[String]) -> bool {
+    // A quoted command line (`-Command "git init"`) arrives as a single token; look inside it too.
+    let tokens: Vec<&str> = tokens.iter().flat_map(|token| token.split_whitespace()).collect();
+    let Some(start) = tokens.iter().position(|token| is_program(token, "git")) else {
+        return false;
+    };
+    let arguments = &tokens[start + 1..];
+    let mut index = 0;
+    let subcommand = loop {
+        let Some(token) = arguments.get(index) else {
+            return false;
+        };
+        if is_option_with_value(token) {
+            index += 2;
+            continue;
+        }
+        if token.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        break token.to_ascii_lowercase();
+    };
+    match subcommand.as_str() {
+        "init" => {
+            index += 1;
+            loop {
+                match arguments.get(index) {
+                    None => return true,
+                    Some(dir) if *dir == "." => return true,
+                    Some(option) if is_option_with_value(option) => index += 2,
+                    Some(option) if option.starts_with('-') => index += 1,
+                    Some(_) => return false,
+                }
+            }
+        }
+        "clone" => arguments.last().is_some_and(|dir| *dir == "."),
+        _ => false,
+    }
+}
+
+fn is_option_with_value(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    GIT_OPTIONS_WITH_VALUE.contains(&lower.as_str())
+}
+
+/// Whether `token` names the program `name`: bare, with `.exe`, or as a path ending in either.
+fn is_program(token: &str, name: &str) -> bool {
+    let lower = token.trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+    let file = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
+    file == name || file == format!("{name}.exe")
 }
 
 fn redirection_targets(command: &str) -> Vec<String> {
@@ -491,6 +565,64 @@ mod tests {
         };
 
         assert!(validate_command(&env, &cmd).is_err());
+    }
+
+    #[test]
+    fn creating_the_repository_metadata_is_refused_like_any_other_write_into_it() {
+        // `git init` makes `.git` in the working directory, and so does a clone into it. The
+        // protected-name check refuses them under ReadOnly and WorkspaceWrite alike, the same way
+        // it refuses `mkdir .git`.
+        let commands = [
+            "git init",
+            "cmd /c git init",
+            "git -C . init",
+            "git init -b main",
+            "git.exe --initial-branch=main init",
+            "powershell -NoProfile -Command \"git init\"",
+            "cd sub && git init",
+            "git clone git@example.com:repo.git .",
+        ];
+        for policy in [SandboxPolicy::ReadOnly, SandboxPolicy::WorkspaceWrite] {
+            for text in commands {
+                let error = validate_command(&env(policy), &command("workspace", text))
+                    .expect_err("refused");
+                if policy == SandboxPolicy::WorkspaceWrite {
+                    assert!(
+                        error.to_string().contains("protected"),
+                        "{policy:?} {text:?}: {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn git_commands_that_do_not_create_the_repository_metadata_still_pass() {
+        for text in [
+            "git status",
+            "git commit -m init",
+            "git log -n 1 init",
+            "git init subdir",
+            "git clone git@example.com:repo.git",
+            "git clone --depth 1 -b main git@example.com:repo.git",
+        ] {
+            validate_command(&env(SandboxPolicy::WorkspaceWrite), &command("workspace", text))
+                .unwrap_or_else(|error| panic!("{text:?} must pass: {error}"));
+        }
+    }
+
+    fn command(cwd: &str, text: &str) -> SandboxedCommand {
+        SandboxedCommand {
+            argv: vec!["cmd".into(), "/c".into(), text.into()],
+            env: Default::default(),
+            cwd: Some(PathBuf::from(cwd)),
+            timeout: None,
+            output_sink: None,
+        }
+    }
+
+    fn env(policy: SandboxPolicy) -> SandboxEnvironment {
+        SandboxEnvironment::new(Some(PathBuf::from("workspace")), policy)
     }
 
     #[test]
