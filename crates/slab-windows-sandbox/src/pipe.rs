@@ -58,6 +58,10 @@ pub enum PipeFrame {
     Provision {
         denied_paths: Vec<PathBuf>,
         writable_roots: Vec<PathBuf>,
+        /// `<root>/<protected name>` for every writable root: the existing ones are denied to the
+        /// child on top of the grant.
+        #[serde(default)]
+        protected_paths: Vec<PathBuf>,
         workspace_root: Option<PathBuf>,
         key_fingerprint: String,
         tag: String,
@@ -121,15 +125,20 @@ pub(crate) fn tag_matches<T: Serialize>(key: &[u8], v: &T, given_hex: &str) -> b
     mac::verify(key, &body, &given)
 }
 
-/// Tag for a `Provision` frame, over `(denied_paths, writable_roots, workspace_root, key_fingerprint)`.
+/// Tag for a `Provision` frame, over `(denied_paths, writable_roots, protected_paths,
+/// workspace_root, key_fingerprint)`.
 pub(crate) fn provision_tag(
     key: &[u8],
     denied_paths: &[PathBuf],
     writable_roots: &[PathBuf],
+    protected_paths: &[PathBuf],
     workspace_root: Option<&PathBuf>,
     key_fingerprint: &str,
 ) -> Result<String, WindowsSandboxError> {
-    compute_tag(key, &(denied_paths, writable_roots, workspace_root, key_fingerprint))
+    compute_tag(
+        key,
+        &(denied_paths, writable_roots, protected_paths, workspace_root, key_fingerprint),
+    )
 }
 
 /// Tag for a `Spawn` frame, over `(job_token, spawn)`.
@@ -397,11 +406,32 @@ mod tests {
         // Provision tag is stable despite HashMap ordering in spawn (no HashMap here, but exercise it).
         let denied = vec![PathBuf::from(r"C:\x")];
         let writable = vec![PathBuf::from(r"C:\ws")];
-        let pt =
-            provision_tag(&key, &denied, &writable, Some(&PathBuf::from(r"C:\ws")), "fp").unwrap();
+        let protected = vec![PathBuf::from(r"C:\ws\.git")];
+        let workspace_root = PathBuf::from(r"C:\ws");
+        let pt = provision_tag(&key, &denied, &writable, &protected, Some(&workspace_root), "fp")
+            .unwrap();
         assert!(tag_matches(
             &key,
-            &(denied.as_slice(), writable.as_slice(), Some(&PathBuf::from(r"C:\ws")), "fp"),
+            &(
+                denied.as_slice(),
+                writable.as_slice(),
+                protected.as_slice(),
+                Some(&workspace_root),
+                "fp"
+            ),
+            &pt,
+        ));
+        // A protected directory changed after signing is a mismatch.
+        let altered = vec![PathBuf::from(r"C:\ws\.agents")];
+        assert!(!tag_matches(
+            &key,
+            &(
+                denied.as_slice(),
+                writable.as_slice(),
+                altered.as_slice(),
+                Some(&workspace_root),
+                "fp"
+            ),
             &pt,
         ));
 

@@ -411,10 +411,18 @@ async fn prepare_daemon(
         .map_err(|e| WindowsSandboxError::WindowsApi(format!("connect for provision: {e}")))?;
     let (mut reader, mut writer) = tokio::io::split(client);
     let fingerprint = crate::creds::key_fingerprint(&key);
+    // `<root>/<name>` for every writable root and protected name. The daemon denies the ones that
+    // exist; the lexical guard refuses to create the others.
+    let protected_paths: Vec<_> = cfg
+        .writable_roots
+        .iter()
+        .flat_map(|root| cfg.protected_path_names.iter().map(move |name| root.join(name)))
+        .collect();
     let tag = crate::pipe::provision_tag(
         &key,
         &cfg.denied_paths,
         &cfg.writable_roots,
+        &protected_paths,
         cfg.workspace_root.as_ref(),
         &fingerprint,
     )?;
@@ -423,6 +431,7 @@ async fn prepare_daemon(
         &PipeFrame::Provision {
             denied_paths: cfg.denied_paths.clone(),
             writable_roots: cfg.writable_roots.clone(),
+            protected_paths,
             workspace_root: cfg.workspace_root.clone(),
             key_fingerprint: fingerprint,
             tag,

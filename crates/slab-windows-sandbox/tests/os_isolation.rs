@@ -45,6 +45,7 @@ fn make_context(dir: &std::path::Path, workspace: &std::path::Path) -> PrepareCo
         denied_paths: vec![],
         denied_globs: vec![],
         writable_roots: vec![workspace.to_path_buf()],
+        protected_path_names: vec![".git".into(), ".slab".into(), ".agents".into()],
         network_blocked: false,
         helper_exe,
         key_path: dir.join("sandbox-helper.key"),

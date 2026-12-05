@@ -19,6 +19,9 @@ pub struct PrepareContext {
     pub denied_paths: Vec<PathBuf>,
     pub denied_globs: Vec<String>,
     pub writable_roots: Vec<PathBuf>,
+    /// Names of directories inside every writable root that stay read-only for the child (the
+    /// repository's `.git`, the agent's `.slab` and `.agents`).
+    pub protected_path_names: Vec<String>,
     pub network_blocked: bool,
     pub helper_exe: PathBuf,
     pub key_path: PathBuf,

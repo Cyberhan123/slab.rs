@@ -232,6 +232,7 @@ fn build_prepare_context(env: &SandboxEnvironment) -> slab_windows_sandbox::Prep
         denied_paths: env.permissions.denied_paths.clone(),
         denied_globs: env.permissions.denied_globs.clone(),
         writable_roots,
+        protected_path_names: env.permissions.protected_path_names.clone(),
         network_blocked: matches!(env.permissions.network, NetworkPolicy::Blocked),
         helper_exe,
         key_path: app_home.join("sandbox-helper.key"),

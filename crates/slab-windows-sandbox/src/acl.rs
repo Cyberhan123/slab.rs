@@ -342,6 +342,19 @@ fn merge_dacl_entry(path: &Path, entry: EXPLICIT_ACCESS_W) -> Result<(), Windows
     Ok(())
 }
 
+/// Deny the AppContainer package SID write access on `path`: an inheritable deny ACE for the
+/// package SID, merged into the existing DACL. This is what keeps a protected directory inside a
+/// granted root read-only — the grant's allow ACE is inherited, and an explicit deny ACE is
+/// evaluated first (the copies children inherit keep that order). Unlike [`deny_write_low_sid`],
+/// it names the SID the child actually carries. `path` must exist; one that does not yet cannot
+/// be protected this way.
+pub(crate) fn deny_appcontainer_write(
+    path: &Path,
+    package_sid: PSID,
+) -> Result<(), WindowsSandboxError> {
+    merge_dacl_entry(path, explicit_access(DENY_ACCESS, DENY_WRITE_MASK, package_sid))
+}
+
 /// Apply LABEL_SECURITY_INFORMATION with the given SACL onto `path`. Returns the Win32 error code
 /// as an error on non-zero (SetNamedSecurityInfoW returns u32, not BOOL).
 fn set_label_security_info(path: &Path, sacl: *const ACL) -> Result<(), WindowsSandboxError> {
@@ -445,6 +458,73 @@ fn scan_sacl_for_low_label(sacl: *mut ACL, low_sid: PSID) -> Result<bool, Window
 
 fn wide_path(p: &Path) -> Vec<u16> {
     p.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Test helper shared with the daemon's provisioning tests: the ACEs in `path`'s DACL that name
+/// `sid`, in evaluation order, as `("deny" | "allow", inherited)`. Windows grants or denies at
+/// the first matching ACE, so the order is what decides who wins. Reading a DACL needs no
+/// elevation (the owner may).
+#[cfg(test)]
+pub(crate) fn sid_ace_order(path: &Path, sid: PSID) -> Vec<(&'static str, bool)> {
+    use windows_sys::Win32::Security::{ACCESS_ALLOWED_ACE, INHERITED_ACE};
+    use windows_sys::Win32::System::SystemServices::{
+        ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
+    };
+
+    let wide = wide_path(path);
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    let err = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    assert_eq!(err, 0, "read the DACL of {}", path.display());
+
+    let mut order = Vec::new();
+    if !dacl.is_null() {
+        let mut size_info: ACL_SIZE_INFORMATION = unsafe { zeroed() };
+        let ok = unsafe {
+            GetAclInformation(
+                dacl,
+                &mut size_info as *mut ACL_SIZE_INFORMATION as *mut c_void,
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        };
+        assert_ne!(ok, 0, "ACL size information of {}", path.display());
+        for index in 0..size_info.AceCount {
+            let mut ace: *mut c_void = std::ptr::null_mut();
+            let ok = unsafe { GetAce(dacl, index, &mut ace) };
+            if ok == 0 || ace.is_null() {
+                continue;
+            }
+            let header = unsafe { &*(ace as *const ACE_HEADER) };
+            let kind = match u32::from(header.AceType) {
+                ACCESS_ALLOWED_ACE_TYPE => "allow",
+                ACCESS_DENIED_ACE_TYPE => "deny",
+                _ => continue,
+            };
+            // ACCESS_ALLOWED_ACE and ACCESS_DENIED_ACE share the layout: header (4) + mask (4),
+            // then the SID.
+            let allowed = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
+            let ace_sid = &allowed.SidStart as *const u32 as PSID;
+            if unsafe { EqualSid(ace_sid, sid) } != 0 {
+                order.push((kind, header.AceFlags & INHERITED_ACE as u8 != 0));
+            }
+        }
+    }
+    if !sd.is_null() {
+        unsafe { LocalFree(sd as _) };
+    }
+    order
 }
 
 #[cfg(test)]
@@ -669,5 +749,40 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         revoke_appcontainer_write(&dir.path().join("gone"), sid.as_psid())
             .expect("a missing path has nothing to revoke");
+    }
+
+    #[test]
+    fn a_protected_directory_is_denied_to_the_package_ahead_of_the_grant() {
+        let sid = crate::appcontainer::PackageSid::from_fingerprint("test-deny").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        let protected = root.join(".git");
+        std::fs::create_dir_all(protected.join("hooks")).unwrap();
+        std::fs::write(protected.join("config"), "").unwrap();
+
+        grant_appcontainer_write(&root, sid.as_psid()).unwrap();
+        deny_appcontainer_write(&protected, sid.as_psid()).unwrap();
+
+        assert_eq!(
+            sid_ace_order(&root, sid.as_psid()),
+            [("allow", false)],
+            "the root itself only carries the grant"
+        );
+        assert_eq!(
+            sid_ace_order(&protected, sid.as_psid()),
+            [("deny", false), ("allow", true)],
+            "on the protected directory the explicit deny is evaluated before the inherited grant"
+        );
+        assert_eq!(
+            sid_ace_order(&protected.join("config"), sid.as_psid()),
+            [("deny", true), ("allow", true)],
+            "an existing child inherits the deny ahead of the grant"
+        );
+        std::fs::write(protected.join("HEAD"), "ref: refs/heads/main").unwrap();
+        assert_eq!(
+            sid_ace_order(&protected.join("HEAD"), sid.as_psid()),
+            [("deny", true), ("allow", true)],
+            "and so does a child created afterwards"
+        );
     }
 }

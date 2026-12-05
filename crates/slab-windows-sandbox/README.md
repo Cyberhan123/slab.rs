@@ -44,6 +44,12 @@ child processes via an elevated helper (`slab-sandbox-helper`), opt-in through U
   user's own temp directory is not opened to an AppContainer. `slab-sandboxing` adds that
   directory to the elevated driver's writable roots, so provisioning and the lexical guard
   share one list.
+- **Protected directories:** every `Provision` puts an explicit deny-write ACE for the package
+  SID on each existing `<root>/<name>` of a protected name (`.git`, `.slab`, `.agents`) —
+  evaluated ahead of the inherited grant, and inherited by the directory's children in that
+  order. A name that does not exist yet cannot be protected this way; the lexical guard in
+  `slab-sandboxing` refuses to create it. (The older `deny_write_low_sid` on `denied_paths`
+  names the Low integrity SID, which the AppContainer child does not carry.)
 
 ## Hard boundaries
 
