@@ -29,6 +29,7 @@ use genai::chat::{
 use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use genai::{
     Client as GenaiClient, ModelIden as GenaiModelIden, ServiceTarget as GenaiServiceTarget,
+    WebConfig,
 };
 use serde_json::{Value, json};
 use tracing::{debug, error, info, warn};
@@ -350,12 +351,60 @@ struct CloudHttpTraceContext {
 
 // ============ genai invocation ============
 
+// Cloud request timeouts. No layer had one before, so a provider that accepted
+// a request and then stopped answering held the await for good. Reasoning
+// models think before they emit anything, hence the long first-chunk budget.
+/// Connecting to the provider.
+const CLOUD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Streaming: until the first chunk of the reply arrives.
+const CLOUD_FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(300);
+/// Streaming: the gap allowed between two chunks.
+const CLOUD_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Non-streaming: the whole request.
+const CLOUD_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+
+const STREAM_TIMEOUTS: StreamTimeouts = StreamTimeouts {
+    connect: CLOUD_CONNECT_TIMEOUT,
+    first_chunk: CLOUD_FIRST_CHUNK_TIMEOUT,
+    idle: CLOUD_CHUNK_IDLE_TIMEOUT,
+};
+const REQUEST_TIMEOUTS: RequestTimeouts =
+    RequestTimeouts { connect: CLOUD_CONNECT_TIMEOUT, total: CLOUD_REQUEST_TIMEOUT };
+
+/// Timeouts of a streaming cloud request. The stream as a whole is not capped,
+/// only its connect, its first chunk and the gaps between chunks are.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StreamTimeouts {
+    pub(crate) connect: Duration,
+    pub(crate) first_chunk: Duration,
+    pub(crate) idle: Duration,
+}
+
+/// Timeouts of a non-streaming cloud request.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RequestTimeouts {
+    pub(crate) connect: Duration,
+    /// The whole request, from connecting to the last byte.
+    pub(crate) total: Duration,
+}
+
 /// Non-streaming cloud chat completion; returns a neutral [`TextGenerationResponse`].
 pub(crate) async fn cloud_chat_completion(
     target: &ResolvedCloudModel,
     messages: &[DomainConversationMessage],
     config: CloudChatRequestConfig,
     trace_http: bool,
+) -> Result<TextGenerationResponse, AppCoreError> {
+    cloud_chat_completion_with_timeouts(target, messages, config, trace_http, REQUEST_TIMEOUTS)
+        .await
+}
+
+async fn cloud_chat_completion_with_timeouts(
+    target: &ResolvedCloudModel,
+    messages: &[DomainConversationMessage],
+    config: CloudChatRequestConfig,
+    trace_http: bool,
+    timeouts: RequestTimeouts,
 ) -> Result<TextGenerationResponse, AppCoreError> {
     debug!(
         provider_id = %target.provider_id,
@@ -374,7 +423,11 @@ pub(crate) async fn cloud_chat_completion(
         log_cloud_http_request(target, trace, false);
     }
 
-    let client = build_genai_client_for_target(target)?;
+    // The whole request is capped, connecting included.
+    let client = build_genai_client_for_target(
+        target,
+        genai_web_config(timeouts.connect, Some(timeouts.total)),
+    )?;
     let request = build_genai_chat_request(messages, &config.tools);
     let options = build_genai_chat_options(&config, trace_http);
 
@@ -433,6 +486,16 @@ pub(crate) async fn cloud_chat_stream(
     config: CloudChatRequestConfig,
     trace_http: bool,
 ) -> Result<CloudTokenStream, AppCoreError> {
+    cloud_chat_stream_with_timeouts(target, messages, config, trace_http, STREAM_TIMEOUTS).await
+}
+
+async fn cloud_chat_stream_with_timeouts(
+    target: &ResolvedCloudModel,
+    messages: &[DomainConversationMessage],
+    config: CloudChatRequestConfig,
+    trace_http: bool,
+    timeouts: StreamTimeouts,
+) -> Result<CloudTokenStream, AppCoreError> {
     info!(
         provider_id = %target.provider_id,
         provider_name = %target.provider_name,
@@ -450,7 +513,10 @@ pub(crate) async fn cloud_chat_stream(
         log_cloud_http_request(target, trace, true);
     }
 
-    let client = build_genai_client_for_target(target)?;
+    // A stream is not capped as a whole; only the connect is the HTTP client's
+    // here. The first chunk and the gaps between chunks are enforced on the
+    // events (`cloud_deltas`).
+    let client = build_genai_client_for_target(target, genai_web_config(timeouts.connect, None))?;
     let request = build_genai_chat_request(messages, &config.tools);
     let options = build_genai_chat_options(&config, false);
     let response = client
@@ -474,6 +540,7 @@ pub(crate) async fn cloud_chat_stream(
             synthesized_end_means_cut_off: matches!(target.adapter_kind, AdapterKind::OpenAIResp),
             trace,
             trace_target: target.clone(),
+            timeouts,
         },
     )))
 }
@@ -489,10 +556,14 @@ struct CloudStreamRules {
     synthesized_end_means_cut_off: bool,
     trace: Option<CloudHttpTraceContext>,
     trace_target: ResolvedCloudModel,
+    timeouts: StreamTimeouts,
 }
 
 /// genai's events as [`CloudDelta`]s, ended the way a reply must end:
 ///
+/// - on time: the first chunk within `timeouts.first_chunk`, every later one
+///   within `timeouts.idle` of the previous — a provider that stops answering
+///   fails the request instead of holding it;
 /// - at the first error — genai keeps reading a provider's stream after it
 ///   reported an error, so whatever follows is never looked at;
 /// - with an error when the provider's body ends without its terminal event:
@@ -503,22 +574,69 @@ fn cloud_deltas(
     rules: CloudStreamRules,
 ) -> impl futures::Stream<Item = Result<CloudDelta, AppCoreError>> {
     stream::unfold(
-        CloudStreamState { events, rules, saw_terminal_event: false, done: false },
+        CloudStreamState {
+            events,
+            rules,
+            first_chunk_by: None,
+            saw_chunk: false,
+            saw_terminal_event: false,
+            done: false,
+        },
         |mut state| async move {
             loop {
                 if state.done {
                     return None;
                 }
-                match state.events.next().await {
-                    Some(Ok(GenaiChatStreamEvent::Chunk(chunk))) if !chunk.content.is_empty() => {
-                        return Some((Ok(CloudDelta::Content(chunk.content)), state));
+                // The clock for the first chunk starts with the first poll, not
+                // when the stream was built.
+                let first_chunk_by = *state.first_chunk_by.get_or_insert_with(|| {
+                    tokio::time::Instant::now() + state.rules.timeouts.first_chunk
+                });
+                let waiting_for_first_chunk = !state.saw_chunk;
+                let limit = if waiting_for_first_chunk {
+                    first_chunk_by
+                } else {
+                    tokio::time::Instant::now() + state.rules.timeouts.idle
+                };
+                let event = match tokio::time::timeout_at(limit, state.events.next()).await {
+                    Ok(event) => event,
+                    Err(_) => {
+                        state.done = true;
+                        let limit = if waiting_for_first_chunk {
+                            state.rules.timeouts.first_chunk
+                        } else {
+                            state.rules.timeouts.idle
+                        };
+                        let message = if waiting_for_first_chunk {
+                            format!(
+                                "cloud chat_stream timeout: the first chunk did not arrive within \
+                                 {} seconds",
+                                limit.as_secs()
+                            )
+                        } else {
+                            format!(
+                                "cloud chat_stream timeout: no chunk arrived for {} seconds",
+                                limit.as_secs()
+                            )
+                        };
+                        return Some((Err(cloud_timeout(&message)), state));
                     }
-                    Some(Ok(GenaiChatStreamEvent::ReasoningChunk(chunk)))
-                        if !chunk.content.is_empty() =>
-                    {
-                        return Some((Ok(CloudDelta::Reasoning(chunk.content)), state));
+                };
+                match event {
+                    Some(Ok(GenaiChatStreamEvent::Chunk(chunk))) => {
+                        state.saw_chunk = true;
+                        if !chunk.content.is_empty() {
+                            return Some((Ok(CloudDelta::Content(chunk.content)), state));
+                        }
+                    }
+                    Some(Ok(GenaiChatStreamEvent::ReasoningChunk(chunk))) => {
+                        state.saw_chunk = true;
+                        if !chunk.content.is_empty() {
+                            return Some((Ok(CloudDelta::Reasoning(chunk.content)), state));
+                        }
                     }
                     Some(Ok(GenaiChatStreamEvent::End(end))) => {
+                        state.saw_chunk = true;
                         state.saw_terminal_event = true;
                         let stop_reason =
                             end.captured_stop_reason.as_ref().map(|reason| reason.raw().to_owned());
@@ -535,14 +653,14 @@ fn cloud_deltas(
                         let completed = CloudDelta::Completed { tool_calls, stop_reason, usage };
                         return Some((Ok(completed), state));
                     }
-                    // `Start` goes out before any network I/O and carries nothing.
+                    // A tool-call or thought-signature fragment is provider
+                    // activity, not a delta; `Start` goes out before any network
+                    // I/O and carries nothing.
                     Some(Ok(
-                        GenaiChatStreamEvent::Start
-                        | GenaiChatStreamEvent::Chunk(_)
-                        | GenaiChatStreamEvent::ReasoningChunk(_)
-                        | GenaiChatStreamEvent::ToolCallChunk(_)
+                        GenaiChatStreamEvent::ToolCallChunk(_)
                         | GenaiChatStreamEvent::ThoughtSignatureChunk(_),
-                    )) => continue,
+                    )) => state.saw_chunk = true,
+                    Some(Ok(GenaiChatStreamEvent::Start)) => {}
                     Some(Err(error)) => {
                         state.done = true;
                         if let Some(trace) = state.rules.trace.as_ref() {
@@ -556,7 +674,7 @@ fn cloud_deltas(
                             .then(|| cut_off_stream(STREAM_WITHOUT_TERMINAL_EVENT));
                         return error.map(|error| (Err(error), state));
                     }
-                };
+                }
             }
         },
     )
@@ -565,6 +683,9 @@ fn cloud_deltas(
 struct CloudStreamState {
     events: GenaiEventStream,
     rules: CloudStreamRules,
+    first_chunk_by: Option<tokio::time::Instant>,
+    /// Any provider chunk arrived, so the first-chunk limit no longer applies.
+    saw_chunk: bool,
     saw_terminal_event: bool,
     /// An error ended the stream; the next poll yields nothing without waiting.
     done: bool,
@@ -584,7 +705,31 @@ fn cut_off_stream(message: &'static str) -> AppCoreError {
     AppCoreError::BackendNotReady(message.to_owned())
 }
 
-fn build_genai_client_for_target(target: &ResolvedCloudModel) -> Result<GenaiClient, AppCoreError> {
+/// Wording matters the other way round here: `classify_llm_error` reads
+/// "timeout" as transient, so a stream that times out before anything reached
+/// the client is retried like any other transient failure.
+fn cloud_timeout(message: &str) -> AppCoreError {
+    warn!(message, "cloud model stream timed out");
+    AppCoreError::BackendNotReady(message.to_owned())
+}
+
+/// genai's `WebConfig` for one request: the connect limit, and for a
+/// non-streaming request the cap on the whole of it. A stream's limits are
+/// enforced on its events instead (`cloud_deltas`): the HTTP client's
+/// `read_timeout` is a single value that also covers the wait for the response
+/// head, so it cannot tell the first chunk from the gap between two.
+fn genai_web_config(connect: Duration, total: Option<Duration>) -> WebConfig {
+    let config = WebConfig::default().with_connect_timeout(connect);
+    match total {
+        Some(total) => config.with_timeout(total),
+        None => config,
+    }
+}
+
+fn build_genai_client_for_target(
+    target: &ResolvedCloudModel,
+    web_config: WebConfig,
+) -> Result<GenaiClient, AppCoreError> {
     let endpoint = ensure_genai_endpoint_base(&target.api_base)?;
     let api_key = target.api_key.clone();
     let remote_model = target.remote_model.clone();
@@ -600,7 +745,10 @@ fn build_genai_client_for_target(target: &ResolvedCloudModel) -> Result<GenaiCli
         },
     );
 
-    Ok(GenaiClient::builder().with_service_target_resolver(resolver).build())
+    Ok(GenaiClient::builder()
+        .with_service_target_resolver(resolver)
+        .with_web_config(web_config)
+        .build())
 }
 
 fn build_genai_chat_request(
@@ -804,6 +952,14 @@ fn map_genai_error(action: &str, err: genai::Error) -> AppCoreError {
     log_genai_error(action, &err);
 
     let detail = err.to_string();
+    // The HTTP client gave up on time. reqwest's own wording ("error sending
+    // request for url …") does not say so, and `classify_llm_error` has to see
+    // "timeout" to treat the failure as transient.
+    if genai_error_is_timeout(&err) {
+        return AppCoreError::BackendNotReady(format!(
+            "cloud {action} timeout: the provider did not answer in time ({detail})"
+        ));
+    }
     let lower = detail.to_ascii_lowercase();
     if lower.contains("400")
         || lower.contains("bad request")
@@ -813,6 +969,21 @@ fn map_genai_error(action: &str, err: genai::Error) -> AppCoreError {
         return AppCoreError::BadRequest(format!("cloud {action} failed: {detail}"));
     }
     AppCoreError::BackendNotReady(format!("cloud {action} failed: {detail}"))
+}
+
+/// Whether genai failed because the HTTP client ran out of time — the connect
+/// limit, or the cap on a non-streaming request.
+fn genai_error_is_timeout(error: &genai::Error) -> bool {
+    let reqwest_error = match error {
+        genai::Error::WebModelCall { webc_error, .. }
+        | genai::Error::WebAdapterCall { webc_error, .. } => match webc_error {
+            genai::webc::Error::Reqwest(error) => Some(error),
+            _ => None,
+        },
+        genai::Error::WebStream { error, .. } => error.downcast_ref::<reqwest::Error>(),
+        _ => None,
+    };
+    reqwest_error.is_some_and(reqwest::Error::is_timeout)
 }
 
 fn ensure_genai_endpoint_base(api_base: &str) -> Result<String, AppCoreError> {
@@ -1799,7 +1970,10 @@ mod test {
             CommonChatParams, LocalChatParams,
         };
         use crate::domain::services::ChatService;
-        use crate::domain::services::llm::cloud::{CloudDelta, cloud_chat_stream};
+        use crate::domain::services::llm::cloud::{
+            CloudDelta, RequestTimeouts, StreamTimeouts, cloud_chat_completion_with_timeouts,
+            cloud_chat_stream_with_timeouts,
+        };
         use crate::domain::services::llm::fake_openai::{FakeCloud, Reply, spawn_fake_cloud};
         use crate::error::AppCoreError;
         use crate::test_support::{TEST_PROVIDER_ID, TestAppCore, cloud_chat_model_command};
@@ -1808,8 +1982,20 @@ mod test {
         use serde_json::{Value, json};
         use slab_config::ApiStyle;
         use slab_types::{ConversationMessage, ConversationMessageContent};
+        use std::time::Duration;
 
         type Events = Vec<Result<CloudDelta, AppCoreError>>;
+
+        /// Timeouts short enough for a test; everything runs on localhost.
+        const STREAM_TIMEOUTS: StreamTimeouts = StreamTimeouts {
+            connect: Duration::from_secs(5),
+            first_chunk: Duration::from_millis(300),
+            idle: Duration::from_millis(200),
+        };
+        const REQUEST_TIMEOUTS: RequestTimeouts =
+            RequestTimeouts { connect: Duration::from_secs(5), total: Duration::from_millis(400) };
+        /// A test fails when a stream is still pending here instead of hanging.
+        const NEVER: Duration = Duration::from_secs(5);
 
         /// One Chat Completions chunk. `finish_reason` is the provider's stop
         /// reason on the last chunk of the choice and `None` before it.
@@ -1875,13 +2061,20 @@ mod test {
                 stream: true,
                 include_usage: true,
             };
-            let stream =
-                cloud_chat_stream(&target, &[make_message("user", "hello")], config, false)
-                    .await
-                    .expect("the stream opens");
+            let stream = cloud_chat_stream_with_timeouts(
+                &target,
+                &[make_message("user", "hello")],
+                config,
+                false,
+                STREAM_TIMEOUTS,
+            )
+            .await
+            .expect("the stream opens");
             let mut events = Events::new();
             let mut stream = stream;
-            while let Some(event) = stream.next().await {
+            while let Some(event) =
+                tokio::time::timeout(NEVER, stream.next()).await.expect("the stream stalled")
+            {
                 events.push(event);
             }
             events
@@ -2032,6 +2225,87 @@ mod test {
             match events.as_slice() {
                 [Ok(CloudDelta::Content(text)), Err(_)] if text == "Hel" => {}
                 other => panic!("the stream must end at the error, got {other:?}"),
+            }
+        }
+
+        // ── timeouts ──
+
+        /// A provider that accepted the request and stopped answering used to
+        /// hold the stream for good: no layer put a limit on it.
+        #[tokio::test]
+        async fn a_request_that_is_never_answered_fails_at_the_first_chunk_timeout() {
+            let fake =
+                spawn_fake_cloud(Reply::NoAnswer, Reply::Status(404, "no responses route")).await;
+
+            let events = stream_from_fake(&fake, AdapterKind::OpenAI, false).await;
+
+            match events.as_slice() {
+                [Err(AppCoreError::BackendNotReady(message))]
+                    if message.contains("timeout") && message.contains("first chunk") => {}
+                other => panic!("expected the first-chunk timeout, got {other:?}"),
+            }
+        }
+
+        /// A stream that goes silent after it started is cut at the idle limit.
+        /// The wording keeps `classify_llm_error` seeing a timeout.
+        #[tokio::test]
+        async fn a_stream_that_goes_silent_fails_at_the_idle_timeout() {
+            let fake = spawn_fake_cloud(
+                Reply::Stall(vec![chat_chunk(json!({ "content": "Hel" }), None)]),
+                Reply::Status(404, "no responses route"),
+            )
+            .await;
+
+            let events = stream_from_fake(&fake, AdapterKind::OpenAI, false).await;
+
+            match events.as_slice() {
+                [Ok(CloudDelta::Content(text)), Err(AppCoreError::BackendNotReady(message))]
+                    if text == "Hel"
+                        && message.contains("timeout")
+                        && message.contains("no chunk arrived") => {}
+                other => panic!("expected the idle timeout, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_non_streaming_request_that_is_never_answered_fails_at_the_request_timeout() {
+            let fake =
+                spawn_fake_cloud(Reply::NoAnswer, Reply::Status(404, "no responses route")).await;
+            let target = ResolvedCloudModel {
+                adapter_kind: AdapterKind::OpenAI,
+                api_base: fake.api_base.clone(),
+                ..make_target()
+            };
+            let config = CloudChatRequestConfig {
+                max_tokens: None,
+                temperature: 0.7,
+                top_p: None,
+                structured_output: None,
+                reasoning_effort: None,
+                verbosity: None,
+                tools: Vec::new(),
+                stream: false,
+                include_usage: false,
+            };
+
+            let result = tokio::time::timeout(
+                NEVER,
+                cloud_chat_completion_with_timeouts(
+                    &target,
+                    &[make_message("user", "hello")],
+                    config,
+                    false,
+                    REQUEST_TIMEOUTS,
+                ),
+            )
+            .await
+            .expect("the request never came back");
+
+            // The cap comes from the HTTP client; its wording does not say it
+            // was a timeout, so the mapping has to.
+            match result {
+                Err(AppCoreError::BackendNotReady(message)) if message.contains("timeout") => {}
+                other => panic!("expected the request timeout, got {other:?}"),
             }
         }
 

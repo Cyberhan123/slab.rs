@@ -1323,6 +1323,11 @@ mod tests {
         for (message, transient) in [
             ("backend not ready: cloud chat_stream failed: Error code: 429 - rate limit", true),
             (
+                "backend not ready: cloud chat_stream timeout: the first chunk did not arrive \
+                 within 300 seconds",
+                true,
+            ),
+            (
                 "backend not ready: cloud chat_stream failed: the model stream ended before a \
                  terminal event",
                 false,

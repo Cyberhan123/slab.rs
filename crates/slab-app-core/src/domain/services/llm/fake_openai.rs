@@ -1,6 +1,7 @@
 //! A local OpenAI-compatible server for tests of the cloud path. It listens on
 //! 127.0.0.1 on a port the OS picks and answers each route with what the test
-//! scripted, so a provider that ends a stream early can be reproduced offline.
+//! scripted, so a provider that ends a stream early or stops answering can be
+//! reproduced offline.
 //!
 //! Test-only. `slab-app-core` serves no HTTP itself (see the crate README);
 //! this server stands in for the cloud provider on the other end of `reqwest`.
@@ -13,6 +14,7 @@ use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::Response;
 use axum::routing::post;
+use futures::StreamExt as _;
 use serde_json::json;
 use tokio::net::TcpListener;
 
@@ -24,6 +26,10 @@ pub(crate) enum Reply {
     /// terminal event ends the way a gateway does when its upstream dies
     /// mid-answer.
     Sse(Vec<String>),
+    /// The frames go out, then the body stays open and nothing follows.
+    Stall(Vec<String>),
+    /// The request is accepted and never answered.
+    NoAnswer,
     /// The status, with a JSON error body carrying `message`.
     Status(u16, &'static str),
 }
@@ -50,16 +56,26 @@ pub(crate) async fn spawn_fake_cloud(chat_completions: Reply, responses: Reply) 
 }
 
 async fn answer(State(reply): State<Arc<Reply>>) -> Response {
+    let sse_headers = |response: axum::http::response::Builder| {
+        response
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "no-cache")
+    };
     match &*reply {
         Reply::Sse(frames) => {
             let body = frames.iter().map(|frame| format!("data: {frame}\n\n")).collect::<String>();
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "text/event-stream")
-                .header(header::CACHE_CONTROL, "no-cache")
-                .body(Body::from(body))
-                .expect("sse response")
+            sse_headers(Response::builder()).body(Body::from(body)).expect("sse response")
         }
+        Reply::Stall(frames) => {
+            let frames =
+                frames.iter().map(|frame| format!("data: {frame}\n\n")).collect::<Vec<_>>();
+            let frames = futures::stream::iter(frames).map(Ok::<_, std::convert::Infallible>);
+            let body = frames
+                .chain(futures::stream::pending::<Result<String, std::convert::Infallible>>());
+            sse_headers(Response::builder()).body(Body::from_stream(body)).expect("sse response")
+        }
+        Reply::NoAnswer => std::future::pending::<Response>().await,
         Reply::Status(status, message) => Response::builder()
             .status(StatusCode::from_u16(*status).expect("status"))
             .header(header::CONTENT_TYPE, "application/json")
