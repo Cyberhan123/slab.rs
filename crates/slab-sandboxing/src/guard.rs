@@ -1,12 +1,46 @@
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
+use crate::read_only::is_read_only_shell_command;
 use crate::{NetworkPolicy, SandboxEnvironment, SandboxError, SandboxPolicy, SandboxedCommand};
 
+/// How far the operating system enforces the filesystem side of the policy for the command
+/// about to run. It decides what the lexical guard has to catch itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilesystemEnforcement {
+    /// The OS confines the child to the writable roots (bwrap, Landlock, seatbelt, the elevated
+    /// Windows sandbox). The guard adds what the policy denies on top of that: protected names,
+    /// denied paths and globs.
+    OsEnforced,
+    /// Nothing but the guard stands between the command and the user's files: the Windows
+    /// Job-only path.
+    LexicalOnly,
+}
+
+/// Check a command the operating system confines to the writable roots.
 pub fn validate_command(
     env: &SandboxEnvironment,
     cmd: &SandboxedCommand,
+) -> Result<(), SandboxError> {
+    validate_command_with(env, cmd, FilesystemEnforcement::OsEnforced)
+}
+
+/// Check a command that runs without OS filesystem isolation. The guard is the only barrier
+/// there: under `ReadOnly` only a command on the read-only whitelist runs, and under
+/// `WorkspaceWrite` the guard also reads the targets of the common file commands.
+pub fn validate_command_without_filesystem_isolation(
+    env: &SandboxEnvironment,
+    cmd: &SandboxedCommand,
+) -> Result<(), SandboxError> {
+    validate_command_with(env, cmd, FilesystemEnforcement::LexicalOnly)
+}
+
+fn validate_command_with(
+    env: &SandboxEnvironment,
+    cmd: &SandboxedCommand,
+    enforcement: FilesystemEnforcement,
 ) -> Result<(), SandboxError> {
     if matches!(env.policy, SandboxPolicy::DangerFullAccess) {
         return Ok(());
@@ -17,27 +51,133 @@ pub fn validate_command(
         ensure_cwd_allowed(env, cwd)?;
     }
 
-    let command_text = cmd.argv.join(" ");
+    let line = command_line(&cmd.argv);
+    let command_text = match &line {
+        CommandLine::Shell { text, .. } => (*text).to_owned(),
+        CommandLine::Program { argv } => argv.join(" "),
+    };
     ensure_no_namespace_escape(&command_text)?;
     ensure_network_policy(env, &command_text)?;
 
-    let write_targets = extract_write_targets(&command_text);
-    if matches!(env.policy, SandboxPolicy::ReadOnly) && is_write_like(&command_text) {
-        return Err(SandboxError::PermissionDenied(
-            "read-only sandbox refused a write-like command".to_string(),
-        ));
-    }
+    let lexical_only = enforcement == FilesystemEnforcement::LexicalOnly;
+    match env.policy {
+        SandboxPolicy::ReadOnly => {
+            // Where the OS does not keep the command from writing, a list of write-like
+            // patterns cannot: `rm -rf src` and `cp a b` match none of them. Only a command
+            // that can be shown to read runs.
+            if lexical_only
+                && !is_read_only_shell_command(&read_only_text(&line, env, cwd.as_deref()))
+            {
+                return Err(SandboxError::PermissionDenied(format!(
+                    "read-only sandbox refused a command that is not known to be read-only: {}",
+                    excerpt(&command_text)
+                )));
+            }
+            if is_write_like(&command_text) {
+                return Err(SandboxError::PermissionDenied(
+                    "read-only sandbox refused a write-like command".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        SandboxPolicy::WorkspaceWrite => {
+            let mut write_targets = extract_write_targets(&command_text);
+            if lexical_only {
+                let shell = match &line {
+                    CommandLine::Shell { shell, .. } => Some(*shell),
+                    CommandLine::Program { argv: _ } => None,
+                };
+                write_targets.extend(file_command_targets(&command_text, shell));
+            }
 
-    if matches!(env.policy, SandboxPolicy::ReadOnly) {
-        return Ok(());
+            let allowed_roots = writable_roots(env);
+            for target in write_targets {
+                ensure_target_allowed(env, &cmd.env, cwd.as_deref(), &target, &allowed_roots)?;
+            }
+            Ok(())
+        }
+        SandboxPolicy::DangerFullAccess => Ok(()),
     }
+}
 
-    let allowed_roots = writable_roots(env);
-    for target in write_targets {
-        ensure_target_allowed(env, cwd.as_deref(), &target, &allowed_roots)?;
+/// The shell a command line is written for, which tells a switch from a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellFamily {
+    Posix,
+    PowerShell,
+    Cmd,
+}
+
+/// What the tool asked the sandbox to run.
+#[derive(Debug)]
+enum CommandLine<'a> {
+    /// A shell running this line. The shell tool launches exactly one of `bash -c`,
+    /// `powershell -Command` and `cmd /C` around the model's command, which is the last argument.
+    Shell { text: &'a str, shell: ShellFamily },
+    /// A program with fixed arguments: the agent's own `git` and `cargo` calls.
+    Program { argv: &'a [String] },
+}
+
+fn command_line(argv: &[String]) -> CommandLine<'_> {
+    if let Some((program, args)) = argv.split_first()
+        && let Some(command) = args.last()
+        && let Some(flag) = args.get(args.len().saturating_sub(2))
+    {
+        let shell = match program_name(program).as_str() {
+            "bash" | "sh" | "zsh" | "dash" | "ksh" if is_short_option(flag, 'c') => {
+                Some(ShellFamily::Posix)
+            }
+            "powershell" | "pwsh" if flag.eq_ignore_ascii_case("-command") || flag == "-c" => {
+                Some(ShellFamily::PowerShell)
+            }
+            "cmd" if flag.eq_ignore_ascii_case("/c") || flag.eq_ignore_ascii_case("/k") => {
+                Some(ShellFamily::Cmd)
+            }
+            _ => None,
+        };
+        if let Some(shell) = shell {
+            return CommandLine::Shell { text: command, shell };
+        }
     }
+    CommandLine::Program { argv }
+}
 
-    Ok(())
+/// The text the read-only whitelist judges. A shell command line is judged as written. A
+/// program launched with fixed arguments is judged on those, except that `git -C <directory>`
+/// loses the option when the directory is inside the workspace: the command already runs
+/// there, and the whitelist, written for commands a model composes, only admits a relative `-C`.
+fn read_only_text(line: &CommandLine<'_>, env: &SandboxEnvironment, cwd: Option<&Path>) -> String {
+    match line {
+        CommandLine::Shell { text, .. } => (*text).to_owned(),
+        CommandLine::Program { argv } => {
+            let directory = argv
+                .first()
+                .filter(|program| is_program(program, "git"))
+                .and_then(|_| argv.get(1))
+                .filter(|option| *option == "-C")
+                .and_then(|_| argv.get(2));
+            let inside_workspace = directory.is_some_and(|directory| {
+                env.workspace_root
+                    .as_deref()
+                    .is_some_and(|root| path_is_within(&path_from_token(cwd, directory), root))
+            });
+            if !inside_workspace {
+                return argv.join(" ");
+            }
+            let mut spelled = vec![argv[0].as_str()];
+            spelled.extend(argv[3..].iter().map(String::as_str));
+            spelled.join(" ")
+        }
+    }
+}
+
+/// The first 200 characters of a command, for a refusal the model can read.
+fn excerpt(command: &str) -> String {
+    let mut excerpt: String = command.chars().take(200).collect();
+    if excerpt.len() < command.len() {
+        excerpt.push('…');
+    }
+    excerpt
 }
 
 fn effective_cwd(env: &SandboxEnvironment, cmd: &SandboxedCommand) -> Option<PathBuf> {
@@ -75,6 +215,7 @@ fn writable_roots(env: &SandboxEnvironment) -> Vec<PathBuf> {
 
 fn ensure_target_allowed(
     env: &SandboxEnvironment,
+    cmd_env: &HashMap<String, String>,
     cwd: Option<&Path>,
     target: &str,
     allowed_roots: &[PathBuf],
@@ -83,7 +224,7 @@ fn ensure_target_allowed(
         return Ok(());
     }
 
-    let expanded = expand_known_env(target);
+    let expanded = expand_environment(target, cmd_env);
     if is_discard_sink(&expanded) {
         // `/dev/null` (and its Windows/PowerShell spellings) is a data sink,
         // not a file write — refusing it broke the most common shell idiom
@@ -350,11 +491,342 @@ fn is_option_with_value(token: &str) -> bool {
     GIT_OPTIONS_WITH_VALUE.contains(&lower.as_str())
 }
 
+/// How a command word names its program: lower-cased, without a path or `.exe`, and without the
+/// characters a shell puts in front of one (`&`, `(`, `{`, `$`).
+fn program_name(word: &str) -> String {
+    let word = word.trim_start_matches(['&', '(', '{', '$', '@']).trim_matches(['"', '\'']);
+    let lower = word.to_ascii_lowercase();
+    let file = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
+    file.strip_suffix(".exe").unwrap_or(file).to_owned()
+}
+
 /// Whether `token` names the program `name`: bare, with `.exe`, or as a path ending in either.
 fn is_program(token: &str, name: &str) -> bool {
-    let lower = token.trim_matches('"').trim_matches('\'').to_ascii_lowercase();
-    let file = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
-    file == name || file == format!("{name}.exe")
+    program_name(token) == name
+}
+
+/// Whether `option` is a short option (`-c`, `-lc`) ending in the letter `letter`.
+fn is_short_option(option: &str, letter: char) -> bool {
+    option.len() > 1
+        && option.starts_with('-')
+        && !option.starts_with("--")
+        && option.ends_with(letter)
+}
+
+/// The files the common file-management commands write to.
+///
+/// Each command of the line is read on its own — `|`, `&`, `;` and a line break end one — and
+/// so is the line a nested launcher runs (`cmd /c …`, `bash -c …`). The first word names the
+/// command, the words after it are its options and operands, and what it writes follows from
+/// its name: copy and move write to their destination; the removing commands, `mkdir`, `touch`,
+/// `tee` and `truncate` to every operand; `dd` to `of=`; `sed` to its operands when it runs in
+/// place. A command that computes its targets — an interpreter, a build tool, `git` with a work
+/// tree of its own — is not read at all. That is the known gap of a lexical guard.
+fn file_command_targets(command: &str, shell: Option<ShellFamily>) -> Vec<String> {
+    let mut targets = Vec::new();
+    scan_commands(command, shell, 0, &mut targets);
+    targets
+}
+
+/// How deep a command line may nest launchers before the scan stops.
+const MAX_LAUNCHER_NESTING: usize = 4;
+
+/// Commands that only run another one, with their own options in front of it.
+const RUNNING_PREFIXES: [&str; 8] =
+    ["sudo", "env", "xargs", "command", "exec", "time", "nohup", "builtin"];
+
+fn scan_commands(line: &str, shell: Option<ShellFamily>, depth: usize, targets: &mut Vec<String>) {
+    for statement in statements(line) {
+        let words = tokenize(statement);
+        let Some((program, arguments)) = words.split_first() else {
+            continue;
+        };
+        let name = program_name(program);
+        if depth < MAX_LAUNCHER_NESTING
+            && let Some((inner_shell, inner)) = launched_line(&name, arguments)
+        {
+            scan_commands(&inner, Some(inner_shell), depth + 1, targets);
+            continue;
+        }
+
+        let mut name = name;
+        let mut args: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        while RUNNING_PREFIXES.contains(&name.as_str()) {
+            while args.first().is_some_and(|arg| arg.starts_with('-') || arg.contains('=')) {
+                args.remove(0);
+            }
+            let Some((next, rest)) = args.split_first() else {
+                break;
+            };
+            name = program_name(next);
+            args = rest.to_vec();
+        }
+        file_command(&name, &args, shell, targets);
+    }
+}
+
+/// Splits a command line into its commands: a pipe, a list separator and a line break end one in
+/// every shell the tool launches. Text in quotes is left alone.
+fn statements(command: &str) -> Vec<&str> {
+    let mut statements = Vec::new();
+    let mut start = 0;
+    let mut quote = None;
+    for (index, byte) in command.bytes().enumerate() {
+        let character = byte as char;
+        if quote == Some(character) {
+            quote = None;
+        } else if quote.is_none() && matches!(character, '"' | '\'') {
+            quote = Some(character);
+        } else if quote.is_none() && matches!(character, '|' | '&' | ';' | '\n' | '\r') {
+            statements.push(&command[start..index]);
+            start = index + 1;
+        }
+    }
+    statements.push(&command[start..]);
+    statements
+}
+
+/// The line a launcher in a command line runs — the rest of it after `cmd /c`,
+/// `powershell -Command` or `bash -c` — and the shell that reads it.
+fn launched_line(name: &str, args: &[String]) -> Option<(ShellFamily, String)> {
+    let (shell, takes_line): (ShellFamily, fn(&str) -> bool) = match name {
+        "cmd" => (ShellFamily::Cmd, |arg: &str| {
+            arg.eq_ignore_ascii_case("/c") || arg.eq_ignore_ascii_case("/k")
+        }),
+        "powershell" | "pwsh" => {
+            (ShellFamily::PowerShell, |arg: &str| arg.eq_ignore_ascii_case("-command"))
+        }
+        "bash" | "sh" | "zsh" | "dash" | "ksh" => {
+            (ShellFamily::Posix, |arg: &str| is_short_option(arg, 'c'))
+        }
+        _ => return None,
+    };
+    let position = args.iter().position(|arg| takes_line(arg))?;
+    Some((shell, args[position + 1..].join(" ")))
+}
+
+/// Adds what one command writes to `targets`. `shell` is the shell its line is written for;
+/// cmd spells its switches with a `/`, and PowerShell reads its arguments its own way.
+fn file_command(name: &str, args: &[&str], shell: Option<ShellFamily>, targets: &mut Vec<String>) {
+    if shell == Some(ShellFamily::PowerShell) {
+        powershell_file_command(name, args, targets);
+        return;
+    }
+    let switches = shell == Some(ShellFamily::Cmd);
+    let operands = |short: &str, long: &[&str]| -> Vec<String> {
+        operands(args, switches, short, long).into_iter().map(ToOwned::to_owned).collect()
+    };
+    match name {
+        "cp" | "mv" | "copy" | "move" => match destination(args) {
+            Some(destination) => targets.push(destination),
+            None => {
+                // The last operand is where the others are copied or moved to; one operand
+                // alone names the source, and the destination is the working directory.
+                let given = operands("tS", &["target-directory", "suffix", "context"]);
+                if let [.., last] = given.as_slice()
+                    && given.len() >= 2
+                {
+                    targets.push(last.clone());
+                }
+            }
+        },
+        "rm" | "rmdir" | "rd" | "del" | "erase" | "mkdir" | "ren" | "rename" => {
+            targets.extend(operands("", &[]));
+        }
+        "touch" => targets.extend(operands("drt", &["date", "reference", "time"])),
+        "tee" => targets.extend(operands("", &[])),
+        "truncate" => targets.extend(operands("sro", &["size", "reference", "io-blocks"])),
+        "sed" => {
+            if args.iter().any(|arg| in_place(arg)) {
+                targets.extend(operands("efl", &["expression", "file", "line-length"]));
+            }
+        }
+        "dd" => targets
+            .extend(args.iter().filter_map(|arg| arg.strip_prefix("of=").map(ToOwned::to_owned))),
+        _ => {}
+    }
+}
+
+/// The operands of a command: its arguments once the options, and the values of the options
+/// that take one, are taken out. `--` ends the options.
+fn operands<'a>(args: &[&'a str], switches: bool, short: &str, long: &[&str]) -> Vec<&'a str> {
+    let mut operands = Vec::new();
+    let mut args = args.iter().copied();
+    let mut options_ended = false;
+    while let Some(arg) = args.next() {
+        if options_ended || !(arg.starts_with('-') || (switches && arg.starts_with('/'))) {
+            operands.push(arg);
+        } else if arg == "--" {
+            options_ended = true;
+        } else if takes_value(arg, short, long) {
+            args.next();
+        }
+    }
+    operands
+}
+
+/// Whether a POSIX option takes its value as the next argument: a long option by name, or a
+/// short cluster whose last letter takes one (`cp -rt DIR`).
+fn takes_value(option: &str, short: &str, long: &[&str]) -> bool {
+    if let Some(name) = option.strip_prefix("--") {
+        return long.contains(&name.split('=').next().unwrap_or(name));
+    }
+    option
+        .strip_prefix('-')
+        .filter(|cluster| !cluster.contains('='))
+        .and_then(|cluster| cluster.chars().next_back())
+        .is_some_and(|letter| short.contains(letter))
+}
+
+/// Where a copy or move writes: the value of `-t`, `--target-directory` or `-Destination`,
+/// spelled separately or with `=`.
+fn destination(args: &[&str]) -> Option<String> {
+    for (index, arg) in args.iter().copied().enumerate() {
+        for prefix in ["--target-directory=", "-destination="] {
+            if arg.to_ascii_lowercase().starts_with(prefix) {
+                return Some(arg[prefix.len()..].to_owned());
+            }
+        }
+        let names = arg == "--target-directory"
+            || arg.to_ascii_lowercase().starts_with("-dest")
+            || is_short_option(arg, 't');
+        if names && let Some(value) = args.get(index + 1) {
+            return Some((*value).to_owned());
+        }
+    }
+    None
+}
+
+/// Whether a `sed` option rewrites its input files: `-i`, `-i.bak`, `--in-place`, or a short
+/// cluster that carries the `i`.
+fn in_place(option: &str) -> bool {
+    if let Some(long) = option.strip_prefix("--") {
+        return long.starts_with("in-place");
+    }
+    option.strip_prefix('-').is_some_and(|cluster| cluster.contains('i'))
+}
+
+/// PowerShell parameters whose value is something else than a path: content, an encoding, a
+/// filter. The ones that name a path — `path`, `literalpath`, `filepath`, and a command's
+/// `destination` or `newname` — are given per command. A parameter may be spelled out as far as
+/// it stays unambiguous, so they all match by prefix.
+const POWERSHELL_VALUE_PARAMETERS: &[&str] = &[
+    "value",
+    "inputobject",
+    "encoding",
+    "filter",
+    "include",
+    "exclude",
+    "credential",
+    "stream",
+    "width",
+    "itemtype",
+    "name",
+    "variable",
+];
+
+/// Whether `argument` — a PowerShell parameter without its dash — spells the start of `name`.
+fn spells(argument: &str, name: &str) -> bool {
+    !argument.is_empty() && name.starts_with(argument)
+}
+
+/// The value of a PowerShell parameter in `args`, given separately or attached with a `:`.
+fn powershell_value(args: &[&str], name: &str) -> Option<String> {
+    args.iter().enumerate().find_map(|(index, arg)| {
+        let parameter = arg.strip_prefix('-').filter(|_| arg.len() >= 2)?.to_ascii_lowercase();
+        if let Some((spelled, value)) = parameter.split_once(':') {
+            return spells(spelled, name).then(|| value.to_owned());
+        }
+        if !spells(&parameter, name) {
+            return None;
+        }
+        args.get(index + 1).map(|value| (*value).to_owned())
+    })
+}
+
+/// The paths a PowerShell command is given by name, and its positional arguments.
+fn powershell_arguments(args: &[&str], path_parameters: &[&str]) -> (Vec<String>, Vec<String>) {
+    let mut paths = Vec::new();
+    let mut positional = Vec::new();
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        index += 1;
+        let Some(parameter) = arg.strip_prefix('-').filter(|_| arg.len() >= 2) else {
+            positional.extend(list(arg).map(ToOwned::to_owned));
+            continue;
+        };
+        let parameter = parameter.to_ascii_lowercase();
+        let mut skips_value = false;
+        if let Some((spelled, value)) = parameter.split_once(':') {
+            if path_parameters.iter().any(|name| spells(spelled, name)) {
+                paths.extend(list(value).map(ToOwned::to_owned));
+            }
+        } else if path_parameters.iter().any(|name| spells(&parameter, name)) {
+            if let Some(value) = args.get(index) {
+                paths.extend(list(value).map(ToOwned::to_owned));
+                skips_value = true;
+            }
+        } else if POWERSHELL_VALUE_PARAMETERS.iter().any(|name| spells(&parameter, name)) {
+            // A value that looks like a parameter is one: the content is a positional argument.
+            skips_value = args.get(index).is_some_and(|value| !value.starts_with('-'));
+        }
+        if skips_value {
+            index += 1;
+        }
+    }
+    (paths, positional)
+}
+
+/// The elements of a comma-separated PowerShell list.
+fn list(argument: &str) -> impl Iterator<Item = &str> {
+    argument.split(',').filter(|element| !element.is_empty())
+}
+
+/// Adds what one PowerShell command writes to `targets`.
+fn powershell_file_command(name: &str, args: &[&str], targets: &mut Vec<String>) {
+    match name {
+        "cp" | "mv" | "copy" | "move" | "mi" | "copy-item" | "move-item" => {
+            let (paths, positional) = powershell_arguments(args, &["path", "literalpath"]);
+            targets.extend(paths.clone());
+            match powershell_value(args, "destination") {
+                Some(destination) => targets.push(destination),
+                // The destination is the positional argument after the source — or the first
+                // one when the source was given to `-Path`.
+                None => {
+                    let after_source = usize::from(paths.is_empty());
+                    if let Some(destination) = positional.get(after_source) {
+                        targets.push(destination.clone());
+                    }
+                }
+            }
+        }
+        "rm" | "rmdir" | "del" | "erase" | "ri" | "remove-item" => {
+            let (paths, positional) = powershell_arguments(args, &["path", "literalpath"]);
+            targets.extend(paths);
+            targets.extend(positional);
+        }
+        "ren" | "rni" | "rename-item" => {
+            let (paths, positional) =
+                powershell_arguments(args, &["path", "literalpath", "newname"]);
+            targets.extend(paths);
+            targets.extend(positional);
+        }
+        "mkdir" | "md" | "ni" | "new-item" | "sc" | "set-content" | "ac" | "add-content"
+        | "clc" | "clear-content" | "out-file" => {
+            let (paths, positional) =
+                powershell_arguments(args, &["path", "literalpath", "filepath"]);
+            targets.extend(paths.iter().cloned());
+            // Without a named path the first positional argument is the file; what follows is
+            // the content.
+            if paths.is_empty()
+                && let Some(file) = positional.first()
+            {
+                targets.push(file.clone());
+            }
+        }
+        "tee" | "tee-object" => targets.extend(powershell_arguments(args, &["filepath"]).0),
+        _ => {}
+    }
 }
 
 fn redirection_targets(command: &str) -> Vec<String> {
@@ -477,16 +949,97 @@ fn clean_path_token(token: &str) -> String {
         .to_string()
 }
 
-fn expand_known_env(token: &str) -> String {
-    let mut value = token.to_string();
-    for key in ["TEMP", "TMP", "USERPROFILE", "HOME"] {
-        if let Ok(env_value) = std::env::var(key) {
-            value = value.replace(&format!("%{key}%"), &env_value);
-            value = value.replace(&format!("$env:{key}"), &env_value);
-            value = value.replace(&format!("${key}"), &env_value);
+/// The variables a shell expands in a target before the command sees it, looked up in the
+/// environment the command runs with: `$NAME`, `${NAME}`, `%NAME%`, PowerShell's `$env:NAME`,
+/// and a leading `~` for the home directory. A variable that is not set stays as written.
+fn expand_environment(token: &str, cmd_env: &HashMap<String, String>) -> String {
+    if let Some(rest) = token.strip_prefix('~')
+        && (rest.is_empty() || rest.starts_with(['/', '\\']))
+        && let Some(home) = variable("HOME", cmd_env).or_else(|| variable("USERPROFILE", cmd_env))
+    {
+        return format!("{home}{rest}");
+    }
+
+    let mut expanded = String::with_capacity(token.len());
+    let mut rest = token;
+    while let Some(position) = rest.find(['$', '%']) {
+        let (before, from) = rest.split_at(position);
+        expanded.push_str(before);
+        let found = match from.as_bytes()[0] {
+            b'$' => dollar_variable(from, cmd_env),
+            _ => percent_variable(from, cmd_env),
+        };
+        match found {
+            Some((value, length)) => {
+                expanded.push_str(&value);
+                rest = &from[length..];
+            }
+            None => {
+                expanded.push_str(&from[..1]);
+                rest = &from[1..];
+            }
         }
     }
-    value
+    expanded.push_str(rest);
+    expanded
+}
+
+/// The value of an environment variable: what the command sets over what it inherits. A name
+/// spelled PowerShell's way (`env:NAME`) is the same variable.
+fn variable(name: &str, cmd_env: &HashMap<String, String>) -> Option<String> {
+    let name = match name.get(..4) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("env:") => &name[4..],
+        _ => name,
+    };
+    cmd_env
+        .get(name)
+        .cloned()
+        .or_else(|| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned()))
+}
+
+/// The leading letters, digits and underscores of `text`.
+fn identifier(text: &str) -> &str {
+    let length =
+        text.bytes().take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_').count();
+    &text[..length]
+}
+
+/// The variable a `$` spells at the start of `text`, and how many bytes of `text` it takes:
+/// `$NAME`, `${NAME}` or `$env:NAME`.
+fn dollar_variable(text: &str, cmd_env: &HashMap<String, String>) -> Option<(String, usize)> {
+    let body = &text[1..];
+    let (name, length) = match body.strip_prefix('{') {
+        Some(braced) => {
+            let end = braced.find('}')?;
+            (braced[..end].to_owned(), end + 3)
+        }
+        None => {
+            let (name, offset) = match body.get(..4) {
+                Some(prefix) if prefix.eq_ignore_ascii_case("env:") => (&body[4..], 5),
+                _ => (body, 1),
+            };
+            let name = identifier(name);
+            (name.to_owned(), name.len() + offset)
+        }
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some((variable(&name, cmd_env)?, length))
+}
+
+/// The variable a `%` spells at the start of `text` — `%NAME%`, the way `cmd` writes it — and
+/// how many bytes of `text` it takes.
+fn percent_variable(text: &str, cmd_env: &HashMap<String, String>) -> Option<(String, usize)> {
+    let end = text[1..].find('%')?;
+    let name = &text[1..1 + end];
+    let is_name = !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    if !is_name {
+        return None;
+    }
+    Some((variable(name, cmd_env)?, end + 2))
 }
 
 fn path_is_within(path: &Path, root: &Path) -> bool {
@@ -608,6 +1161,251 @@ mod tests {
         ] {
             validate_command(&env(SandboxPolicy::WorkspaceWrite), &command("workspace", text))
                 .unwrap_or_else(|error| panic!("{text:?} must pass: {error}"));
+        }
+    }
+
+    /// The command as the shell tool hands it to the sandbox, launched by `bash`, `powershell`
+    /// or `cmd`.
+    fn launched(shell: &str, text: &str) -> SandboxedCommand {
+        let argv: Vec<&str> = match shell {
+            "bash" => vec!["bash", "--noprofile", "--norc", "-c", text],
+            "powershell" => {
+                vec!["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", text]
+            }
+            _ => vec!["cmd.exe", "/S", "/C", text],
+        };
+        SandboxedCommand {
+            argv: argv.into_iter().map(str::to_owned).collect(),
+            env: Default::default(),
+            cwd: Some(PathBuf::from("workspace")),
+            timeout: None,
+            output_sink: None,
+        }
+    }
+
+    fn without_os_filesystem_isolation(
+        policy: SandboxPolicy,
+        cmd: &SandboxedCommand,
+    ) -> Result<(), SandboxError> {
+        validate_command_without_filesystem_isolation(&env(policy), cmd)
+    }
+
+    #[test]
+    fn without_os_filesystem_isolation_read_only_runs_only_the_listed_reads() {
+        // Delete, move and copy match none of the write-like patterns, so under the read-only
+        // policy they ran wherever the OS did not stop them.
+        for text in [
+            "rm -rf src",
+            "cp a b",
+            "mv a b",
+            "copy a b",
+            "touch x",
+            "tee f",
+            "sed -i s/a/b/ f",
+            "Remove-Item -Recurse -Force src",
+            "Copy-Item a b",
+            "Move-Item a b",
+            "Add-Content f x",
+            "git checkout -- .",
+            "git clean -fd",
+            "git stash",
+            "node -e process.exit()",
+            "cargo --version",
+            "bash -c \"curl x\"",
+        ] {
+            let error = without_os_filesystem_isolation(
+                SandboxPolicy::ReadOnly,
+                &command("workspace", text),
+            )
+            .expect_err(&format!("{text:?} was not refused"));
+            assert!(error.to_string().contains("not known to be read-only"), "{text:?}: {error}");
+        }
+        for text in
+            ["ls -la src/", "cat README.md", "git status", "git log --oneline -n 5", "echo hello"]
+        {
+            without_os_filesystem_isolation(SandboxPolicy::ReadOnly, &command("workspace", text))
+                .unwrap_or_else(|error| panic!("{text:?} must run: {error}"));
+        }
+
+        // Where the OS confines the child, the guard leaves the same commands to it.
+        for text in ["rm -rf src", "cp a b", "touch x", "Remove-Item -Recurse -Force src"] {
+            validate_command(&env(SandboxPolicy::ReadOnly), &command("workspace", text))
+                .unwrap_or_else(|error| panic!("{text:?}: {error}"));
+        }
+    }
+
+    #[test]
+    fn without_os_filesystem_isolation_workspace_write_keeps_file_commands_to_the_workspace() {
+        for (shell, text, reason) in [
+            ("bash", "cp a.txt ../outside/b.txt", "outside"),
+            ("bash", "mv a.txt ../outside/b.txt", "outside"),
+            ("bash", "cp -r src ../outside", "outside"),
+            ("bash", "cp -t ../outside a b", "outside"),
+            ("bash", "cp --target-directory=../outside a b", "outside"),
+            ("bash", "rm -rf ..", "outside"),
+            ("bash", "rm -- ../outside/a", "outside"),
+            ("bash", "rmdir ../outside", "outside"),
+            ("bash", "touch ../outside/x", "outside"),
+            ("bash", "tee ../outside/log.txt", "outside"),
+            ("bash", "truncate -s 0 ../outside/x", "outside"),
+            ("bash", "dd if=a of=../outside/b", "outside"),
+            ("bash", "sed -i s/a/b/ ../outside/f", "outside"),
+            ("bash", "sed -inE s/a/b/ ../outside/f", "outside"),
+            ("bash", "ls | tee ../outside/log.txt", "outside"),
+            ("bash", "echo a && cp a ../outside/b", "outside"),
+            ("bash", "find . -name x | xargs rm -rf ../outside", "outside"),
+            ("bash", "sudo rm -rf ../outside", "outside"),
+            ("bash", "bash -c \"rm -rf ../outside\"", "outside"),
+            ("bash", "rm -rf .agents", "protected"),
+            ("bash", "sed -i s/a/b/ .git/config", "protected"),
+            ("powershell", "Copy-Item a.txt ..\\outside\\b.txt", "outside"),
+            ("powershell", "Copy-Item -Path a.txt -Destination ..\\outside", "outside"),
+            ("powershell", "Move-Item -Force a.txt ..\\outside", "outside"),
+            ("powershell", "Remove-Item -Recurse -Force ..\\outside", "outside"),
+            (
+                "powershell",
+                "Remove-Item -LiteralPath ..\\outside\\a.txt, ..\\outside\\b.txt",
+                "outside",
+            ),
+            ("powershell", "rm ..\\outside\\a.txt, ..\\outside\\b.txt", "outside"),
+            ("powershell", "Add-Content ..\\outside\\f x", "outside"),
+            ("powershell", "Set-Content ..\\outside\\f x", "outside"),
+            ("powershell", "Set-Content -Path ..\\outside\\f -Value x", "outside"),
+            ("powershell", "Clear-Content ..\\outside\\f", "outside"),
+            ("powershell", "\"x\" | Out-File ..\\outside\\f", "outside"),
+            ("powershell", "New-Item -ItemType Directory ..\\outside\\d", "outside"),
+            ("powershell", "Rename-Item -Path a.txt -NewName ..\\outside\\b.txt", "outside"),
+            ("powershell", "cmd /c copy a.txt ..\\outside\\b.txt", "outside"),
+            ("powershell", "Set-Content .git\\hooks\\pre-commit x", "protected"),
+            ("cmd", "copy a.txt ..\\outside\\b.txt", "outside"),
+            ("cmd", "move /Y a.txt ..\\outside", "outside"),
+            ("cmd", "del /f ..\\outside\\a.txt", "outside"),
+            ("cmd", "rmdir /s /q ..\\outside", "outside"),
+            ("cmd", "ren .git gitx", "protected"),
+            ("cmd", "mkdir .slab", "protected"),
+            (
+                "cmd",
+                "powershell -NoProfile -Command \"Remove-Item -Recurse -Force ..\\outside\"",
+                "outside",
+            ),
+        ] {
+            let error = without_os_filesystem_isolation(
+                SandboxPolicy::WorkspaceWrite,
+                &launched(shell, text),
+            )
+            .expect_err(&format!("{shell} {text:?} was not refused"));
+            assert!(error.to_string().contains(reason), "{shell} {text:?}: {error}");
+        }
+
+        // Where the OS confines the child, the guard does not read these commands.
+        validate_command(
+            &env(SandboxPolicy::WorkspaceWrite),
+            &launched("bash", "cp a.txt ../outside/b.txt"),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    #[test]
+    fn without_os_filesystem_isolation_workspace_write_still_runs_file_commands_inside() {
+        for (shell, text) in [
+            ("bash", "cp -r src dst"),
+            ("bash", "mv a b"),
+            ("bash", "cp a"),
+            ("bash", "rm -rf node_modules ./target"),
+            ("bash", "touch a b"),
+            ("bash", "touch -d 2020-01-01 a"),
+            ("bash", "tee log.txt"),
+            ("bash", "truncate -s 0 a"),
+            ("bash", "dd if=a of=b"),
+            ("bash", "sed -i s/a/b/ src/main.rs"),
+            ("bash", "sed -n 1,5p f"),
+            ("bash", "sed -e s/a/b/ src/main.rs"),
+            ("bash", "cp /etc/hosts ."),
+            ("bash", "cargo build"),
+            ("bash", "ls | tee log.txt"),
+            ("bash", "find . -name x | xargs rm"),
+            ("powershell", "Copy-Item -Recurse src dst"),
+            ("powershell", "Copy-Item src"),
+            ("powershell", "Move-Item a -Destination b"),
+            ("powershell", "Remove-Item -Recurse -Force build"),
+            ("powershell", "Set-Content -Path out.txt -Value see C:\\elsewhere"),
+            ("powershell", "Set-Content out.txt see C:\\elsewhere"),
+            ("powershell", "Out-File -Encoding utf8 out.txt"),
+            ("powershell", "Get-Content a | Set-Content b"),
+            ("powershell", "New-Item -ItemType Directory -Path build"),
+            ("powershell", "mkdir build"),
+            ("powershell", "Rename-Item a.txt b.txt"),
+            ("cmd", "copy /Y a b"),
+            ("cmd", "copy \"C:\\elsewhere\\a.txt\" ."),
+            ("cmd", "move a b"),
+            ("cmd", "del /f /q a.txt"),
+            ("cmd", "rmdir /s /q build"),
+            ("cmd", "ren a.txt b.txt"),
+            ("cmd", "mkdir a b"),
+        ] {
+            without_os_filesystem_isolation(SandboxPolicy::WorkspaceWrite, &launched(shell, text))
+                .unwrap_or_else(|error| panic!("{shell} {text:?} must run: {error}"));
+        }
+    }
+
+    #[test]
+    fn targets_are_checked_where_the_shell_points_them() {
+        let mut cmd = launched("bash", "");
+        cmd.env.insert("OUT".to_owned(), "C:\\elsewhere\\out".to_owned());
+        cmd.env.insert("HOME".to_owned(), "C:\\elsewhere\\home".to_owned());
+        let mut checks = |shell: &str, text: &str| {
+            cmd.argv = launched(shell, text).argv;
+            without_os_filesystem_isolation(SandboxPolicy::WorkspaceWrite, &cmd)
+        };
+
+        for (shell, text) in [
+            ("bash", "rm -rf ~/outside"),
+            ("bash", "cp a $OUT/x"),
+            ("bash", "mv a ${OUT}/y"),
+            ("cmd", "del /f %OUT%\\a.txt"),
+            ("powershell", "Remove-Item $env:OUT\\x"),
+            ("powershell", "Out-File -FilePath $OUT\\y"),
+        ] {
+            let error = checks(shell, text).expect_err("refused");
+            assert!(error.to_string().contains("outside"), "{shell} {text:?}: {error}");
+        }
+        // A variable that is not set anywhere stays as written: a name inside the workspace.
+        checks("bash", "rm -rf $SLAB_NOT_SET_ANYWHERE/x").unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    #[test]
+    fn read_only_judges_a_program_with_fixed_arguments_on_what_it_is_told_to_do() {
+        let root = std::env::current_dir().unwrap().join("workspace");
+        let root = root.to_string_lossy().into_owned();
+        let env = SandboxEnvironment::new(Some(PathBuf::from(&root)), SandboxPolicy::ReadOnly);
+        let program = |argv: &[&str]| SandboxedCommand {
+            argv: argv.iter().map(|argument| argument.to_string()).collect(),
+            env: Default::default(),
+            cwd: Some(PathBuf::from(&root)),
+            timeout: None,
+            output_sink: None,
+        };
+
+        // The agent's own git tools run `git -C <workspace> status`: the option only restates
+        // the working directory.
+        for argv in [
+            vec!["git", "-C", root.as_str(), "status", "--porcelain=v1", "-b"],
+            vec!["git", "-C", root.as_str(), "diff", "--cached"],
+            vec!["git", "status", "--porcelain"],
+        ] {
+            validate_command_without_filesystem_isolation(&env, &program(&argv))
+                .unwrap_or_else(|error| panic!("{argv:?} must run: {error}"));
+        }
+        for argv in [
+            vec!["git", "-C", "C:\\elsewhere", "status"],
+            vec!["git", "-C", "..", "status"],
+            vec!["git", "commit", "-m", "x"],
+            vec!["cargo", "check", "--quiet", "--workspace"],
+            vec!["sh", "-c", "rm -rf src"],
+        ] {
+            let error = validate_command_without_filesystem_isolation(&env, &program(&argv))
+                .expect_err("refused");
+            assert!(error.to_string().contains("refused"), "{argv:?}: {error}");
         }
     }
 

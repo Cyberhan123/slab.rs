@@ -15,7 +15,7 @@ use std::sync::Arc;
 #[cfg(target_os = "windows")]
 use crate::driver::{OutputSink, OutputStream, command_env, wait_for_child, wait_for_elevated};
 #[cfg(target_os = "windows")]
-use crate::guard::validate_command;
+use crate::guard::{validate_command, validate_command_without_filesystem_isolation};
 #[cfg(target_os = "windows")]
 use crate::{IsolationStrength, SetupKind};
 use crate::{
@@ -88,10 +88,12 @@ impl SandboxDriver for WindowsSandboxDriver {
 
         #[cfg(target_os = "windows")]
         {
-            // Lexical guard (defense-in-depth, bypassable) — applies to both paths.
-            validate_command(&self.env, &cmd)?;
-
+            // The lexical guard: an addition to the confinement of the elevated path, and the
+            // only barrier on the Job-only path, which the OS does not confine.
             let elevated = self.executor.is_elevated_capable();
+            let os_confined = elevated && self.executor.capabilities().provisioned;
+            guard(&self.env, &cmd, os_confined)?;
+
             let req = build_spawn_request(&self.env, &cmd, elevated);
             let snap = self.executor.capabilities();
             if elevated && snap.provisioned {
@@ -148,9 +150,9 @@ impl SandboxDriver for WindowsSandboxDriver {
 
         #[cfg(target_os = "windows")]
         {
-            // Same lexical guard as the foreground path (defense-in-depth).
-            validate_command(&self.env, &cmd)?;
-            // Background execution is job-only (the elevated path is refused below).
+            // Background execution is Job-only (the elevated path is refused below), so the
+            // lexical guard is the only barrier.
+            validate_command_without_filesystem_isolation(&self.env, &cmd)?;
             let req = build_spawn_request(&self.env, &cmd, false);
             let snap = self.executor.capabilities();
             if self.executor.is_elevated_capable() && snap.provisioned {
@@ -336,6 +338,22 @@ fn map_win_err(e: slab_windows_sandbox::WindowsSandboxError) -> SandboxError {
     }
 }
 
+/// The lexical guard at the strictness the path about to run needs: a child the elevated
+/// sandbox confines is checked for what the policy adds to the OS's confinement; a Job-only
+/// child, which the OS does not confine, is checked for every write the policy forbids.
+#[cfg(target_os = "windows")]
+fn guard(
+    env: &SandboxEnvironment,
+    cmd: &SandboxedCommand,
+    os_confined: bool,
+) -> Result<(), SandboxError> {
+    if os_confined {
+        validate_command(env, cmd)
+    } else {
+        validate_command_without_filesystem_isolation(env, cmd)
+    }
+}
+
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     use std::path::PathBuf;
@@ -374,8 +392,22 @@ mod tests {
             "the provisioned roots must include the sandbox temp dir"
         );
         let text = format!("echo x > \"{}\"", temp.join("out.txt").display());
-        validate_command(&driver.env, &command("workspace", &text))
+        guard(&driver.env, &command("workspace", &text), false)
             .expect("a write into the sandbox temp dir passes the lexical guard");
+    }
+
+    #[test]
+    fn a_child_the_os_confines_is_checked_for_what_the_policy_adds() {
+        // `copy a ..\b` leaves the workspace: the OS stops it on the elevated path, so the guard
+        // need not; on the Job-only path the guard is what stops it.
+        let env = SandboxEnvironment::new(
+            Some(PathBuf::from("workspace")),
+            SandboxPolicy::WorkspaceWrite,
+        );
+        let command = command("workspace", "copy a ..\\b");
+
+        guard(&env, &command, true).expect("the OS confines this child");
+        assert!(guard(&env, &command, false).is_err(), "nothing else confines this one");
     }
 
     #[test]
@@ -411,5 +443,82 @@ mod tests {
             "the job-only child keeps the temp directory it asked for"
         );
         assert!(!job_only.env.contains_key("TMP"));
+    }
+
+    /// A workspace holding `a.txt`, inside a directory that plays the outside for the tests
+    /// that run a command for real. It sits under the crate's `target` directory, not under the
+    /// temp directory — which is one of the writable roots, so a write there is no violation.
+    /// Whatever a refused command would have written disappears with the directory.
+    fn workspace_with_file() -> (tempfile::TempDir, PathBuf) {
+        let parent = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&parent).expect("target directory");
+        let outside = tempfile::Builder::new()
+            .prefix("slab-guard-")
+            .tempdir_in(&parent)
+            .expect("directory outside the workspace");
+        let root = outside.path().join("ws");
+        std::fs::create_dir_all(&root).expect("workspace");
+        std::fs::write(root.join("a.txt"), "a").expect("a.txt");
+        (outside, root)
+    }
+
+    fn ran_instead(result: &Result<SandboxedOutput, SandboxError>) -> String {
+        match result {
+            Ok(output) => format!("the command ran and exited with {}", output.exit_code),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_job_only_driver_refuses_a_copy_under_read_only() {
+        let (_outside, root) = workspace_with_file();
+        let driver = WindowsSandboxDriver::new(SandboxEnvironment::new(
+            Some(root.clone()),
+            SandboxPolicy::ReadOnly,
+        ));
+
+        let result = driver.run(command(&root.to_string_lossy(), "copy a.txt b.txt")).await;
+
+        assert!(
+            matches!(result, Err(SandboxError::PermissionDenied(_))),
+            "a copy writes a file: {}",
+            ran_instead(&result)
+        );
+        assert!(!root.join("b.txt").exists(), "the copy ran under the read-only policy");
+    }
+
+    #[tokio::test]
+    async fn the_job_only_driver_keeps_a_copy_inside_the_workspace() {
+        let (outside, root) = workspace_with_file();
+        let driver = WindowsSandboxDriver::new(SandboxEnvironment::new(
+            Some(root.clone()),
+            SandboxPolicy::WorkspaceWrite,
+        ));
+
+        let result = driver.run(command(&root.to_string_lossy(), "copy a.txt ..\\b.txt")).await;
+
+        assert!(
+            matches!(result, Err(SandboxError::PermissionDenied(_))),
+            "the copy leaves the workspace: {}",
+            ran_instead(&result)
+        );
+        assert!(!outside.path().join("b.txt").exists(), "the copy ran outside the workspace");
+    }
+
+    #[tokio::test]
+    async fn the_job_only_driver_still_runs_a_copy_inside_the_workspace() {
+        let (_outside, root) = workspace_with_file();
+        let driver = WindowsSandboxDriver::new(SandboxEnvironment::new(
+            Some(root.clone()),
+            SandboxPolicy::WorkspaceWrite,
+        ));
+
+        let output = driver
+            .run(command(&root.to_string_lossy(), "copy a.txt b.txt"))
+            .await
+            .unwrap_or_else(|error| panic!("a copy inside the workspace must run: {error}"));
+
+        assert_eq!(output.exit_code, 0, "stderr={}", output.stderr_str());
+        assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "a");
     }
 }

@@ -19,6 +19,10 @@ sandbox to inputs feeding one decision engine. It owns:
   `slab-shell-command`) and the rule persistence port with a filesystem default.
 - Hard-deny safety checks for destructive shell commands and sensitive paths —
   these refuse unconditionally, even under `FullControl`.
+- The read-only shell whitelist, re-exported from `slab-sandboxing` (which also
+  applies it under the `ReadOnly` sandbox policy where the OS does not isolate
+  the filesystem), so that one list answers both "may this run unasked" and
+  "does this only read".
 - Progressive tool exposure: a bit-set of which tool categories the agent is
   allowed to *see* this turn, so read-only mode hides mutation tools from the
   tool list rather than merely blocking them after the fact.

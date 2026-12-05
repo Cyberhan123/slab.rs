@@ -15,6 +15,17 @@ Sandbox policy types and platform drivers for Slab.
 - Linux, macOS, and Windows driver entrypoints. The Windows driver is a shim over
   `slab-windows-sandbox`; for the elevated (AppContainer) path it adds the sandbox's own temp
   directory to the writable roots and hands it to the child as `TEMP`/`TMP`.
+- The lexical guard (`guard.rs`), which reads a command before it runs. Where the OS confines
+  the child it adds what the policy refuses on top of that: protected names, denied paths and
+  globs. Where nothing else does — the Windows Job-only path — it is the only barrier, so
+  under `ReadOnly` only a command on the read-only whitelist runs, and under `WorkspaceWrite`
+  the targets of the common file commands (`cp`, `mv`, `rm`, `sed -i`, `Copy-Item`,
+  `Set-Content`, cmd's `copy` / `move` / `del`, …) are checked against the writable roots. It
+  is a reading of the command line, not a sandbox: an interpreter, a build tool, or `git`
+  pointed at another work tree is not read at all.
+- The read-only shell whitelist (`read_only.rs`) and the sensitive-path predicate it leans on.
+  `slab-exec-policy` re-exports both: it needs the whitelist to decide what "approve for me"
+  may run without asking.
 
 This crate should stay focused on sandbox policy evaluation and process isolation primitives. Tool routing, plugin authorization, UI approvals, and API handlers belong in higher-level host crates.
 
