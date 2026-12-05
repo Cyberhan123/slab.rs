@@ -20,8 +20,9 @@
 //! tears the sandboxed children down), and the daemon exits with code 0.
 
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -825,22 +826,55 @@ pub(crate) fn build_command_line(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// Build a unicode (`CREATE_UNICODE_ENVIRONMENT`) env block from a map. Returns (block, flags); if
-/// the map is empty the block is `None` and the child inherits the daemon's environment.
+/// Build the unicode (`CREATE_UNICODE_ENVIRONMENT`) env block for a spawned child: the daemon's
+/// own environment with the request's `env` applied on top. That is the "append / override"
+/// semantics of the job-only path (one `Command::env` per entry, everything else inherited), so a
+/// command runs in the same environment whether or not it passed variables of its own. Returns
+/// `(block, flags)`; the flags are always 0.
 pub(crate) fn build_unicode_env(env: &HashMap<String, String>) -> (Option<Vec<u16>>, u32) {
-    if env.is_empty() {
-        return (None, 0);
+    (Some(merge_env_block(std::env::vars_os(), env)), 0)
+}
+
+/// Merge `overrides` over `base` into a `NAME=value\0` block, sorted by upper-cased name and
+/// ended by an extra NUL. Windows resolves environment names case-insensitively, so an override
+/// replaces the base entry whose name differs only by ASCII case, and two overrides that differ
+/// only by case are one variable (the spelling that sorts first wins). Every other entry keeps
+/// its original spelling and value.
+fn merge_env_block<I>(base: I, overrides: &HashMap<String, String>) -> Vec<u16>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    let fold = |name: &str| name.to_ascii_uppercase();
+    // Uppercased name, the key as spelled in the block, its value.
+    let mut merged: Vec<(String, OsString, OsString)> = Vec::new();
+    let overridden: Vec<String> = overrides.keys().map(|name| fold(name)).collect();
+    for (key, value) in base {
+        let upper = fold(&key.to_string_lossy());
+        if overridden.contains(&upper) {
+            continue;
+        }
+        merged.push((upper, key, value));
     }
-    let mut keys: Vec<&String> = env.keys().collect();
-    keys.sort();
-    let mut block: Vec<u16> = Vec::new();
-    for k in keys {
-        let entry = format!("{k}={}", env[k]);
-        entry.encode_utf16().for_each(|c| block.push(c));
+    let mut names: Vec<&String> = overrides.keys().collect();
+    names.sort();
+    for name in names {
+        let upper = fold(name);
+        if merged.iter().any(|(existing, ..)| *existing == upper) {
+            continue;
+        }
+        merged.push((upper, OsString::from(name), OsString::from(&overrides[name])));
+    }
+    merged.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut block = Vec::new();
+    for (_, key, value) in merged {
+        block.extend(key.encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
         block.push(0);
     }
     block.push(0);
-    (Some(block), 0)
+    block
 }
 
 /// Encode a string as a NUL-terminated UTF-16 buffer.
@@ -861,11 +895,64 @@ mod tests {
         );
     }
 
+    /// The `NAME=value` entries of an env block, in block order.
+    fn decode(block: &[u16]) -> Vec<String> {
+        block
+            .split(|&c| c == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| entry.iter().map(|&c| char::from_u32(c as u32).unwrap_or('?')).collect())
+            .collect()
+    }
+
+    fn base_env() -> Vec<(OsString, OsString)> {
+        vec![
+            ("PATH".into(), "p0".into()),
+            ("SystemRoot".into(), r"C:\Windows".into()),
+            ("TEMP".into(), "t0".into()),
+        ]
+    }
+
     #[test]
-    fn unicode_env_empty_inherits() {
-        let (block, flags) = build_unicode_env(&HashMap::new());
-        assert!(block.is_none());
-        assert_eq!(flags, 0);
+    fn unicode_env_without_overrides_is_the_base_environment() {
+        let block = merge_env_block(base_env(), &HashMap::new());
+        assert_eq!(decode(&block), ["PATH=p0", "SystemRoot=C:\\Windows", "TEMP=t0"]);
+    }
+
+    #[test]
+    fn unicode_env_keeps_the_variables_the_command_did_not_set_over_a_base() {
+        let mut env = HashMap::new();
+        env.insert("RUST_BACKTRACE".into(), "1".into());
+        let block = merge_env_block(base_env(), &env);
+        assert_eq!(
+            decode(&block),
+            ["PATH=p0", "RUST_BACKTRACE=1", "SystemRoot=C:\\Windows", "TEMP=t0"]
+        );
+    }
+
+    #[test]
+    fn an_override_replaces_the_variable_that_differs_only_by_case() {
+        let mut env = HashMap::new();
+        env.insert("path".into(), "p1".into());
+        let block = merge_env_block(base_env(), &env);
+        assert_eq!(decode(&block), ["path=p1", "SystemRoot=C:\\Windows", "TEMP=t0"]);
+    }
+
+    #[test]
+    fn overrides_that_differ_only_by_case_are_one_variable() {
+        let mut env = HashMap::new();
+        env.insert("HTTP_PROXY".into(), "http://proxy".into());
+        env.insert("http_proxy".into(), "http://proxy".into());
+        let block = merge_env_block(Vec::new(), &env);
+        assert_eq!(decode(&block), ["HTTP_PROXY=http://proxy"]);
+    }
+
+    #[test]
+    fn unicode_env_block_is_terminated_after_every_entry() {
+        let base = vec![("B".into(), "2".into()), ("A".into(), "1".into())];
+        let block = merge_env_block(base, &HashMap::new());
+        assert_eq!(block.last(), Some(&0));
+        // One NUL per entry plus the final one.
+        assert_eq!(block.iter().filter(|&&c| c == 0).count(), 3);
     }
 
     #[test]
@@ -883,5 +970,25 @@ mod tests {
         assert!(s.contains("A=1") && s.contains("B=2"), "{s}");
         // Two trailing NULs (one per entry + final).
         assert_eq!(*block.last().unwrap(), 0u16);
+    }
+
+    #[test]
+    fn unicode_env_keeps_the_variables_the_command_did_not_set() {
+        let mut env = HashMap::new();
+        env.insert("RUST_BACKTRACE".into(), "1".into());
+        let (block, _) = build_unicode_env(&env);
+        let text: String = block
+            .unwrap()
+            .iter()
+            .filter(|&&c| c != 0)
+            .map(|&c| char::from_u32(c as u32).unwrap_or('?'))
+            .collect::<String>()
+            .to_ascii_lowercase();
+
+        assert!(text.contains("rust_backtrace=1"), "{text}");
+        assert!(
+            text.contains("systemroot=") && text.contains("path="),
+            "the daemon's own environment must be inherited: {text}"
+        );
     }
 }
