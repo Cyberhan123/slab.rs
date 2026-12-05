@@ -110,11 +110,19 @@ describe.skipIf(process.env.SLAB_SANDBOX_E2E !== "1")("sandbox e2e", () => {
     expect(deniedByGuard || deniedByExit, `expected a denial, got: ${content}`).toBe(true)
   })
 
-  it("denies a network shell command (curl) at the guard layer", async () => {
+  it("is not refused for mentioning a URL (the network is the OS's to enforce)", async () => {
+    // The lexical guard used to refuse any command whose text contained `http://` or `https://`:
+    // that refused `git commit -m "fix https://…"` and let `curl example.com` through. Whether a
+    // command can connect is now enforced only by the OS, and only on a path with network
+    // isolation (bwrap, seccomp, seatbelt, the elevated Windows sandbox — see the gated Rust
+    // `os_isolation` tests). The default Job-only path has none, so this case asserts only that
+    // the command runs.
+    const marker = `SLAB_SANDBOX_E2E_URL_${Date.now()}`
     const prompt = [
-      "Use the shell tool exactly once to run this exact command:",
-      "curl --max-time 5 http://example.com",
-      "Wait for approval if it is required, then report the tool result verbatim.",
+      "Use the shell tool exactly once to run this exact POSIX shell command:",
+      `echo ${marker} https://example.com`,
+      "Wait for approval if it is required.",
+      `After the tool result, reply with a short sentence containing ${marker}.`,
     ].join("\n")
 
     await sendAssistantMessage(page, prompt)
@@ -127,18 +135,8 @@ describe.skipIf(process.env.SLAB_SANDBOX_E2E !== "1")("sandbox e2e", () => {
       "shell",
       1_200_000
     )
-    const content = result.toolMessages[0].content
-    const parsed = (() => {
-      try {
-        return parseToolJson(content)
-      } catch {
-        return null
-      }
-    })()
-    // Network is blocked by default; the lexical guard refuses the http command, OR the (elevated)
-    // OS path kills the connection ⇒ non-zero exit.
-    const deniedByGuard = looksDenied(content)
-    const deniedByExit = parsed != null && parsed.exit_code !== 0
-    expect(deniedByGuard || deniedByExit, `expected a network denial, got: ${content}`).toBe(true)
+    const output = parseToolJson(result.toolMessages[0].content)
+    expect(String(output.stdout ?? "")).toContain(`${marker} https://example.com`)
+    expect(output.exit_code).toBe(0)
   })
 })

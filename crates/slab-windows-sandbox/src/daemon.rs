@@ -20,10 +20,11 @@
 //! tears the sandboxed children down), and the daemon exits with code 0.
 
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -207,6 +208,92 @@ pub async fn run_daemon(
     Ok(())
 }
 
+/// The filesystem half of provisioning — everything that precedes the AppContainer profile and the
+/// WFP filter. Take back the grants of the roots that are no longer provisioned, lower and grant
+/// the current ones, then deny the protected directories among them that exist. Fail-closed: the
+/// first ACL error stops it, and the caller does not go on to report a provisioned sandbox.
+fn apply_provision_acl(
+    marker_path: &Path,
+    package_sid: PSID,
+    denied_paths: &[PathBuf],
+    writable_roots: &[PathBuf],
+    protected_paths: &[PathBuf],
+    key_fingerprint: &str,
+) -> Result<(), WindowsSandboxError> {
+    // The package SID is shared by every workspace of this user, so a grant left on a root that
+    // was provisioned before would let this workspace's child write there.
+    revoke_stale_grants(marker_path, package_sid, writable_roots, key_fingerprint)?;
+    // Lower the writable roots (so a Low-IL child can write its workspace), then grant the
+    // AppContainer package SID write access on each of them.
+    for root in writable_roots {
+        acl::lower_to_low_integrity(root)?;
+    }
+    for path in denied_paths {
+        // Best-effort defense-in-depth; a denied path outside the workspace is already
+        // blocked by NO_WRITE_UP, but in-workspace protected names need the deny-ACE.
+        let _ = acl::deny_write_low_sid(path);
+    }
+    for root in writable_roots {
+        acl::grant_appcontainer_write(root, package_sid)?;
+    }
+    // On top of those grants: the protected directories that exist (`<root>/.git`, `.slab`,
+    // `.agents`) are denied to the package SID. A name that does not exist yet cannot be
+    // protected here; the lexical guard refuses to create it.
+    for path in protected_paths.iter().filter(|path| path.exists()) {
+        acl::deny_appcontainer_write(path, package_sid)?;
+    }
+    Ok(())
+}
+
+/// Remove the package-SID grant from every root a previous provision granted — as recorded in the
+/// marker at `marker_path` — that this provision does not grant. Grants older than the marker's
+/// record, and a marker that cannot be read, leave nothing to go by: those roots stay as they are.
+fn revoke_stale_grants(
+    marker_path: &Path,
+    package_sid: PSID,
+    writable_roots: &[PathBuf],
+    key_fingerprint: &str,
+) -> Result<(), WindowsSandboxError> {
+    match crate::marker::read_marker(marker_path) {
+        Ok(Some(previous)) if previous.key_fingerprint == key_fingerprint => {
+            for root in stale_grants(&previous.writable_roots_lowered, writable_roots) {
+                tracing::info!(
+                    root = %root.display(),
+                    "taking back the sandbox grant of a previously provisioned root"
+                );
+                acl::revoke_appcontainer_write(&root, package_sid)?;
+            }
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+        Err(error) => {
+            tracing::warn!(%error, "sandbox marker is unreadable; earlier grants are left in place");
+            Ok(())
+        }
+    }
+}
+
+/// The roots that were provisioned before and are not provisioned now.
+fn stale_grants(previous: &[PathBuf], current: &[PathBuf]) -> Vec<PathBuf> {
+    previous
+        .iter()
+        .filter(|root| !current.iter().any(|other| same_root(root, other)))
+        .cloned()
+        .collect()
+}
+
+/// Whether two paths denote the same directory: resolved through the filesystem while both exist
+/// (case, relative segments, links), otherwise compared as case-folded strings without a
+/// trailing separator.
+fn same_root(a: &Path, b: &Path) -> bool {
+    fn resolve(path: &Path) -> PathBuf {
+        dunce::canonicalize(path).unwrap_or_else(|_| {
+            PathBuf::from(path.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase())
+        })
+    }
+    resolve(a) == resolve(b)
+}
+
 /// Record the daemon's owner-driven shutdown in the unified sandbox audit log (the daemon's stderr
 /// is hidden, so this is the only observable trace). Covers both the normal owner-exited path and
 /// the fail-closed cannot-watch-owner startup refusal (distinguished by `error`).
@@ -258,6 +345,7 @@ async fn handle_connection(
             PipeFrame::Provision {
                 denied_paths,
                 writable_roots,
+                protected_paths,
                 workspace_root,
                 key_fingerprint,
                 tag,
@@ -270,6 +358,7 @@ async fn handle_connection(
                     &(
                         denied_paths.as_slice(),
                         writable_roots.as_slice(),
+                        protected_paths.as_slice(),
                         workspace_root.as_ref(),
                         key_fingerprint.as_str(),
                     ),
@@ -277,23 +366,16 @@ async fn handle_connection(
                 ) {
                     return Err(WindowsSandboxError::HmacMismatch);
                 }
-                // Apply integrity labels: lower writable roots (so the Low-IL child can write its
-                // workspace) + deny-write-Low on protected paths. Fail-closed on any ACL error.
-                for root in &writable_roots {
-                    acl::lower_to_low_integrity(root)?;
-                }
-                for p in &denied_paths {
-                    // Best-effort defense-in-depth; a denied path outside the workspace is already
-                    // blocked by NO_WRITE_UP, but in-workspace protected names need the deny-ACE.
-                    let _ = acl::deny_write_low_sid(p);
-                }
-                // S3: grant the AppContainer package SID write access on each writable root
-                // (additive to the Low-IL SACL above) so the AppContainer child can write its
-                // workspace. Fail-closed on any ACL error.
+                // The filesystem half of provisioning. Fail-closed on any ACL error.
                 let package_sid = state.wfp.package_sid.as_psid();
-                for root in &writable_roots {
-                    acl::grant_appcontainer_write(root, package_sid)?;
-                }
+                apply_provision_acl(
+                    &state.marker_path,
+                    package_sid,
+                    &denied_paths,
+                    &writable_roots,
+                    &protected_paths,
+                    &key_fingerprint,
+                )?;
                 // Register the AppContainer profile for this package identity. REQUIRED before any
                 // spawn: the package SID is derived deterministically, but the profile must exist or
                 // `CreateProcessW` with `SECURITY_CAPABILITIES` fails with `ERROR_FILE_NOT_FOUND`.
@@ -825,22 +907,55 @@ pub(crate) fn build_command_line(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// Build a unicode (`CREATE_UNICODE_ENVIRONMENT`) env block from a map. Returns (block, flags); if
-/// the map is empty the block is `None` and the child inherits the daemon's environment.
+/// Build the unicode (`CREATE_UNICODE_ENVIRONMENT`) env block for a spawned child: the daemon's
+/// own environment with the request's `env` applied on top. That is the "append / override"
+/// semantics of the job-only path (one `Command::env` per entry, everything else inherited), so a
+/// command runs in the same environment whether or not it passed variables of its own. Returns
+/// `(block, flags)`; the flags are always 0.
 pub(crate) fn build_unicode_env(env: &HashMap<String, String>) -> (Option<Vec<u16>>, u32) {
-    if env.is_empty() {
-        return (None, 0);
+    (Some(merge_env_block(std::env::vars_os(), env)), 0)
+}
+
+/// Merge `overrides` over `base` into a `NAME=value\0` block, sorted by upper-cased name and
+/// ended by an extra NUL. Windows resolves environment names case-insensitively, so an override
+/// replaces the base entry whose name differs only by ASCII case, and two overrides that differ
+/// only by case are one variable (the spelling that sorts first wins). Every other entry keeps
+/// its original spelling and value.
+fn merge_env_block<I>(base: I, overrides: &HashMap<String, String>) -> Vec<u16>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    let fold = |name: &str| name.to_ascii_uppercase();
+    // Uppercased name, the key as spelled in the block, its value.
+    let mut merged: Vec<(String, OsString, OsString)> = Vec::new();
+    let overridden: Vec<String> = overrides.keys().map(|name| fold(name)).collect();
+    for (key, value) in base {
+        let upper = fold(&key.to_string_lossy());
+        if overridden.contains(&upper) {
+            continue;
+        }
+        merged.push((upper, key, value));
     }
-    let mut keys: Vec<&String> = env.keys().collect();
-    keys.sort();
-    let mut block: Vec<u16> = Vec::new();
-    for k in keys {
-        let entry = format!("{k}={}", env[k]);
-        entry.encode_utf16().for_each(|c| block.push(c));
+    let mut names: Vec<&String> = overrides.keys().collect();
+    names.sort();
+    for name in names {
+        let upper = fold(name);
+        if merged.iter().any(|(existing, ..)| *existing == upper) {
+            continue;
+        }
+        merged.push((upper, OsString::from(name), OsString::from(&overrides[name])));
+    }
+    merged.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut block = Vec::new();
+    for (_, key, value) in merged {
+        block.extend(key.encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
         block.push(0);
     }
     block.push(0);
-    (Some(block), 0)
+    block
 }
 
 /// Encode a string as a NUL-terminated UTF-16 buffer.
@@ -861,11 +976,64 @@ mod tests {
         );
     }
 
+    /// The `NAME=value` entries of an env block, in block order.
+    fn decode(block: &[u16]) -> Vec<String> {
+        block
+            .split(|&c| c == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| entry.iter().map(|&c| char::from_u32(c as u32).unwrap_or('?')).collect())
+            .collect()
+    }
+
+    fn base_env() -> Vec<(OsString, OsString)> {
+        vec![
+            ("PATH".into(), "p0".into()),
+            ("SystemRoot".into(), r"C:\Windows".into()),
+            ("TEMP".into(), "t0".into()),
+        ]
+    }
+
     #[test]
-    fn unicode_env_empty_inherits() {
-        let (block, flags) = build_unicode_env(&HashMap::new());
-        assert!(block.is_none());
-        assert_eq!(flags, 0);
+    fn unicode_env_without_overrides_is_the_base_environment() {
+        let block = merge_env_block(base_env(), &HashMap::new());
+        assert_eq!(decode(&block), ["PATH=p0", "SystemRoot=C:\\Windows", "TEMP=t0"]);
+    }
+
+    #[test]
+    fn unicode_env_keeps_the_variables_the_command_did_not_set_over_a_base() {
+        let mut env = HashMap::new();
+        env.insert("RUST_BACKTRACE".into(), "1".into());
+        let block = merge_env_block(base_env(), &env);
+        assert_eq!(
+            decode(&block),
+            ["PATH=p0", "RUST_BACKTRACE=1", "SystemRoot=C:\\Windows", "TEMP=t0"]
+        );
+    }
+
+    #[test]
+    fn an_override_replaces_the_variable_that_differs_only_by_case() {
+        let mut env = HashMap::new();
+        env.insert("path".into(), "p1".into());
+        let block = merge_env_block(base_env(), &env);
+        assert_eq!(decode(&block), ["path=p1", "SystemRoot=C:\\Windows", "TEMP=t0"]);
+    }
+
+    #[test]
+    fn overrides_that_differ_only_by_case_are_one_variable() {
+        let mut env = HashMap::new();
+        env.insert("HTTP_PROXY".into(), "http://proxy".into());
+        env.insert("http_proxy".into(), "http://proxy".into());
+        let block = merge_env_block(Vec::new(), &env);
+        assert_eq!(decode(&block), ["HTTP_PROXY=http://proxy"]);
+    }
+
+    #[test]
+    fn unicode_env_block_is_terminated_after_every_entry() {
+        let base = vec![("B".into(), "2".into()), ("A".into(), "1".into())];
+        let block = merge_env_block(base, &HashMap::new());
+        assert_eq!(block.last(), Some(&0));
+        // One NUL per entry plus the final one.
+        assert_eq!(block.iter().filter(|&&c| c == 0).count(), 3);
     }
 
     #[test]
@@ -883,5 +1051,156 @@ mod tests {
         assert!(s.contains("A=1") && s.contains("B=2"), "{s}");
         // Two trailing NULs (one per entry + final).
         assert_eq!(*block.last().unwrap(), 0u16);
+    }
+
+    #[test]
+    fn unicode_env_keeps_the_variables_the_command_did_not_set() {
+        let mut env = HashMap::new();
+        env.insert("RUST_BACKTRACE".into(), "1".into());
+        let (block, _) = build_unicode_env(&env);
+        let text: String = block
+            .unwrap()
+            .iter()
+            .filter(|&&c| c != 0)
+            .map(|&c| char::from_u32(c as u32).unwrap_or('?'))
+            .collect::<String>()
+            .to_ascii_lowercase();
+
+        assert!(text.contains("rust_backtrace=1"), "{text}");
+        assert!(
+            text.contains("systemroot=") && text.contains("path="),
+            "the daemon's own environment must be inherited: {text}"
+        );
+    }
+
+    #[test]
+    fn stale_grants_are_the_roots_that_are_not_provisioned_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let c = dir.path().join("c");
+
+        let previous = vec![a.clone(), b.clone()];
+        let current = vec![b.clone(), c.clone()];
+        assert_eq!(stale_grants(&previous, &current), vec![a.clone()]);
+        assert_eq!(stale_grants(&previous, &[]).len(), 2);
+        assert!(
+            stale_grants(std::slice::from_ref(&a), std::slice::from_ref(&a)).is_empty(),
+            "a root provisioned again is kept, not revoked"
+        );
+        assert!(stale_grants(&[], std::slice::from_ref(&a)).is_empty());
+    }
+
+    #[test]
+    fn the_same_root_is_recognized_however_it_is_spelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("Alpha");
+        std::fs::create_dir_all(&a).unwrap();
+        assert!(same_root(&a, &PathBuf::from(a.to_string_lossy().to_ascii_uppercase())));
+        assert!(same_root(&a, &dir.path().join(".").join("Alpha")));
+
+        // Gone from disk: still the same path once folded, with or without a trailing separator.
+        let gone = dir.path().join("gone");
+        let spelled = PathBuf::from(format!("{}\\", gone.to_string_lossy().to_ascii_uppercase()));
+        assert!(same_root(&gone, &spelled));
+        assert!(!same_root(&gone, &dir.path().join("gone-2")));
+        assert!(!same_root(&a, &dir.path().join("Beta")));
+    }
+
+    /// A workspace with a `.git` directory inside `dir`: `(root, .git)`.
+    fn workspace_with_git(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
+        let root = dir.join(name);
+        let git = root.join(".git");
+        std::fs::create_dir_all(git.join("hooks")).unwrap();
+        std::fs::write(git.join("config"), "").unwrap();
+        (root, git)
+    }
+
+    #[test]
+    fn provisioning_denies_the_protected_directories_of_the_granted_roots() {
+        let sid = crate::appcontainer::PackageSid::from_fingerprint("test-provision").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker.json");
+        let (root, git) = workspace_with_git(dir.path(), "ws");
+        let missing = root.join(".slab");
+
+        apply_provision_acl(
+            &marker,
+            sid.as_psid(),
+            &[],
+            std::slice::from_ref(&root),
+            &[git.clone(), missing.clone()],
+            "fp",
+        )
+        .unwrap();
+
+        assert_eq!(crate::acl::sid_ace_order(&root, sid.as_psid()), [("allow", false)]);
+        assert_eq!(
+            crate::acl::sid_ace_order(&git, sid.as_psid()),
+            [("deny", false), ("allow", true)],
+            "an existing protected directory is denied ahead of the grant"
+        );
+        assert!(!missing.exists(), "a protected name that does not exist is left alone");
+    }
+
+    #[test]
+    fn provisioning_another_workspace_takes_the_grant_off_the_previous_one() {
+        use crate::capability::{FsIsolationStrength, WindowsSetupKind};
+
+        let sid = crate::appcontainer::PackageSid::from_fingerprint("test-switch").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker.json");
+        let (first, first_git) = workspace_with_git(dir.path(), "first");
+        let (second, second_git) = workspace_with_git(dir.path(), "second");
+
+        apply_provision_acl(
+            &marker,
+            sid.as_psid(),
+            &[],
+            std::slice::from_ref(&first),
+            std::slice::from_ref(&first_git),
+            "fp",
+        )
+        .unwrap();
+        // What the daemon records once the profile and the filter are in place.
+        crate::marker::write_marker(
+            &marker,
+            &SetupMarker {
+                schema: crate::SCHEMA_VERSION,
+                created_at_unix: 0,
+                setup_kind: WindowsSetupKind::ElevatedAclTokenWfp,
+                filesystem_isolation: FsIsolationStrength::OsEnforced,
+                network_isolation: FsIsolationStrength::OsEnforced,
+                key_fingerprint: "fp".into(),
+                denied_paths: vec![],
+                writable_roots_lowered: vec![first.clone()],
+                workspace_root: Some(first.clone()),
+                daemon_pipe: None,
+                daemon_pid: None,
+            },
+        )
+        .unwrap();
+
+        apply_provision_acl(
+            &marker,
+            sid.as_psid(),
+            &[],
+            std::slice::from_ref(&second),
+            std::slice::from_ref(&second_git),
+            "fp",
+        )
+        .unwrap();
+
+        assert!(
+            crate::acl::sid_ace_order(&first, sid.as_psid()).is_empty(),
+            "the previous workspace no longer names the package SID"
+        );
+        assert_eq!(crate::acl::sid_ace_order(&second, sid.as_psid()), [("allow", false)]);
+        assert_eq!(
+            crate::acl::sid_ace_order(&second_git, sid.as_psid()),
+            [("deny", false), ("allow", true)]
+        );
     }
 }

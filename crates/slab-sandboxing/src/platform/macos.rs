@@ -1,7 +1,6 @@
 use async_trait::async_trait;
 
-#[cfg(target_os = "macos")]
-use crate::guard::validate_command;
+use crate::guard::{validate_command, validate_command_without_filesystem_isolation};
 use crate::{
     IsolationStrength, NetworkPolicy, SandboxCapabilities, SandboxDriver, SandboxEnvironment,
     SandboxError, SandboxIsolation, SandboxPlatform, SandboxPolicy, SandboxSetupStatus,
@@ -16,6 +15,19 @@ pub struct MacosSandboxDriver {
 impl MacosSandboxDriver {
     pub fn new(env: SandboxEnvironment) -> Self {
         Self { env }
+    }
+}
+
+/// The lexical guard at the strictness this driver needs: with `sandbox-exec` the seatbelt
+/// profile confines the child and the guard only adds what the policy refuses on top; with the
+/// wrapper turned off the guard is the only barrier, so a read-only command has to be on the
+/// whitelist and the targets of the file commands are checked.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn guard(env: &SandboxEnvironment, cmd: &SandboxedCommand) -> Result<(), SandboxError> {
+    if env.permissions.platform.macos_use_sandbox_exec {
+        validate_command(env, cmd)
+    } else {
+        validate_command_without_filesystem_isolation(env, cmd)
     }
 }
 
@@ -38,11 +50,12 @@ impl SandboxDriver for MacosSandboxDriver {
 
             use crate::driver::{command_env, unix_kill_tree, wait_for_child};
 
-            validate_command(&self.env, &cmd)?;
+            guard(&self.env, &cmd)?;
 
             // Escape hatch: when the seatbelt wrapper is disabled, run the child directly without
-            // `/usr/bin/sandbox-exec`. Only the lexical guard (`validate_command`) applies, and
-            // `capabilities()` honestly reports `Degraded`/lexical isolation for this case.
+            // `/usr/bin/sandbox-exec`. Only the lexical guard applies then — at its strictest,
+            // see `guard` — and `capabilities()` honestly reports `Degraded`/lexical isolation
+            // for this case.
             if !self.env.permissions.platform.macos_use_sandbox_exec {
                 let argv0 = cmd
                     .argv
@@ -457,5 +470,57 @@ mod tests {
         } else {
             assert_eq!(caps.filesystem_isolation, IsolationStrength::None);
         }
+    }
+
+    fn command(text: &str) -> SandboxedCommand {
+        SandboxedCommand {
+            argv: vec![
+                "bash".into(),
+                "--noprofile".into(),
+                "--norc".into(),
+                "-c".into(),
+                text.into(),
+            ],
+            env: Default::default(),
+            cwd: Some(std::path::PathBuf::from("/ws/root")),
+            timeout: None,
+            output_sink: None,
+        }
+    }
+
+    #[test]
+    fn without_seatbelt_the_guard_is_the_only_barrier() {
+        // `cp a ../outside/b` leaves the workspace: the seatbelt profile stops it while the
+        // wrapper runs, so the guard need not read it. With the wrapper off the guard is what
+        // stops it, and under ReadOnly only a listed read runs at all.
+        let permissions = SandboxPermissions {
+            platform: crate::SandboxPlatformConfig {
+                macos_use_sandbox_exec: false,
+                ..Default::default()
+            },
+            ..SandboxPermissions::default()
+        };
+
+        let confined = env_with(SandboxPolicy::WorkspaceWrite, SandboxPermissions::default());
+        guard(&confined, &command("cp a ../outside/b"))
+            .expect("the seatbelt profile confines this child");
+
+        let bare = env_with(SandboxPolicy::WorkspaceWrite, permissions.clone());
+        assert!(guard(&bare, &command("cp a ../outside/b")).is_err());
+        let bare = env_with(SandboxPolicy::ReadOnly, permissions);
+        guard(&bare, &command("cat README.md")).expect("a listed read runs");
+        assert!(guard(&bare, &command("rm -rf src")).is_err());
+    }
+
+    #[test]
+    fn profile_for_full_access_opens_the_files_and_the_network() {
+        // The agent bootstrap sets `NetworkPolicy::Allowed` for FullAccess, and seatbelt follows.
+        let permissions =
+            SandboxPermissions { network: NetworkPolicy::Allowed, ..SandboxPermissions::default() };
+        let profile =
+            build_seatbelt_profile(&env_with(SandboxPolicy::DangerFullAccess, permissions));
+
+        assert!(profile.contains("(allow file-write*)"));
+        assert!(profile.contains("(allow network*)"));
     }
 }

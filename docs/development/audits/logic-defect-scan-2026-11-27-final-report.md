@@ -1,28 +1,29 @@
 # 逻辑缺陷扫描：最终报告（2026-11-27）
 
-- **提交:** `225a9aa7`（`main`）。三个阶段的扫描、收尾复核与第五阶段都落在这个提交上，其后没有新提交。批次 0 的修复从它切出，2026-11-28 经 PR #294 合入 `main`（合并提交 `3d5691a3`）。批次 1 的修复在分支 `fix/logic-defects-batch-1` 上（基线 `a63cc482`），2026-12-05 完成，写到这里时还没有推送、没有开 PR。
-- **性质:** 只读代码审计，2026-11-27 至 28 日完成。审计期间源码未改动，没有运行构建或测试。**所有结论都来自读代码，没有一条在运行时复现过。** 修复批次 0 时对其中 16 条做了运行时验证，范围见 3.3 的"批次 0 的验证结果"; 修复批次 1 时对其中 8 条也做了，范围见 3.3 的"批次 1 的验证结果"。
+- **提交:** `225a9aa7`（`main`）。三个阶段的扫描、收尾复核与第五阶段都落在这个提交上，其后没有新提交。批次 0 的修复从它切出，2026-11-28 经 PR #294 合入 `main`（合并提交 `3d5691a3`）。批次 1 的修复在分支 `fix/logic-defects-batch-1` 上（基线 `a63cc482`），2026-12-05 完成，经 PR #295 合入 `main`（合并提交 `21eefc76`）。批次 2 的修复在分支 `fix/logic-defects-batch-2` 上（从 `21eefc76` 切出），2026-12-05 完成，写到这里时还没有推送、没有开 PR。
+- **性质:** 只读代码审计，2026-11-27 至 28 日完成。审计期间源码未改动，没有运行构建或测试。**所有结论都来自读代码，没有一条在运行时复现过。** 修复批次 0 时对其中 16 条做了运行时验证，范围见 3.3 的"批次 0 的验证结果"; 修复批次 1 时对其中 8 条也做了，范围见 3.3 的"批次 1 的验证结果"。修复批次 2 时只有这台 Windows 机器上能跑的路径做了运行时验证——Job-Only 驱动、纯逻辑、真实临时目录上的 DACL 单元测试——范围见 3.3 的"批次 2 的验证结果"; Linux 与 macOS 上的改动只做了类型检查，Windows 提权路径上的运行时行为按用户的要求完全没有验证。
 - **证据:** [逻辑缺陷扫描明细](./logic-defect-scan-2026-11-27.md)。本报告只做归纳、排优先级和排路线，不引入明细之外的新发现。文中的 `[ID]` 链接指向明细的条目，条目里有逐行证据和核查过的调用方。
 - **读者:** 接手修复、但没有读过明细的人。
 - **严重度口径:** Critical = 安全边界绕过、数据丢失 / 损坏、核心路径崩溃或挂死；High = 常见路径行为错误且无绕过方式；Medium = 边界情况行为错误或功能降级；Low = 轻微。收尾复核按这把尺子把三个阶段的严重度统一重排过，变动见 1.3。
 
 - **第五阶段（2026-11-28）:** 审查前四个阶段"只覆盖一部分"的区域里没读过的部分，新增 12 条（[SEC-07](./logic-defect-scan-2026-11-27.md#sec-07)、[SEC-08](./logic-defect-scan-2026-11-27.md#sec-08) 为 High，[RUN-17](./logic-defect-scan-2026-11-27.md#run-17)、[RUN-18](./logic-defect-scan-2026-11-27.md#run-18)、[SVC-04](./logic-defect-scan-2026-11-27.md#svc-04) 为 Medium，[RUN-19](./logic-defect-scan-2026-11-27.md#run-19)、[RUN-20](./logic-defect-scan-2026-11-27.md#run-20)、[SVC-03](./logic-defect-scan-2026-11-27.md#svc-03)、[SVC-05](./logic-defect-scan-2026-11-27.md#svc-05)、[DB-03](./logic-defect-scan-2026-11-27.md#db-03)、[UI-03](./logic-defect-scan-2026-11-27.md#ui-03)、[UI-04](./logic-defect-scan-2026-11-27.md#ui-04) 为 Low），另有 6 处补充并入已有条目（CFG-01、PLG-08、SEC-01、SEC-04、SEC-06、FE-01）。合计 **71 条**，本报告的数字、分组与批次都已同步。页面层与数据层这一轮仍只读完了一部分，媒体后端只扫描了一遍，范围见 1.2 与明细第 6 节。
 - **修复·批次 0（2026-11-28）:** 批次 0 的 16 条已修复，经 PR #294 合入 `main`（合并提交 `3d5691a3`）。现在是**已修复 16 条、未修复 55 条**（未修复里 Critical 2、High 9、Medium 22、Low 22）。怎么修的、跑了哪些验证、哪条没验证到见 3.3 的"批次 0 的验证结果"，逐条的改动见明细各条目开头的"修复"一行。本报告第 1.4、2 节里对这 16 条的描述是修复前的状况，保留作证据。
-- **修复·批次 1（2026-12-05）:** 批次 1 的 8 条已修复（SEC-02、SEC-07、SEC-01、SEC-06、HOST-02、SBX-01、POL-02、SEC-08），在分支 `fix/logic-defects-batch-1` 上，还没有合入。现在是**已修复 24 条、未修复 47 条**（未修复里 Critical 0、High 6、Medium 20、Low 21）。怎么修的、跑了哪些验证、哪条没验证到见 3.3 的"批次 1 的验证结果"，逐条的改动见明细各条目开头的"修复"一行。**合入之前有两处等用户定夺:** 打包版桌面应用的来源不在 SEC-02 来源闸门的名单里（明细第 5 节第 22 项）; SBX-01 在 FullAccess 基线下即使平台沙盒不可用也照常执行命令。本报告第 1.4、2 节里对这 8 条的描述同样是修复前的状况。
+- **修复·批次 1（2026-12-05）:** 批次 1 的 8 条已修复（SEC-02、SEC-07、SEC-01、SEC-06、HOST-02、SBX-01、POL-02、SEC-08），经 PR #295 合入 `main`（合并提交 `21eefc76`）。合入之后是**已修复 24 条、未修复 47 条**（未修复里 Critical 0、High 6、Medium 20、Low 21）。怎么修的、跑了哪些验证、哪条没验证到见 3.3 的"批次 1 的验证结果"，逐条的改动见明细各条目开头的"修复"一行。合入时没有定的两处——打包版桌面应用的来源不在 SEC-02 来源闸门的名单里（明细第 5 节第 22 项）、SBX-01 在 FullAccess 基线下即使平台沙盒不可用也照常执行命令——都在批次 2 里处理了（见下一行）。本报告第 1.4、2 节里对这 8 条的描述同样是修复前的状况。
+- **修复·批次 2（2026-12-05）:** 批次 2 的 7 条已修复（SBX-08、SBX-07、SBX-03、SBX-02、SBX-05、SBX-06、POL-03），另加批次 1 留下的三件尾巴: 提权沙盒的 spawn 标签（明细第 5 节第 30 项）、打包版桌面应用的来源不在 SEC-02 来源闸门的名单里（第 22 项; 修之前在真实构建的打包版上复现了——80 秒里 142 次来源拒绝，界面起不来，修之后重新构建再跑一次是 0 次）、FullAccess 下用户显式要求的沙盒没有到位时不再退到直通。在分支 `fix/logic-defects-batch-2` 上（从 `21eefc76` 切出），写到这里时还没有推送、没有开 PR。现在是**已修复 31 条、未修复 40 条**（未修复里 Critical 0、High 3、Medium 17、Low 20）。按用户的决定没有做的: SBX-03 的 bwrap 占位（第 33 项）、Windows 提权路径在 FullAccess 下仍然断网（第 37 项）。怎么修的、跑了哪些验证、哪条没验证到见 3.3 的"批次 2 的验证结果"，逐条的改动见明细各条目开头的"修复"一行。这台机器只有 Windows: Linux 与 macOS 的改动只做了类型检查，Windows 提权路径上的运行时行为完全没有验证。本报告第 1.4、2 节里对这 7 条的描述同样是修复前的状况。
 
 ## 1. 一页结论
 
 ### 1.1 数字
 
-| 严重度 | 条数 | 已修复（批次 0: 2026-11-28; 批次 1: 2026-12-05） | 未修复 |
+| 严重度 | 条数 | 已修复（批次 0: 2026-11-28; 批次 1、批次 2: 2026-12-05） | 未修复 |
 |---|---|---|---|
-| Critical | 4 | 2 + 2 | 0 |
-| High | 12 | 3 + 3 | 6 |
-| Medium | 29 | 7 + 2 | 20 |
-| Low | 26 | 4 + 1 | 21 |
-| 合计 | 71 | 16 + 8 | 47 |
+| Critical | 4 | 2 + 2 + 0 | 0 |
+| High | 12 | 3 + 3 + 3 | 3 |
+| Medium | 29 | 7 + 2 + 3 | 17 |
+| Low | 26 | 4 + 1 + 1 | 20 |
+| 合计 | 71 | 16 + 8 + 7 | 40 |
 
-批次 1 修复之后: 已修复 24 条，其余 47 条未修复，其中已经没有 Critical。批次 0 修复之后: 已修复 16 条，其余 55 条未修复。相对三个阶段累计的 53 条: 撤销 1 条，新增 7 条，上调 4 条，没有降级。第五阶段（11-28）在此基础上又新增 12 条（High 2、Medium 3、Low 7），另有 6 处补充并入已有条目，没有调整已有条目的严重度。
+批次 2 修复之后（2026-12-05，分支上）: 已修复 31 条，其余 40 条未修复（High 3、Medium 17、Low 20）。批次 1 修复之后: 已修复 24 条，其余 47 条未修复，其中已经没有 Critical。批次 0 修复之后: 已修复 16 条，其余 55 条未修复。相对三个阶段累计的 53 条: 撤销 1 条，新增 7 条，上调 4 条，没有降级。第五阶段（11-28）在此基础上又新增 12 条（High 2、Medium 3、Low 7），另有 6 处补充并入已有条目，没有调整已有条目的严重度。
 
 ### 1.2 覆盖到哪里
 
@@ -66,7 +67,9 @@
 
 **批次 0 之后（2026-11-28）的状态:** 第 2 件（SEC-03、RUN-11）已修复; 第 7 件里的 SBX-04 已修复（运行时行为待 Linux 验证），SBX-03、SBX-05 仍在; 第 8 件里的 PLG-01、PLG-02 已修复。其余各件都还没有动，下一批是第 1 件，连同第 9、10 件（批次 1）。下面的正文是修复前的描述。
 
-**批次 1 之后（2026-12-05）的状态:** 第 1 件（SEC-02、SEC-01、SEC-06）、第 3 件里的 SBX-01 与 POL-02、第 9 件 SEC-07、第 10 件 SEC-08 已在分支上修复; 第 3 件剩下 SBX-02、SBX-03。下一批是批次 2，动手前先定明细第 5 节的第 22 项。
+**批次 1 之后（2026-12-05）的状态:** 第 1 件（SEC-02、SEC-01、SEC-06）、第 3 件里的 SBX-01 与 POL-02、第 9 件 SEC-07、第 10 件 SEC-08 已修复（经 PR #295 合入 `main`）; 第 3 件当时剩下的 SBX-02、SBX-03 在批次 2 修掉了，见下一段。
+
+**批次 2 之后（2026-12-05）的状态:** 第 3 件剩下的 SBX-02 与第 7 件剩下的 SBX-03、SBX-05 已在分支 `fix/logic-defects-batch-2` 上修复（尚未合入; SBX-03 的 bwrap 占位按用户的决定没有做）。十件事里还没有动的只剩第 4、5、6 件，分别排在批次 4、批次 3、批次 5。下一批是批次 3。下面的正文是修复前的描述。
 
 1. **网关不校验请求来自谁，管理令牌只盖住一小半路由。** 默认配置（回环、无令牌）下任意网页可以连上工作区终端、驱动 Agent 并自行批准工具调用；配置令牌并对局域网开放后，插件安装、模型删除、推理接口等 13 组路由仍然不鉴权，其中推理接口还能让服务端读出本机图片。这是所有远程利用的总入口，PLG-01、PLG-08、RUN-11、SEC-06 的实际影响面都由它决定。证据: [`auth.rs:45`](../../../bin/slab-server/src/api/middleware/auth.rs#L45)、[`api/mod.rs:35-37`](../../../bin/slab-server/src/api/mod.rs#L35-L37)、[`harness/mod.rs:53-61`](../../../bin/slab-server/src/api/v1/agent/harness/mod.rs#L53-L61)、[`chat/local.rs:108-129`](../../../crates/slab-app-core/src/domain/services/chat/local.rs#L108-L129)。条目: [SEC-02](./logic-defect-scan-2026-11-27.md#sec-02)、[SEC-01](./logic-defect-scan-2026-11-27.md#sec-01)、[SEC-06](./logic-defect-scan-2026-11-27.md#sec-06)。
 2. **两个请求就能让整个服务不可用的点。** trace 中间件把任何请求体整体读进内存，任意网页不用预检就能打；结构化输出的 schema 编译器没有复杂度上限，一个几十字节的请求让进程栈溢出退出。桌面端不会自动重启 slab-server，所以后果是重启应用。两处都是局部修改。证据: [`trace.rs:121`](../../../bin/slab-server/src/api/middleware/trace.rs#L121)、[`gbnf.rs:561-597`](../../../crates/slab-app-core/src/domain/services/chat/gbnf.rs#L561-L597)。条目: [SEC-03](./logic-defect-scan-2026-11-27.md#sec-03)、[RUN-11](./logic-defect-scan-2026-11-27.md#run-11)。
@@ -84,7 +87,7 @@
 
 ## 2. 风险全景
 
-71 条按根因分成七组，另有三条单列。第五阶段新增的 12 条已经并进这张表。每条只归最贴切的一组；跨组的关联在正文里点出。批次 0 修掉的 16 条仍留在各组里，用来解释根因。各组剩余的未修复条数: 2.1 剩 10 条（PLG-01、PLG-02、PLG-08 已修）、2.2 剩 12 条（SBX-04 已修）、2.3 剩 13 条（SEC-05、CFG-01、RUN-12 已修）、2.4 剩 8 条（RUN-08、DB-01、MB-01、HOST-01 已修）、2.5 剩 4 条（SEC-03、RUN-11、EVT-01、PLG-09 已修）、2.6 剩 3 条（DB-02 已修）、2.7 与 2.8 没有动。输入没有上限这一组修掉了一半，其中两个 Critical 都在这里; 剩下的两个 Critical（SEC-02、SBX-01）都在批次 1，已于 2026-12-05 修复。
+71 条按根因分成七组，另有三条单列。第五阶段新增的 12 条已经并进这张表。每条只归最贴切的一组；跨组的关联在正文里点出。批次 0、1、2 修掉的 31 条仍留在各组里，用来解释根因。各组剩余的未修复条数（批次 2 之后）: 2.1 剩 4 条（PLG-01、PLG-02、PLG-08 批次 0 已修，SEC-02、SEC-01、SEC-06、HOST-02、SEC-08 批次 1 已修，SBX-07 批次 2 已修）、2.2 剩 5 条（SBX-04 批次 0 已修，SBX-01、POL-02 批次 1 已修，SBX-02、SBX-03、SBX-05、SBX-06、POL-03 批次 2 已修）、2.3 剩 11 条（SEC-05、CFG-01、RUN-12 批次 0 已修，SEC-07 批次 1 已修，SBX-08 批次 2 已修）、2.4 剩 8 条（RUN-08、DB-01、MB-01、HOST-01 已修）、2.5 剩 4 条（SEC-03、RUN-11、EVT-01、PLG-09 已修）、2.6 剩 3 条（DB-02 已修）、2.7 与 2.8 没有动。输入没有上限这一组修掉了一半，其中两个 Critical 都在这里; 剩下的两个 Critical（SEC-02、SBX-01）都在批次 1，已于 2026-12-05 修复。批次 2 修掉的 7 条里有 5 条在"一层的承诺由另一层实现"这一组，这一组从 13 条降到 5 条，剩下的五条里四条是插件、配置与移动端的。
 
 | 组 | 条数 | 其中 Critical / High |
 |---|---|---|
@@ -241,15 +244,15 @@
 | 批次 | 目标 | 条目 | 依赖 |
 |---|---|---|---|
 | 0 | 单点止血，改动都很小且互相独立（**已修复**，2026-11-28 经 PR #294 合入） | [SEC-03](./logic-defect-scan-2026-11-27.md#sec-03)、[SEC-05](./logic-defect-scan-2026-11-27.md#sec-05)、[RUN-11](./logic-defect-scan-2026-11-27.md#run-11)、[RUN-12](./logic-defect-scan-2026-11-27.md#run-12)、[RUN-08](./logic-defect-scan-2026-11-27.md#run-08)、[DB-01](./logic-defect-scan-2026-11-27.md#db-01)、[DB-02](./logic-defect-scan-2026-11-27.md#db-02)、[SBX-04](./logic-defect-scan-2026-11-27.md#sbx-04)、[PLG-01](./logic-defect-scan-2026-11-27.md#plg-01)、[PLG-02](./logic-defect-scan-2026-11-27.md#plg-02)、[PLG-08](./logic-defect-scan-2026-11-27.md#plg-08)、[PLG-09](./logic-defect-scan-2026-11-27.md#plg-09)、[HOST-01](./logic-defect-scan-2026-11-27.md#host-01)、[MB-01](./logic-defect-scan-2026-11-27.md#mb-01)、[CFG-01](./logic-defect-scan-2026-11-27.md#cfg-01)、[EVT-01](./logic-defect-scan-2026-11-27.md#evt-01) | 无。已合入；合入时 `lint:rust` 是红的，收尾提交是 `b7a72c3f`，见 3.3 |
-| 1 | 网关的信任边界与沙盒闸门（**已修复**，2026-12-05，分支 `fix/logic-defects-batch-1`，尚未合入） | [SEC-02](./logic-defect-scan-2026-11-27.md#sec-02)、[SEC-01](./logic-defect-scan-2026-11-27.md#sec-01)、[SEC-06](./logic-defect-scan-2026-11-27.md#sec-06)、[HOST-02](./logic-defect-scan-2026-11-27.md#host-02)、[SBX-01](./logic-defect-scan-2026-11-27.md#sbx-01)、[POL-02](./logic-defect-scan-2026-11-27.md#pol-02)、[SEC-07](./logic-defect-scan-2026-11-27.md#sec-07)、[SEC-08](./logic-defect-scan-2026-11-27.md#sec-08) | 无。批次 2 与批次 6 以它为前提; SEC-07 的 WebSocket 令牌走子协议（已实现）; 合入前先定明细第 5 节的第 22 项 |
-| 2 | 沙盒在各平台落实 | [SBX-02](./logic-defect-scan-2026-11-27.md#sbx-02)、[SBX-03](./logic-defect-scan-2026-11-27.md#sbx-03)、[SBX-05](./logic-defect-scan-2026-11-27.md#sbx-05)、[SBX-06](./logic-defect-scan-2026-11-27.md#sbx-06)、[SBX-07](./logic-defect-scan-2026-11-27.md#sbx-07)、[SBX-08](./logic-defect-scan-2026-11-27.md#sbx-08)、[POL-03](./logic-defect-scan-2026-11-27.md#pol-03) | 批次 1 的 SBX-01: "被挡住"先得真的挡住 |
+| 1 | 网关的信任边界与沙盒闸门（**已修复**，2026-12-05，经 PR #295 合入 `main`，合并提交 `21eefc76`） | [SEC-02](./logic-defect-scan-2026-11-27.md#sec-02)、[SEC-01](./logic-defect-scan-2026-11-27.md#sec-01)、[SEC-06](./logic-defect-scan-2026-11-27.md#sec-06)、[HOST-02](./logic-defect-scan-2026-11-27.md#host-02)、[SBX-01](./logic-defect-scan-2026-11-27.md#sbx-01)、[POL-02](./logic-defect-scan-2026-11-27.md#pol-02)、[SEC-07](./logic-defect-scan-2026-11-27.md#sec-07)、[SEC-08](./logic-defect-scan-2026-11-27.md#sec-08) | 无。批次 2 与批次 6 以它为前提; SEC-07 的 WebSocket 令牌走子协议（已实现）; 合入时没有定的两处（明细第 5 节第 22、30 项）已在批次 2 处理 |
+| 2 | 沙盒在各平台落实（**已修复**，2026-12-05，分支 `fix/logic-defects-batch-2`，尚未合入; SBX-03 的 bwrap 占位与 Windows 提权路径在 FullAccess 下的网络按用户的决定没有做） | [SBX-02](./logic-defect-scan-2026-11-27.md#sbx-02)、[SBX-03](./logic-defect-scan-2026-11-27.md#sbx-03)、[SBX-05](./logic-defect-scan-2026-11-27.md#sbx-05)、[SBX-06](./logic-defect-scan-2026-11-27.md#sbx-06)、[SBX-07](./logic-defect-scan-2026-11-27.md#sbx-07)、[SBX-08](./logic-defect-scan-2026-11-27.md#sbx-08)、[POL-03](./logic-defect-scan-2026-11-27.md#pol-03) | 批次 1 的 SBX-01: "被挡住"先得真的挡住 |
 | 3 | 模型生命周期状态机 | [RUN-05](./logic-defect-scan-2026-11-27.md#run-05)、[RUN-06](./logic-defect-scan-2026-11-27.md#run-06)、[RUN-14](./logic-defect-scan-2026-11-27.md#run-14)、[RUN-15](./logic-defect-scan-2026-11-27.md#run-15)、[FE-01](./logic-defect-scan-2026-11-27.md#fe-01)、[RUN-04](./logic-defect-scan-2026-11-27.md#run-04)、[RUN-02](./logic-defect-scan-2026-11-27.md#run-02)、[RUN-16](./logic-defect-scan-2026-11-27.md#run-16)、[RUN-17](./logic-defect-scan-2026-11-27.md#run-17)、[RUN-18](./logic-defect-scan-2026-11-27.md#run-18)、[RUN-20](./logic-defect-scan-2026-11-27.md#run-20) | 无硬依赖；与批次 4 改同一个 `engine.rs`，先做; RUN-17、RUN-18、RUN-20 改的是云模型路径（`llm/cloud.rs`、`chat/cloud.rs`、`agent/compact.rs`），RUN-17 的收尾规则要和 RUN-05 一起定 |
 | 4 | 会话 KV 复用 | [RUN-03](./logic-defect-scan-2026-11-27.md#run-03)、[RUN-07](./logic-defect-scan-2026-11-27.md#run-07)、[RUN-09](./logic-defect-scan-2026-11-27.md#run-09)、[RUN-10](./logic-defect-scan-2026-11-27.md#run-10) | 批次 3（同文件） |
 | 5 | 工作区切换、审批规则与审批恢复 | [POL-01](./logic-defect-scan-2026-11-27.md#pol-01)、[SVC-02](./logic-defect-scan-2026-11-27.md#svc-02)、[CFG-02](./logic-defect-scan-2026-11-27.md#cfg-02)、[RUN-01](./logic-defect-scan-2026-11-27.md#run-01)、[MB-02](./logic-defect-scan-2026-11-27.md#mb-02) | 无。RUN-01 与 MB-02 的服务端部分改同一张审批表 |
 | 6 | 插件隔离模型 | [PLG-03](./logic-defect-scan-2026-11-27.md#plg-03)、[PLG-04](./logic-defect-scan-2026-11-27.md#plg-04)、[PLG-05](./logic-defect-scan-2026-11-27.md#plg-05)、[PLG-06](./logic-defect-scan-2026-11-27.md#plg-06)、[PLG-07](./logic-defect-scan-2026-11-27.md#plg-07)、[HOST-03](./logic-defect-scan-2026-11-27.md#host-03)、[HOST-04](./logic-defect-scan-2026-11-27.md#host-04) | 批次 1；设计改动较大，建议单独评审 |
 | 7 | 其余收尾 | [SEC-04](./logic-defect-scan-2026-11-27.md#sec-04)、[AGT-01](./logic-defect-scan-2026-11-27.md#agt-01)、[UI-01](./logic-defect-scan-2026-11-27.md#ui-01)、[UI-02](./logic-defect-scan-2026-11-27.md#ui-02)、[RUN-13](./logic-defect-scan-2026-11-27.md#run-13)、[SVC-01](./logic-defect-scan-2026-11-27.md#svc-01)、[RUN-19](./logic-defect-scan-2026-11-27.md#run-19)、[SVC-03](./logic-defect-scan-2026-11-27.md#svc-03)、[SVC-04](./logic-defect-scan-2026-11-27.md#svc-04)、[SVC-05](./logic-defect-scan-2026-11-27.md#svc-05)、[DB-03](./logic-defect-scan-2026-11-27.md#db-03)、[UI-03](./logic-defect-scan-2026-11-27.md#ui-03)、[UI-04](./logic-defect-scan-2026-11-27.md#ui-04) | 无 |
 
-POL-04 已撤销，不需要处理。前八件事的对应关系: 第 1 件是批次 1，第 2 件在批次 0，第 3 件跨批次 1 与 2，第 4 件是批次 4，第 5 件是批次 3，第 6 件是批次 5，第 7 件跨批次 0 与 2，第 8 件在批次 0。第五阶段加的两件（第 9 件 SEC-07、第 10 件 SEC-08）都在批次 1。批次 0 已于 2026-11-28 合入 `main`; 批次 1 已于 2026-12-05 在分支上修完，尚未合入; 下一批是批次 2。
+POL-04 已撤销，不需要处理。前八件事的对应关系: 第 1 件是批次 1，第 2 件在批次 0，第 3 件跨批次 1 与 2，第 4 件是批次 4，第 5 件是批次 3，第 6 件是批次 5，第 7 件跨批次 0 与 2，第 8 件在批次 0。第五阶段加的两件（第 9 件 SEC-07、第 10 件 SEC-08）都在批次 1。批次 0 已于 2026-11-28 合入 `main`; 批次 1 已于 2026-12-05 修完并经 PR #295 合入; 批次 2 已于 2026-12-05 在分支 `fix/logic-defects-batch-2` 上修完，尚未合入; 下一批是批次 3。
 
 ### 3.2 通用验证
 
@@ -317,7 +320,7 @@ POL-04 已撤销，不需要处理。前八件事的对应关系: 第 1 件是�
 
 **批次 1 的验证结果（2026-12-05）**
 
-8 条的改动都在分支 `fix/logic-defects-batch-1` 上（从 `a63cc482` 切出），写到这里时还没有推送、没有开 PR。另有三个提交不单独对应某一条: `1a589084`（第 0 项，插件的 URL 安装对话框要求填 SHA256）、`22f3ffa4`（e2e 基座把自己的来源写进设置文档）、`ea2c907b`（重新生成插件 SDK 的浏览器包——它是纳入版本库的构建产物，打包了 `@slab/api`，不重新生成的话每次跑 `check:frontend` 都会留下一个改动的文件）。Rust 与 e2e 的验证在 `703663f4` 上跑，其后只多了 `ea2c907b` 这一个提交; 前端的验证在它之后跑。
+8 条的改动都在分支 `fix/logic-defects-batch-1` 上（从 `a63cc482` 切出），2026-12-05 经 PR #295 合入 `main`（合并提交 `21eefc76`）; 下面表里的数字是合入前在分支上跑的。另有三个提交不单独对应某一条: `1a589084`（第 0 项，插件的 URL 安装对话框要求填 SHA256）、`22f3ffa4`（e2e 基座把自己的来源写进设置文档）、`ea2c907b`（重新生成插件 SDK 的浏览器包——它是纳入版本库的构建产物，打包了 `@slab/api`，不重新生成的话每次跑 `check:frontend` 都会留下一个改动的文件）。Rust 与 e2e 的验证在 `703663f4` 上跑，其后只多了 `ea2c907b` 这一个提交; 前端的验证在它之后跑。
 
 | 命令 | 结果 |
 |---|---|
@@ -350,6 +353,33 @@ POL-04 已撤销，不需要处理。前八件事的对应关系: 第 1 件是�
 - 改动集中在 [`guard.rs`](../../../crates/slab-sandboxing/src/guard.rs)、[`platform/windows.rs`](../../../crates/slab-sandboxing/src/platform/windows.rs)、[`platform/macos.rs`](../../../crates/slab-sandboxing/src/platform/macos.rs)、[`slab-windows-sandbox/src/acl.rs`](../../../crates/slab-windows-sandbox/src/acl.rs) 与 [`daemon.rs`](../../../crates/slab-windows-sandbox/src/daemon.rs)、[`bwrap.rs`](../../../crates/slab-linux-sandbox/src/bwrap.rs)、[`landlock.rs`](../../../crates/slab-linux-sandbox/src/landlock.rs)、[`executor.rs`](../../../crates/slab-linux-sandbox/src/executor.rs)、[`workspace/mod.rs`](../../../crates/slab-app-core/src/domain/services/workspace/mod.rs)、[`rule.rs`](../../../crates/slab-exec-policy/src/rule.rs)。
 - 验证: Windows 默认配置下只读基线拒绝 `rm -rf src`；工作区根下没有 `.git` 时执行 `git init` 后仍写不进 `.git`；在工作区页点提交不会运行仓库里的 hook；bwrap 装了但用户命名空间不可用的主机上会退到 Landlock；FullAccess 下 `git clone` 能联网，而 `git commit -m "fix https://…"` 不再被误拒。
 - 仓库脚本 `bun run test:sandbox` 跑 `slab-sandboxing` 的测试；明细第 5 节里几条仍待确认的平台行为（macOS 的 `/dev/null`、bwrap 的硬链接、Windows 的 ACL 传播耗时）可以在这一批里顺手验证，步骤已经写在那里。
+
+**批次 2 的验证结果（2026-12-05）**
+
+7 条与第 0 项三件尾巴的改动都在分支 `fix/logic-defects-batch-2` 上（从 `21eefc76` 切出），共 14 个提交，写到这里时还没有推送、没有开 PR。这台机器只有 Windows，没有 Linux 与 macOS 主机; 用户要求完全不跑提权测试。所以下面的数字只说明 Windows 上不提权的路径。
+
+| 命令 | 结果 |
+|---|---|
+| `cargo test -p <crate>`（逐条修完后） | 都没有失败。最终树上 workspace 全量运行里按 crate 拆出来: slab-sandboxing 53 过（41 单元、12 集成）、slab-exec-policy 68 过、slab-windows-sandbox 64 过、8 条提权测试忽略、slab-git 14 过、slab-app-core 680 过、1 忽略、slab-server 144 过、1 忽略、slab-types 36 过、slab-utils 174 过; slab-linux-sandbox 在 Windows 上没有可运行的测试 |
+| `bun run lint:rust` | 通过 |
+| `bun run check:rust` | 通过 |
+| `cargo test --workspace --no-fail-fast`（经仓库的包装脚本） | 2848 过、0 败、14 忽略（120 个测试二进制） |
+| `bun run test:sandbox` | 53 过 |
+| `bun run test:server` | 21 过、1 败、1 跳过、16 todo。失败的仍是基线上的那一条（覆盖表比 OpenAPI 的路由少 `GET /v1/system/diagnostics/memories`） |
+| `bun run test:e2e:core` | **13 过、1 败**（735 秒）。败的是 `agent.test.ts` 的 "completes a shell turn that backgrounds a long-lived child": 耗时 222 秒，超过 150 秒的上限; 行为本身的断言（输出里有 marker、退出码 0、轮次没有挂住）都过了。同一条在批次 0 的基线上败过（153 秒），批次 1 两次都过。随后单独重跑这一条: 通过，78 秒 |
+| 沙盒 e2e（`SLAB_SANDBOX_E2E=1` 下的 `sandbox.test.ts`，真模型） | 3 过（274.83 秒）。第三个用例按新行为改写; 改写前的基线运行里它没有收敛（明细第 5 节第 39 项） |
+| Linux（目标 `x86_64-unknown-linux-gnu`） | **只做了类型检查**（`slab-linux-sandbox` 的库与单元测试），没有运行 |
+| macOS（目标 `x86_64-apple-darwin`） | **只做了类型检查**（`slab-sandboxing` 的库与单元测试），没有运行。这个编译目标是这一轮为类型检查加的（`rustup target add x86_64-apple-darwin`） |
+| Windows 提权路径（`tests/os_isolation.rs`，要管理员终端） | **按用户的要求没有跑** |
+| 打包版桌面应用（`bun run build:desktop:debug` 之后运行 exe，各 80 秒） | 修复前的构建（`21eefc76`）: 142 次来源拒绝，全部是 `http://tauri.localhost`，界面起不来。修复后的构建（`7ce6c889`，构建 6 分 26 秒）: **0 次**; 日志增量里 22 个请求都是 200、两个 WebSocket 升级成功（101），界面的读写正常到达服务端 |
+
+`test:frontend`、`check:frontend`、`check:mobile`、`test:mobile` 这一轮没有跑（这一批没有改前端源码、生成物与 Flutter 代码; e2e 用例的改动由沙盒 e2e 覆盖）。
+
+没有验证到的:
+- Linux 上的一切运行时行为: SBX-03（bwrap 的只读挂载、Landlock）、SBX-05（FullAccess 下网络放行）、SBX-06（bwrap 探测在真实受阻环境里的表现与耗时）。
+- macOS 上的一切运行时行为: seatbelt 下的 SBX-03 与 SBX-05; 关掉 `sandbox-exec` 时真正执行命令的那一段（选哪一档门禁的逻辑有单元测试，在 Windows 上跑过）。
+- Windows 提权路径: SBX-03 的拒绝 ACE、SBX-07 的授予与收回、SBX-08 的环境合并、第 0 项的 spawn 标签，都只有不提权的单元测试或读代码。
+- 上面"验证"一条里的三件事只有测试、没有在界面上做: 工作区页点提交不运行仓库里的 hook; FullAccess 下 `git clone` 能联网; `git commit -m "fix https://…"` 不再被误拒。"bwrap 装了但用户命名空间不可用的主机上会退到 Landlock"连测试也没有运行过。
 
 **批次 3 · 模型生命周期状态机**
 
@@ -413,10 +443,13 @@ POL-04 已撤销，不需要处理。前八件事的对应关系: 第 1 件是�
 | 真机 | 关闭或切换工作区时，未保存的编辑是否不提示就丢掉 |
 | 真机 | git 面板再次点同一个文件时，diff 编辑器是否复用旧内容 |
 | 真机 | 删除已加载的模型之后，显存何时释放 |
-| Windows 打包版 | 桌面应用的来源 `http://tauri.localhost` 是否被 SEC-02 的来源闸门拒掉（明细第 5 节第 22 项）; 提权沙盒的 spawn 标签是否因环境变量的顺序校验失败（第 30 项） |
+| Windows 打包版 | 已了结: 桌面应用的来源被 SEC-02 的来源闸门拒掉一事（明细第 5 节第 22 项）已在批次 2 修复（`014dee53`），并在真实构建的打包版上验证过——修复前 80 秒 142 次拒绝，修复后 0 次 |
+| Windows 提权（管理员终端） | 提权沙盒的 spawn 标签在修复后（`f0a93640`）是否通过校验（第 30 项）; 受保护目录的拒绝 ACE 与上一个工作区授予的收回（第 34 项）; FullAccess 下仍然断网（第 37 项，按用户的决定这一批不动） |
+| Linux | 批次 2 修复后的运行时行为: FullAccess 下网络放行（SBX-05）; 起不了沙盒的 bwrap 被跳过并退到 Landlock（SBX-06）; 给还不存在的受保护名字挂占位的做法与副作用（第 33 项）; `linux_allow_landlock_fallback` 并不控制回退（第 36 项） |
+| macOS | 关掉 `sandbox-exec` 时词法门禁是唯一屏障（SBX-02，`7ce6c889`），没有在 macOS 上运行过; seatbelt 下 FullAccess 放行网络（SBX-05） |
 | 真机 | 配置令牌之后: 移动端助手能否连上 harness; `<img>` / `<video>` 的媒体预览与插件 WebView 直连 API 的调用是否得到 401（第 23、24 项） |
 
-后四项是第五阶段新增的，验证步骤在明细第 5 节的第 16–19 项。Linux 一栏的第二行是批次 0 留下的，最后两行是批次 1 留下的（明细第 5 节第 22–24、30 项）。
+后四项是第五阶段新增的，验证步骤在明细第 5 节的第 16–19 项。Linux 一栏的第二行是批次 0 留下的，"Windows 打包版"那一行（已了结）与最后一行是批次 1 留下的（明细第 5 节的第 22–24、30 项）。批次 2 新留下三行: Windows 提权、Linux 一栏的第三行、macOS（明细第 5 节的第 33、34、36、37 项）。
 
 另外有一项没有计入发现，但会影响上面几条的后果: 桌面宿主在 slab-server 异常退出时只打一条日志，不重启（[`setup/sidecar.rs:154-162`](../../../bin/slab-app/src-tauri/src/setup/sidecar.rs#L154-L162)）。SEC-03 与 RUN-11 修完后，建议把"崩溃后自动重启或给出明确提示"作为加固项一起做。（这两条已在批次 0 修复，这项加固还没有做。）
 
@@ -429,6 +462,7 @@ POL-04 已撤销，不需要处理。前八件事的对应关系: 第 1 件是�
 - 第五阶段（11-28）同样只读代码，提交仍是 `225a9aa7`，没有行号漂移。那个会话里 Bash 可用，但只跑了 `grep` / `wc` / `find` 这类只读命令，没有跑构建与测试; 第三方行为核对的是 genai 0.6.5、tungstenite 0.28.0 / 0.29.0、axum 0.8.9、tonic 0.14.6 的源码。
 - 批次 0 的修复（2026-11-28）不再是只读: 改了源码，运行了构建与测试。明细里写"修改前的复现"的，是在未修改的代码上实际跑出的失败; 在真实构建的 `slab-server` 上做过的对照和全量验证的数字见 3.3。没有在运行时验证过的: SBX-04（这台机器是 Windows）、HOST-01 的手动步骤、MB-01 在真机上的表现、RUN-08 与 RUN-12 在真实模型上的触发。
 - 批次 1 的修复（2026-12-05）同样改了源码并跑了构建与测试。各条"修改前的失败"见明细各条目开头的"修复"一行（SEC-06 只到编译错误）; 全量验证的数字见 3.3。第三方行为核对的是本机 cargo registry 里的 tauri 2.12.1 源码（打包版 WebView 的来源）。没有在运行时验证过的: 真机上的移动助手、打包版桌面应用（明细第 5 节第 22 项）、浏览器里的 Swagger 与媒体预览（第 23、28 项）、SBX-01 在 Linux / macOS 与 Windows 提权路径上的表现。
+- 批次 2 的修复（2026-12-05）同样改了源码并跑了构建与测试，但这一批跨三个平台，而这台机器只有 Windows。各条"修改前的失败"见明细各条目开头的"修复"一行: SBX-06 与 SBX-07 的新测试在修改前只到编译失败（新函数），SBX-03 里 Windows 提权路径的 DACL 与 macOS 关掉 `sandbox-exec` 的一侧没有留下修改前的失败记录，其余都是实际跑出的失败。运行时验证只覆盖 Windows 上不提权的路径，外加几段不依赖平台的纯逻辑（POL-03 的匹配、SBX-05 的网络策略、macOS 驱动在关掉 `sandbox-exec` 时选哪一档门禁、seatbelt profile 的文本）; Linux 与 macOS 的驱动代码只做了类型检查（以 `x86_64-unknown-linux-gnu`、`x86_64-apple-darwin` 为目标编译到元数据，各用一个故意写错的副本确认检查覆盖到了改动的文件），Windows 提权路径上的测试按要求完全没有跑。第三方行为核对的是本机 git（2.55）: `core.hooksPath` 指向空目录时 pre-commit 与 pre-push 都不运行并覆盖仓库自己的配置，`--no-textconv` 与 `--no-ext-diff` 生效; fsmonitor 钩子在本机没有被触发过。打包版桌面应用这次运行过（修复前与修复后各一次，见明细第 5 节第 22 项）。全量验证的数字见 3.3。没有在运行时验证过的: Linux 与 macOS 上的驱动（SBX-03、SBX-05、SBX-06 以及 macOS 关掉 `sandbox-exec` 时真正执行命令的那一段）、Windows 提权路径（SBX-03 的拒绝 ACE、SBX-07 的授予与收回、SBX-08 的环境合并）。
 
 ## 5. 已排除的线索
 

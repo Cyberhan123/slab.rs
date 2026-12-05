@@ -9,7 +9,10 @@ Owns the Linux isolation stack that `slab-sandboxing::platform::linux` delegates
 
 - **`bwrap`** (bubblewrap) — the primary filesystem mechanism: builds a namespace view via
   read-only / bind mounts and `--unshare-net`. Real OS-enforced filesystem isolation
-  (`IsolationStrength::OsEnforced`, `SetupKind::Bwrap`/`BwrapSeccomp`).
+  (`IsolationStrength::OsEnforced`, `SetupKind::Bwrap`/`BwrapSeccomp`). It is chosen only after a
+  probe (`bwrap --unshare-user --ro-bind / / -- true`, five seconds) starts a sandbox: a host that
+  denies unprivileged user namespaces has the binary and no sandbox for it, so it is passed over
+  like a missing one. The choice is made once per driver; nothing switches while it runs.
 - **seccomp** — a network-only BPF filter, always stacked under the network predicate
   (`network == Blocked && no managed proxy`). Blocks network syscalls (`socket`/`connect`/`bind`/
   …) except `socket(AF_UNIX, …)`, installed via `PR_SET_NO_NEW_PRIVS` + `SECCOMP_SET_MODE_FILTER`
@@ -39,9 +42,17 @@ the shell. Never silently degrade.
 - The network dimension is reported `OsEnforced` only when the network predicate holds (no managed
   proxy). A managed proxy needs outbound, so the filter is skipped and the network dimension is
   honestly `Lexical` — this fixes the long-standing dishonesty in the pre-S4 bwrap driver.
+- The network dimension is this crate's alone: `NetworkPolicy::Allowed` — what the `FullAccess`
+  baseline sets — installs neither `--unshare-net` nor the seccomp filter, `Blocked` (the other
+  baselines) installs both. The lexical guard in `slab-sandboxing` does not read the command
+  line for addresses, so on Linux a closed network is closed by the kernel.
 - Under landlock, `.git`/`.slab`/`.agents` inside a writable root cannot be made write-protected
   (landlock is union/most-permissive with no deny-rules). The `bwrap` path honors protected metadata
   via read-only bind mounts; the lexical `validate_command` remains defense-in-depth in both paths.
+- A protected name that does not exist yet cannot be protected on either path: Landlock has no
+  path to express, and bwrap has no directory to mount (it creates missing mount points on the
+  host, so a placeholder would leave an empty `.git` behind). The lexical guard refuses to create
+  the name — `git init`, `mkdir .git` — under both baselines.
 
 ## Local validation
 

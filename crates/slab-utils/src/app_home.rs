@@ -42,6 +42,13 @@ pub fn database_path() -> PathBuf {
     app_home_dir().join("slab.db")
 }
 
+/// Temporary directory of the elevated Windows sandbox (`<app_home>/sandbox-temp`). The sandboxed
+/// child gets it as its `TEMP` / `TMP`: it is the one temp location the sandbox can grant without
+/// touching the user's own.
+pub fn sandbox_temp_dir() -> PathBuf {
+    app_home_dir().join("sandbox-temp")
+}
+
 pub fn logs_dir() -> PathBuf {
     app_home_dir().join("logs")
 }

@@ -159,6 +159,19 @@ mod tests {
     }
 
     #[test]
+    fn the_packaged_desktop_webview_origins_are_app_origins() {
+        // Tauri 2 serves the packaged webview from `http://tauri.localhost` on Windows and
+        // Android, from `tauri://localhost` on macOS and Linux, and from `https://tauri.localhost`
+        // when `useHttpsScheme` is set; none of them depends on the app identifier. Observed on a
+        // Windows build: every request of the packaged UI arrived with `http://tauri.localhost`.
+        let owned = allowed_origins(&[]);
+        let allowed: Vec<&str> = owned.iter().map(String::as_str).collect();
+        for origin in ["http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"] {
+            assert_eq!(check(&[(ORIGIN, origin)], &allowed), Ok(()), "origin {origin}");
+        }
+    }
+
+    #[test]
     fn an_origin_must_be_an_app_origin() {
         let allowed = ["https://partner.example", "http://localhost:1420"];
         for origin in ["http://localhost:1420", "HTTP://LOCALHOST:1420", "https://partner.example"]

@@ -19,6 +19,10 @@ sandbox to inputs feeding one decision engine. It owns:
   `slab-shell-command`) and the rule persistence port with a filesystem default.
 - Hard-deny safety checks for destructive shell commands and sensitive paths —
   these refuse unconditionally, even under `FullControl`.
+- The read-only shell whitelist, re-exported from `slab-sandboxing` (which also
+  applies it under the `ReadOnly` sandbox policy where the OS does not isolate
+  the filesystem), so that one list answers both "may this run unasked" and
+  "does this only read".
 - Progressive tool exposure: a bit-set of which tool categories the agent is
   allowed to *see* this turn, so read-only mode hides mutation tools from the
   tool list rather than merely blocking them after the fact.
@@ -75,7 +79,7 @@ Rule files are evaluated in file-name then line-number order. Blank lines and
 lines starting with `#` are ignored. The first matching rule wins:
 
 ```txt
-network allow prefix https
+network allow prefix https://api.foo.com
 file_edit require_approval exact /workspace/secret.key
 shell block contains Remove-Item
 ```
@@ -86,11 +90,25 @@ Each rule is `<category> <action> <matcher> <pattern>`. Categories are `shell`,
 legacy 3-token `<action> <matcher> <pattern>` shell-only form, which loads with
 category = `shell`.
 
-`prefix` shell rules require a token boundary after the pattern and do not match
-chained shell segments, so `allow prefix cargo check` matches
-`cargo check -p slab-agent` but not `cargo checkout` or `cargo check && ...`.
-File paths use `exact` so a persisted allow targets the specific path; commands
-and queries use `prefix`.
+A `prefix` ends where a name does, and what ends a name depends on the
+category:
+
+- `shell`: a word boundary, and no chained shell segment. `allow prefix cargo
+  check` matches `cargo check -p slab-agent` but not `cargo checkout` or
+  `cargo check && ...`.
+- `file_edit`, `read_only`: a path separator. `allow prefix /home/me/app`
+  matches `/home/me/app/src` but not `/home/me/apple`. Either separator
+  counts, so a rule reads the same on every platform.
+- `network`: a path, query or fragment when the pattern is shaped like a URL
+  (`https://api.foo.com` matches `https://api.foo.com/v1`, not
+  `https://api.foo.com.evil.tld/` or another port); a word boundary
+  otherwise, because a `network` subject is usually a search query.
+
+File paths use `exact` so a persisted allow targets the specific path;
+commands and queries use `prefix`. A `read_only` subject is not always a
+path — a tool's name, `task_status: <id>`, `<path>:<pattern>` — so a rule
+for one of those has to name it whole; a tool is better scoped with
+`tool=<pattern>`.
 
 ### Rule sources and precedence
 

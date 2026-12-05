@@ -223,12 +223,21 @@ impl Rule {
         }
         match self.matcher {
             RuleMatcher::Exact => subject == self.pattern,
-            // Shell prefix matching enforces a token boundary and refuses shell
-            // control chars (so `cargo check` does not match `cargo checkout`).
-            // Other categories use a literal string prefix (paths, URLs).
+            // A prefix ends where a name does. A shell subject ends at a word and refuses shell
+            // control chars, so `cargo check` does not match `cargo checkout`. A path ends at a
+            // separator, so `/home/me/app` does not carry `/home/me/apple`. A Network subject is
+            // a URL or a search query: a URL-shaped pattern ends at its host or path, so
+            // `https://api.foo.com` does not carry `https://api.foo.com.evil.tld`; any other ends
+            // at a word, as a query is free text.
             RuleMatcher::Prefix => match self.category {
                 OperationCategory::Shell => prefix_matches(subject, &self.pattern),
-                _ => subject.starts_with(self.pattern.as_str()),
+                OperationCategory::FileEdit | OperationCategory::ReadOnly => {
+                    path_prefix_matches(subject, &self.pattern)
+                }
+                OperationCategory::Network if self.pattern.contains("://") => {
+                    url_prefix_matches(subject, &self.pattern)
+                }
+                OperationCategory::Network => word_prefix_matches(subject, &self.pattern),
             },
             RuleMatcher::Contains => subject.contains(&self.pattern),
             RuleMatcher::Glob => glob_matches(subject, &self.pattern, self.category),
@@ -389,6 +398,31 @@ fn prefix_matches(subject: &str, pattern: &str) -> bool {
     !contains_shell_control(rest)
 }
 
+/// A path prefix ends where a name does: the subject is the pattern, or continues past it with
+/// a separator. Either separator counts, so a rule reads the same on every platform.
+fn path_prefix_matches(subject: &str, pattern: &str) -> bool {
+    subject
+        .strip_prefix(pattern)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
+}
+
+/// A URL prefix ends where its host or path does: the subject is the pattern, or continues
+/// past it with a path, a query or a fragment — not with another letter of the host, nor
+/// another port.
+fn url_prefix_matches(subject: &str, pattern: &str) -> bool {
+    subject
+        .strip_prefix(pattern)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+}
+
+/// A word prefix ends where a word does: the subject is the pattern, or continues past it with
+/// whitespace.
+fn word_prefix_matches(subject: &str, pattern: &str) -> bool {
+    subject
+        .strip_prefix(pattern)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
 fn contains_shell_control(value: &str) -> bool {
     ["&&", "||", ";", "|", ">", "<", "$(", "${", "`", "&", "\n", "\r"]
         .iter()
@@ -462,14 +496,17 @@ mod tests {
     #[test]
     fn category_scoped_evaluation() {
         let rules = RuleSet::from_rules(vec![
-            Rule::new(OperationCategory::Network, RuleAction::Allow, RuleMatcher::Prefix, "https"),
+            Rule::new(
+                OperationCategory::Network,
+                RuleAction::Allow,
+                RuleMatcher::Prefix,
+                "rust async",
+            ),
             Rule::new(OperationCategory::Shell, RuleAction::Block, RuleMatcher::Contains, "rm"),
         ]);
 
         assert_eq!(
-            rules
-                .evaluate(OperationCategory::Network, "https://example.com", None)
-                .map(|r| r.action),
+            rules.evaluate(OperationCategory::Network, "rust async traits", None).map(|r| r.action),
             Some(RuleAction::Allow)
         );
         // A shell subject containing "rm" must NOT match the network rule.
@@ -524,6 +561,92 @@ mod tests {
                 .evaluate(OperationCategory::Shell, "cargo check && Remove-Item file.txt", None)
                 .is_none()
         );
+    }
+
+    /// A prefix of a path, or of a URL, ends where a name does: `allow prefix /home/me/app`
+    /// must not carry `/home/me/apple`, nor `allow prefix https://api.foo.com` the host
+    /// `api.foo.com.evil.tld`.
+    #[test]
+    fn path_and_url_prefixes_stop_at_the_next_name() {
+        let rules = RuleSet::from_rules(vec![
+            Rule::new(
+                OperationCategory::FileEdit,
+                RuleAction::Allow,
+                RuleMatcher::Prefix,
+                "/home/me/app",
+            ),
+            Rule::new(
+                OperationCategory::ReadOnly,
+                RuleAction::Allow,
+                RuleMatcher::Prefix,
+                "C:\\ws\\src",
+            ),
+            Rule::new(
+                OperationCategory::Network,
+                RuleAction::Allow,
+                RuleMatcher::Prefix,
+                "https://api.foo.com",
+            ),
+        ]);
+
+        for (category, subject) in [
+            (OperationCategory::FileEdit, "/home/me/apple/y"),
+            (OperationCategory::FileEdit, "/home/me/app-secrets/x"),
+            (OperationCategory::ReadOnly, "C:\\ws\\src-private\\key"),
+            (OperationCategory::Network, "https://api.foo.com.evil.tld/"),
+            (OperationCategory::Network, "https://api.foo.com:8443/v1"),
+        ] {
+            assert!(
+                rules.evaluate(category, subject, None).is_none(),
+                "{subject} only shares the first letters"
+            );
+        }
+        for (category, subject) in [
+            (OperationCategory::FileEdit, "/home/me/app"),
+            (OperationCategory::FileEdit, "/home/me/app/src/main.rs"),
+            (OperationCategory::ReadOnly, "C:\\ws\\src"),
+            (OperationCategory::ReadOnly, "C:\\ws\\src\\main.rs"),
+            (OperationCategory::Network, "https://api.foo.com"),
+            (OperationCategory::Network, "https://api.foo.com/v1/users?page=2#top"),
+        ] {
+            assert!(
+                rules.evaluate(category, subject, None).is_some(),
+                "{subject} is under the prefix"
+            );
+        }
+    }
+
+    /// A Network subject is most often a search query, not a URL. There a prefix ends at a
+    /// word, as a shell command does.
+    #[test]
+    fn network_prefixes_on_queries_stop_at_the_next_word() {
+        let rules = RuleSet::from_rules(vec![
+            Rule::new(
+                OperationCategory::Network,
+                RuleAction::Block,
+                RuleMatcher::Prefix,
+                "internal",
+            ),
+            Rule::new(
+                OperationCategory::Network,
+                RuleAction::Allow,
+                RuleMatcher::Prefix,
+                "rust async",
+            ),
+        ]);
+
+        for subject in ["internal", "internal salary bands", "rust async traits"] {
+            assert!(
+                rules.evaluate(OperationCategory::Network, subject, None).is_some(),
+                "{subject}"
+            );
+        }
+        for subject in ["internally fine", "rust asynchronous"] {
+            assert!(
+                rules.evaluate(OperationCategory::Network, subject, None).is_none(),
+                "{subject}"
+            );
+        }
     }
 
     /// A remembered prefix Allow must not chain a second command via a SINGLE

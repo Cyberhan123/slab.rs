@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use slab_sandboxing::{
-    IsolationStrength, NetworkPolicy, SandboxDriver, SandboxEnvironment, SandboxError,
-    SandboxIsolation, SandboxPolicy, SandboxedCommand, create_platform_driver,
+    IsolationStrength, SandboxDriver, SandboxEnvironment, SandboxError, SandboxIsolation,
+    SandboxPolicy, SandboxedCommand, create_platform_driver,
 };
 use tempfile::TempDir;
 
@@ -261,21 +261,25 @@ async fn workspace_write_denies_protected_metadata_write() {
 }
 
 #[tokio::test]
-async fn blocked_network_denies_http_command() {
-    let workspace = tempfile::tempdir().expect("temp workspace");
-    let mut env = SandboxEnvironment::new(
-        Some(workspace.path().to_path_buf()),
-        SandboxPolicy::WorkspaceWrite,
-    );
-    env.permissions.network = NetworkPolicy::Blocked;
-    let Some(driver) = smoke_driver(env) else {
+async fn a_url_in_the_command_text_does_not_by_itself_refuse_the_command() {
+    // The guard cannot tell a command that reaches the network from one that quotes an address.
+    // Whether the network is reachable is the operating system's to enforce. The Windows
+    // Job-only path has no network isolation, so a `Blocked` setting stops nothing there — but
+    // neither does it refuse a command for quoting an address.
+    let Some((workspace, driver)) = smoke_workspace(SandboxPolicy::WorkspaceWrite) else {
         return;
     };
 
-    let result =
-        driver.run(shell_command("curl --max-time 1 https://example.com", workspace.path())).await;
+    let output = driver
+        .run(shell_command("echo see https://example.com", workspace.path()))
+        .await
+        .expect("a command that only mentions an address must run");
 
-    assert!(matches!(result, Err(SandboxError::PermissionDenied(_))));
+    assert!(
+        output.stdout_str().contains("https://example.com"),
+        "stdout={:?}",
+        output.stdout_str()
+    );
 }
 
 #[cfg(target_os = "windows")]

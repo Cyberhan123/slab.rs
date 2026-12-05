@@ -8,9 +8,10 @@
 - **收尾复核（第四阶段）:** **最终复核于 `225a9aa7`**（与第二、三阶段是同一提交，其后没有新提交）。11-27 夜至 28 日完成对账与清算: Critical、High 与第三阶段 13 条逐个位置链接复核，其余条目复核主证据；第 5 节的待确认项与交接记忆里的未核实线索逐条定论；按上面的严重度口径统一重排。结果是 **59 条**: 撤销 1 条（POL-04），新增 7 条（SEC-06、HOST-04、PLG-08、PLG-09、RUN-14、RUN-15、RUN-16），上调 4 条（SEC-03、RUN-11 到 Critical，SBX-05、RUN-03 到 High）。面向修复的统一版本见[最终报告](logic-defect-scan-2026-11-27-final-report.md)，本文件保留为证据。
 - **第五阶段:** 2026-11-28 续做于同一提交（仍是 `225a9aa7`），审查前四个阶段"只覆盖一部分"的区域里没读过的部分。做到哪里、新增了多少条见本行后面的更新与第 6 节的"第五阶段的实际覆盖"。目前已写入: 推理运行时与 Agent 服务层的尾巴（新增 5 条: RUN-17、RUN-18、RUN-19、RUN-20、SVC-03）; 页面层（新增 3 条: SEC-07、UI-03、UI-04，另有 5 条并入已有条目）; 数据层与媒体任务、网关与桌面宿主的小尾巴（新增 4 条: SEC-08、SVC-04、SVC-05、DB-03，另有 1 处并入 SEC-01）。**第五阶段到此收尾**: 页面层、数据层都只读完了一部分，媒体后端只做了扫描，没读的逐文件清单同样在第 6 节。
 - **修复·批次 0（2026-11-28）:** 在分支 `fix/logic-defects-batch-0` 上修了批次 0 的 16 条（SEC-03、SEC-05、RUN-11、RUN-12、RUN-08、DB-01、DB-02、SBX-04、PLG-01、PLG-02、PLG-08、PLG-09、HOST-01、MB-01、CFG-01、EVT-01），经 PR #294 合入 `main`（合并提交 `3d5691a3`），各条的提交见条目开头的"修复"一行。这一轮不再只是读代码: 能写回归测试的条目都按"先写一个会失败的测试、再修到通过"来做，其中 HOST-01 没有留下修改前的失败记录; SEC-03 / SEC-05、RUN-11、DB-01 另在真实构建的 `slab-server` 上做了修复前后的对照。仍未能验证的只有 SBX-04 的运行时行为（这台机器是 Windows）。其余 55 条未修复。合入时带进去两样与修复无关的东西: 一是提交 `df9e8522`（提交说明是"Refactor code structure for improved readability and maintainability"，不是逐条修复的提交）里有本文件、最终报告、`docs/development/index.md` 和 `flutter/slab-mobile/pubspec.lock` 的改动，最后那个是 `flutter pub get` 在这台机器上的副产物; 二是合入时 `lint:rust` 是红的（批次 0 新增的测试代码触发 clippy），在之后的收尾提交里修掉，见第 6 节末尾。
-- **修复·批次 1（2026-12-05）:** 在分支 `fix/logic-defects-batch-1` 上修了批次 1 的 8 条（SEC-02、SEC-07、SEC-01、SEC-06、HOST-02、SBX-01、POL-02、SEC-08），逐条的提交见条目开头的"修复"一行; 写到这里时分支还没有推送，也没有开 PR。做法与批次 0 相同: 先写一个会失败的测试、再修到通过，每条修完都对涉及的 crate 跑 `cargo test` 与 clippy; SEC-06 的失败记录只到编译错误（新参数还不存在），没有行为层面的失败记录。全量验证的数字见最终报告 3.3 的"批次 1 的验证结果"。**合入之前需要用户先定两件事:** 打包版桌面应用的来源 `http://tauri.localhost` 不在 SEC-02 来源闸门的名单里（第 5 节第 22 项）; SBX-01 在 FullAccess 基线下即使平台沙盒不可用也照常执行命令（见该条目的"修复"一行）。其余 47 条未修复，下一轮是批次 2。
+- **修复·批次 1（2026-12-05）:** 在分支 `fix/logic-defects-batch-1` 上修了批次 1 的 8 条（SEC-02、SEC-07、SEC-01、SEC-06、HOST-02、SBX-01、POL-02、SEC-08），逐条的提交见条目开头的"修复"一行; 经 PR #295 合入 `main`（合并提交 `21eefc76`）。做法与批次 0 相同: 先写一个会失败的测试、再修到通过，每条修完都对涉及的 crate 跑 `cargo test` 与 clippy; SEC-06 的失败记录只到编译错误（新参数还不存在），没有行为层面的失败记录。全量验证的数字见最终报告 3.3 的"批次 1 的验证结果"。**合入时没有定的两件事**——打包版桌面应用的来源 `http://tauri.localhost` 不在 SEC-02 来源闸门的名单里（第 5 节第 22 项）; SBX-01 在 FullAccess 基线下即使平台沙盒不可用也照常执行命令——都在批次 2 里处理了，见下一行。
+- **修复·批次 2（2026-12-05）:** 在分支 `fix/logic-defects-batch-2` 上修了批次 2 的 7 条（SBX-08、SBX-07、SBX-03、SBX-02、SBX-05、SBX-06、POL-03），另加批次 1 留下的三件尾巴: 提权沙盒的 spawn 标签（第 5 节第 30 项，`f0a93640`）、打包版桌面应用的来源（第 22 项，`014dee53`; 修之前在真实构建的打包版上复现了: 80 秒里 142 次来源拒绝，界面起不来; 修之后重新构建再跑一次，80 秒里 0 次，界面正常）、FullAccess 下用户显式要求的沙盒没有到位时不再退到直通（`f9ec020d`）。macOS 关掉 `sandbox-exec` 的一侧放在最后做（`7ce6c889`）。按用户的决定没有做的: SBX-03 的 bwrap 占位（第 5 节第 33 项）、Windows 提权路径在 FullAccess 下仍然断网（第 37 项）、界面上标注"未启用 OS 隔离"（第 38 项）。这台机器只有 Windows: 提权测试按用户的要求完全没有跑，Linux 与 macOS 的改动只做了类型检查（Linux 的目标本来就装着; macOS 的目标是这一轮为了类型检查用 `rustup target add x86_64-apple-darwin` 加的，可用 `rustup target remove` 撤掉）。全量验证的数字见最终报告 3.3 的"批次 2 的验证结果"。写到这里时分支还没有推送，也没有开 PR。其余 40 条未修复，下一轮是批次 3（模型生命周期状态机）。
 - **收录标准:** 只收录**能在当前代码中指出确切触发条件与错误后果**的逻辑缺陷。风格、命名、缺文档、缺测试、重构建议一律不收。每条给出 `file:line` 证据、核查过的调用方/守卫、以及置信度。
-- **置信度含义:** `CONFIRMED` = 路径上每一行都已读过且结论确定；`PLAUSIBLE` = 有强证据但有一环未证实（会指明是哪一环）。所有结论都来自读代码，**没有一条在运行时复现过**（批次 0 修复的 16 条与批次 1 修复的 8 条除外，哪些在运行时验证过、怎么验证的见各条目开头的"修复"一行）。
+- **置信度含义:** `CONFIRMED` = 路径上每一行都已读过且结论确定；`PLAUSIBLE` = 有强证据但有一环未证实（会指明是哪一环）。所有结论都来自读代码，**没有一条在运行时复现过**（批次 0 修复的 16 条、批次 1 修复的 8 条与批次 2 修复的 7 条除外，哪些在运行时验证过、怎么验证的、哪些没有验证到，见各条目开头的"修复"一行）。
 - **严重度口径:** Critical = 安全边界绕过、数据丢失 / 损坏、核心路径崩溃或挂死；High = 常见路径行为错误且无绕过方式；Medium = 边界情况行为错误或功能降级；Low = 轻微。
 
 ---
@@ -21,7 +22,9 @@
 
 **批次 0 修复（2026-11-28）:** 上面 71 条里的 16 条已修复——Critical 2 条（SEC-03、RUN-11）、High 3 条（SBX-04、PLG-01、PLG-02）、Medium 7 条（SEC-05、RUN-12、RUN-08、DB-01、HOST-01、MB-01、CFG-01）、Low 4 条（DB-02、PLG-08、PLG-09、EVT-01）。其余 55 条未修复: Critical 2 条（SEC-02、SBX-01）、High 9 条、Medium 22 条、Low 22 条。
 
-**批次 1 修复（2026-12-05）:** 上面 71 条里再有 8 条已修复——Critical 2 条（SEC-02、SBX-01）、High 3 条（SEC-01、SEC-07、SEC-08）、Medium 2 条（SEC-06、POL-02）、Low 1 条（HOST-02）。至此已修复 24 条，其余 47 条未修复: Critical 0、High 6、Medium 20、Low 21。批次 1 留了两处等用户定夺: SEC-02 的来源名单里没有打包版桌面应用的来源（第 5 节第 22 项）; SBX-01 在 FullAccess 基线下即使平台沙盒不可用也照常执行命令。
+**批次 1 修复（2026-12-05）:** 上面 71 条里再有 8 条已修复——Critical 2 条（SEC-02、SBX-01）、High 3 条（SEC-01、SEC-07、SEC-08）、Medium 2 条（SEC-06、POL-02）、Low 1 条（HOST-02）。至此已修复 24 条，其余 47 条未修复: Critical 0、High 6、Medium 20、Low 21。批次 1 留的两处（SEC-02 的来源名单里没有打包版桌面应用的来源，第 5 节第 22 项; SBX-01 在 FullAccess 基线下即使平台沙盒不可用也照常执行命令）已在批次 2 处理。
+
+**批次 2 修复（2026-12-05）:** 上面 71 条里再有 7 条已修复——High 3 条（SBX-02、SBX-03、SBX-05）、Medium 3 条（SBX-06、SBX-07、POL-03）、Low 1 条（SBX-08）。其中 SBX-03 的 bwrap 占位、SBX-05 在 Windows 提权路径上的网络，按用户的决定这一轮没有做，写在各条的"修复"一行里。至此已修复 31 条，其余 40 条未修复: High 3、Medium 17、Low 20。
 
 三个阶段各自认定的最需要先处理的事项如下，按发现时的顺序与严重度列出（第 2 条为第二阶段新增，其余沿自第一阶段）；收尾复核后的统一处理顺序见第 7 节与最终报告:
 
@@ -55,13 +58,13 @@
 
 | ID | 严重度 | 标题 | 区域 |
 |---|---|---|---|
-| [SEC-02](#sec-02) | **Critical** | WS 升级不校验 Origin、HTTP 不校验 Host（已修复 `930c9729`；打包版桌面应用的来源待定，见第 5 节第 22 项） | 网关 |
+| [SEC-02](#sec-02) | **Critical** | WS 升级不校验 Origin、HTTP 不校验 Host（已修复 `930c9729`；打包版桌面应用的来源 `014dee53`，见第 5 节第 22 项） | 网关 |
 | [SEC-01](#sec-01) | **High** | 管理令牌鉴权只覆盖 4 个路由组（已修复 `024ac5bb`） | 网关 |
 | [SEC-03](#sec-03) | **Critical** | trace 中间件无上限缓冲请求体与响应体（已修复 `67818956`） | 网关 |
 | [POL-01](#pol-01) | **High** | 工作区级审批规则跨工作区生效，重启后不加载 | 权限引擎 |
 | [FE-01](#fe-01) | **High** | 30 秒统一请求超时与两个长耗时 RPC 冲突 | 前端 / 移动端 |
 | [POL-02](#pol-02) | Medium | "替我审批"的 Shell 自动放行依赖可绕过的黑名单（已修复 `7d3621cb`） | 权限引擎 |
-| [POL-03](#pol-03) | Medium | 非 Shell 类别的前缀规则没有分隔符边界 | 权限引擎 |
+| [POL-03](#pol-03) | Medium | 非 Shell 类别的前缀规则没有分隔符边界（已修复 `d97d0e4d`） | 权限引擎 |
 | [HOST-01](#host-01) | Medium | 插件 RPC 客户端：全局锁跨越整个请求、死连接不重置（已修复 `f2da2112`） | 桌面宿主 |
 | [CFG-01](#cfg-01) | Medium | 密钥占位符按数组下标回填到新条目（已修复 `3e46570d`） | 配置 |
 | [CFG-02](#cfg-02) | Medium | 覆盖层模式下密钥写入项目目录且无 git 忽略规则 | 配置 |
@@ -80,13 +83,13 @@
 | [EVT-01](#evt-01) | Low | 事件中心每线程通道永不回收（已修复 `838c0c0e`） | Agent 基础设施 |
 | [SVC-01](#svc-01) | Low | 汇总：`recent` 恒空、归档线程无法列出、监听线程滞留 | 网关 |
 | [SBX-01](#sbx-01) | **Critical** | 沙盒 fail-closed 闸门实际 fail-open：驱动为 `None` 时回退到 `PassThroughDriver`（已修复 `12ad744b`） | 沙盒内核 |
-| [SBX-02](#sbx-02) | **High** | Windows 默认只有 Job Object + 词法门禁；ReadOnly 拦不住删除 / 移动 / 复制 | 沙盒内核 |
-| [SBX-03](#sbx-03) | **High** | `.git` / `.slab` / `.agents` 只读保护只有 macOS 强制；git hook 可在沙盒外执行 | 沙盒内核 |
+| [SBX-02](#sbx-02) | **High** | Windows 默认只有 Job Object + 词法门禁；ReadOnly 拦不住删除 / 移动 / 复制（已修复 `88527410`） | 沙盒内核 |
+| [SBX-03](#sbx-03) | **High** | `.git` / `.slab` / `.agents` 只读保护只有 macOS 强制；git hook 可在沙盒外执行（已修复 `b92a8aeb` `e746471b` `cfec9221`；bwrap 占位这一轮不做，见条目） | 沙盒内核 |
 | [SBX-04](#sbx-04) | **High** | Landlock 回退把 ReadOnly 当 WorkspaceWrite，只读基线下工作区可写（已修复 `df9e8522`，运行时行为待 Linux 验证） | 沙盒内核 |
-| [SBX-05](#sbx-05) | **High** | 网络写死 Blocked：FullAccess 在 Linux / macOS 仍断网；`http://` 子串误伤 | 沙盒内核 |
-| [SBX-06](#sbx-06) | Medium | Linux 执行器选择只探测 bwrap 是否存在，命名空间不可用时不回退 | 沙盒内核 |
-| [SBX-07](#sbx-07) | Medium | Windows 提权沙盒写授权跨工作区累积且永不回收 | 沙盒内核 |
-| [SBX-08](#sbx-08) | Low | Windows 提权路径把 shell 的 `env` 变成整体替换 | 沙盒内核 |
+| [SBX-05](#sbx-05) | **High** | 网络写死 Blocked：FullAccess 在 Linux / macOS 仍断网；`http://` 子串误伤（已修复 `3a524bd0`；Windows 提权路径仍断网，见条目） | 沙盒内核 |
+| [SBX-06](#sbx-06) | Medium | Linux 执行器选择只探测 bwrap 是否存在，命名空间不可用时不回退（已修复 `a9a00104`，运行时行为待 Linux 验证） | 沙盒内核 |
+| [SBX-07](#sbx-07) | Medium | Windows 提权沙盒写授权跨工作区累积且永不回收（已修复 `19f7411f` `7d39580f`，提权路径未实测） | 沙盒内核 |
+| [SBX-08](#sbx-08) | Low | Windows 提权路径把 shell 的 `env` 变成整体替换（已修复 `bd371b58`，提权路径未实测） | 沙盒内核 |
 | [PLG-01](#plg-01) | **High** | 安装带 `package.json` 的插件即以用户权限执行 `bun install`（已修复 `135b6a69`） | 插件运行时 |
 | [PLG-02](#plg-02) | **High** | JS 插件 `fetch` 的主机白名单与本地 API 禁令可被重定向绕过（已修复 `96d50c28`） | 插件运行时 |
 | [PLG-03](#plg-03) | Medium | Python 沙盒是审计钩子黑名单，漏掉进程执行与文件变更；清单权限不读 | 插件运行时 |
@@ -339,6 +342,8 @@
 
 <a id="pol-03"></a>
 #### POL-03 · 非 Shell 类别的前缀规则没有分隔符边界
+
+- **修复（2026-12-05，`d97d0e4d`）:** 非 Shell 类别的 `Prefix` 不再是裸 `starts_with`（[`rule.rs`](../../../crates/slab-exec-policy/src/rule.rs) 的 `matches`）。路径类类别（`FileEdit`、`ReadOnly`）的前缀后面必须是结尾或路径分隔符（`/` 与 `\` 都算），所以 `/home/me/app` 不再连带放行 `/home/me/apple` 与 `/home/me/app-secrets`。`Network` 类别按模式的形状区分——动手时发现生产里 Network 的 subject 是网页搜索的查询词或 MCP 工具名，不是 URL（`turn_tool_call.rs` 的 `infer_descriptor`、`web_search.rs`），一律要求分隔符会让针对查询词的 Block 规则失效，这一点停下来问过用户: 模式里含 `://` 时后面必须是结尾、`/`、`?` 或 `#`（`https://api.foo.com` 不再连带放行 `https://api.foo.com.evil.tld/`，也不匹配另一个端口），其余模式后面必须是结尾或空白。比修复前收窄的两处: 不像 URL 的 `network` 模式只匹配整条相等或后接空白的 subject（README 里的示例因此改成完整的 origin）; `read_only` 的 subject 不全是路径（工具名、`task_status: <id>`、`<path>:<pattern>`），这类规则要写整条，给工具划范围用 `tool=`。回归测试: `path_and_url_prefixes_stop_at_the_next_name`、`network_prefixes_on_queries_stop_at_the_next_word`（修改前失败: `allow prefix /home/me/app` 匹配了 `/home/me/apple/y`，`block prefix internal` 匹配了 `internally fine`）; 原有的 `category_scoped_evaluation` 把模式从 `https` 改成了查询词。没验证到的: 无——规则只写在 `.rules` 文件里，界面没有管理规则的页面; `slab-exec-policy` 的 README 已同步。
 
 - **严重度:** Medium
 - **置信度:** CONFIRMED
@@ -610,6 +615,8 @@
 <a id="sbx-02"></a>
 #### SBX-02 · Windows 默认配置的"沙盒"只有 Job Object 加词法门禁，而词法门禁在 ReadOnly 下拦不住删除、移动、复制
 
+- **修复（2026-12-05，`88527410`）:** 词法门禁分成两档（[`guard.rs`](../../../crates/slab-sandboxing/src/guard.rs) 的 `validate_command` 与 `validate_command_without_filesystem_isolation`），驱动按"这条路有没有 OS 文件隔离"来选; Windows 驱动在提权沙盒已经就绪时用轻的一档，否则（Job-Only、后台执行）用严的一档，选择写在 `platform/windows.rs` 的 `guard` 里。严的一档: `ReadOnly` 只放行 POL-02 那份只读白名单——白名单连同它依赖的敏感路径判定从 `slab-exec-policy` 挪到了 `slab-sandboxing`（`read_only.rs`），`slab-exec-policy` 原地再导出，"替我审批"的判定不变; `WorkspaceWrite` 另外读常见文件命令的写目标——`cp`、`mv`、`rm`、`rmdir`、`touch`、`tee`、`truncate`、`dd` 的 `of=`、`sed -i`、PowerShell 的 `Copy-Item` / `Move-Item` / `Remove-Item` / `Add-Content` / `Set-Content` / `Clear-Content` / `Out-File`（含位置参数）与 `New-Item`、`Rename-Item`、`Tee-Object`，cmd 的 `copy` / `move` / `del` / `ren` / `rmdir` / `mkdir`——按 `|`、`&`、`;`、换行拆成一条条命令来读，嵌套的 `cmd /c`、`powershell -Command`、`bash -c` 与 `sudo`、`xargs` 这类前缀也拆开，目标先按命令自带的环境与进程环境展开 `$NAME`、`${NAME}`、`%NAME%`、`$env:NAME` 和开头的 `~`，再判断是否在可写根内、是否落在受保护名字下。门禁现在先把 shell 工具加的启动器（`bash -c`、`powershell -Command`、`cmd /C`）拆掉再读模型写的那一行; 代理自己的 `git_status` / `git_diff` 工具走的是 `git -C <工作区绝对路径>`，白名单只接受相对的 `-C`，所以对不带 shell 的固定参数做了一处规范化: `-C` 的目录在工作区之内时，判白名单前把这个冗余选项去掉。代价（取舍 A、B 已定）: 这些路径上 `ReadOnly` 连 `cargo --version` 也会被拒，因为无法证明它不写。已知缺口: 解释器（`node -e`、`python -c`）、构建工具、指向别处工作树的 `git` 不解析（第 5 节第 35 项）。回归测试: `platform/windows.rs` 里三条走真实 Job-Only 驱动的测试（修改前两条失败: 只读基线下 `copy a.txt b.txt` 照常执行、退出码 0; 工作区写下 `copy a.txt ..\b.txt` 写到了工作区外面），`guard.rs` 里五条（只读白名单、文件命令的目标、仍能在工作区内执行的文件命令、变量与 `~` 展开后的位置、固定参数的判定），加上 `read_only.rs` 里随白名单搬过来的四条。改写后的沙盒 e2e（真模型，Job-Only 路径）三个用例全过。没验证到的: 提权路径上的运行时行为（提权测试按要求没有跑）; Linux 与 macOS 没有真机（macOS 关掉 `sandbox-exec` 的一侧见提交 `7ce6c889`）。
+
 - **严重度:** High
 - **置信度:** CONFIRMED
 - **位置:**
@@ -628,6 +635,8 @@
 
 <a id="sbx-03"></a>
 #### SBX-03 · `.git` / `.slab` / `.agents` 的只读保护在四条执行路径上只有 macOS 真正强制; 经由 git hook 可以在沙盒外执行代码
+
+- **修复（2026-12-05，`b92a8aeb`、`e746471b`、`cfec9221`）:** 四条路径里补上了三条，第四条按用户的决定这一轮不动。**宿主自己跑的 git**（`b92a8aeb`）: [`repository.rs`](../../../crates/slab-git/src/repository.rs) 里的 `GitRepository` 区分宿主驱动与代理驱动，工作区页用的那一份在每条命令上带 `-c core.hooksPath=<app_home>/no-hooks` 与 `-c core.fsmonitor=false`，diff 与读文件用 `--no-textconv --no-ext-diff`（LFS 文件的 diff 因此是指针文本，接受）; 动手前用本机的 git 验证过 hooksPath 指向空目录时 pre-commit 与 pre-push 都不运行、并且覆盖仓库自己配置的 `core.hooksPath`，`git show --textconv` 会运行 textconv 驱动而带 `--no-textconv` 时不会，外部 diff 驱动同理; fsmonitor 钩子在本机没有被触发过（只能记下"关掉之后仍然没有"）; `credential.helper`、`url.insteadOf`、`filter` 没有动。**Windows 提权路径**（`e746471b`）: `protected_path_names` 进了 `PrepareContext` 与签名过的 `Provision` 帧，守护进程在授予之后给每个已存在的 `<root>/<name>` 加一条显式的"拒绝包 SID 写入"的 ACE，排在继承来的授予之前，子项按同样的顺序继承; DACL 这一半在不提权的临时目录上用单元测试验证过（授予、撤销、拒绝 ACE 的先后），守护进程里的调用点没有在提权环境下运行过。**词法门禁**（`cfec9221`）: `git init`（为当前目录）与 `git clone … .` 算作对 `.git` 的写，两种基线下都拒绝，同 `mkdir .git`; 修改前失败: 只读与工作区写下 `git init` 都通过了门禁。**bwrap 占位: 这一轮没有做**（用户的决定）——写代码时发现 bwrap 是在挂上可写的工作区根之后才创建挂载点的，给还不存在的受保护名字挂只读占位会在宿主上留下真实的空目录，而"空的 `.git` 占位会不会让 git 把目录当成坏仓库"没有 Linux 主机无法验证; 做法与副作用记在第 5 节第 33 项。Landlock 管不到还不存在的路径，只在 `slab-linux-sandbox` 的 README 里写明。没有做的: "工作区信任"提示（取舍 D 定为不做）。没验证到的: 提权沙盒在真机上的 ACL（提权测试按要求没有跑）、bwrap 与 Landlock 的运行时行为（没有 Linux 主机）。仓库配置 `gpg.program` 加 `commit.gpgsign` 仍能让宿主的 `git commit` 执行一个程序，这一轮没有覆盖（第 5 节第 32 项）。
 
 - **严重度:** High
 - **置信度:** CONFIRMED（四条路径的代码与工作区页调用 git 的方式）；hook 被触发的具体时机取决于用户的 git 操作
@@ -671,6 +680,8 @@
 <a id="sbx-05"></a>
 #### SBX-05 · 网络策略在所有基线下都写死为 Blocked: Linux / macOS 连 FullAccess 也断网且无配置可放行，Windows 默认路径只靠 `http://` 子串检查
 
+- **修复（2026-12-05，`3a524bd0`）:** 网络策略由基线决定——代理启动时构造的 `SandboxPermissions`（[`bootstrap.rs`](../../../crates/slab-app-core/src/infra/agent/bootstrap.rs) 的 `workspace_sandbox_permissions`）在 FullAccess 下是 `NetworkPolicy::Allowed`，其余两种基线是 `Blocked`，不加新设置; 各平台原本就跟着这个值走: bwrap 不再加 `--unshare-net`、seccomp 不装过滤、seatbelt 输出 `(allow network*)`（后者的 profile 另有字符串测试钉住，`7ce6c889`）。词法门禁里对 `http://`、`https://` 的子串检查删掉了，不另加联网程序名单: 命令能不能联网只由操作系统判断，读命令行分不出"连接"与"引用地址"; `Start-Process` 带网址仍然拒绝（那是在打开浏览器）。按路径说实话（三个沙盒 crate 的 README 已写明）: Windows Job-Only 路径没有任何网络隔离，能力快照自报 `network_isolation: None`; macOS 关掉 `sandbox-exec` 时同样没有; **Windows 提权路径在所有基线下仍然断网**——子进程是没有 `internetClient` 能力的 AppContainer，加上守护进程全局安装的 WFP 过滤器，两者都不读请求里的 `network_blocked`，要按策略来得两层一起改，用户的决定是这一批不动（第 5 节第 37 项）。Landlock 回退路径有网络隔离（同一个 seccomp 过滤），批次提示词里"Landlock 路径本来就没有网络隔离"的说法与代码不符。回归测试: `guard.rs` 的 `a_url_in_a_command_is_not_a_network_denial`（修改前失败: `git commit -m fix https://github.com/o/r/issues/1` 被拒）; `tests/smoke.rs` 的 `a_url_in_the_command_text_does_not_by_itself_refuse_the_command`（走真实的 Windows 驱动，修改前同样被拒; 原来的 `blocked_network_denies_http_command` 断言的正是子串检查，已替换）; `bootstrap.rs` 的 `full_access_opens_the_network_and_the_other_baselines_keep_it_closed`（新函数，修改前只到编译失败）。沙盒 e2e 的第三个用例按新行为改写（带网址的 `echo` 要能执行），真模型三个用例全过; 做这一条之前的基线运行里，第三个用例的服务端行为符合旧预期（curl 被拒），但用例本身没有收敛——本地模型在工具失败之后回了一条空消息，而等待条件要求工具之后有非空的最终回复（第 5 节第 39 项）。没验证到的: Linux 与 macOS 上 FullAccess 放行网络之后的运行时行为（没有真机）。
+
 - **严重度:** High（收尾复核时由 Medium 上调: 在 Linux / macOS 上 FullAccess 也断网且没有配置可以放行，是常见路径上的行为错误且无绕过方式；`http://` 子串误伤在所有平台的 ReadOnly / WorkspaceWrite 下都会发生）
 - **置信度:** CONFIRMED（三层代码）；各平台上命令的具体失败形态未实测
 - **位置:** [`guard.rs:146-167`](../../../crates/slab-sandboxing/src/guard.rs#L146-L167)、[`bootstrap.rs:476-484`](../../../crates/slab-app-core/src/infra/agent/bootstrap.rs#L476-L484)、[`crates/slab-sandboxing/src/policy.rs:13-19`](../../../crates/slab-sandboxing/src/policy.rs#L13-L19)、[`bwrap.rs:45-47`](../../../crates/slab-linux-sandbox/src/bwrap.rs#L45-L47)、[`crates/slab-linux-sandbox/src/executor.rs:30-32`](../../../crates/slab-linux-sandbox/src/executor.rs#L30-L32)、[`seccomp.rs:55-69`](../../../crates/slab-linux-sandbox/src/seccomp.rs#L55-L69)、[`macos.rs:182-186`](../../../crates/slab-sandboxing/src/platform/macos.rs#L182-L186)
@@ -684,6 +695,8 @@
 <a id="sbx-06"></a>
 #### SBX-06 · Linux 执行器的选择只探测 bwrap 二进制是否存在: 装了但用户命名空间不可用时每条命令都失败，能力仍上报 Full，也不会退到 Landlock
 
+- **修复（2026-12-05，`a9a00104`）:** 选择执行器时真的跑一次 `bwrap --unshare-user --ro-bind / / -- true`（[`bwrap.rs`](../../../crates/slab-linux-sandbox/src/bwrap.rs) 的 `working_bwrap`，限时 5 秒），失败就当作 `PATH` 上没有 bwrap: Landlock 可用时选 Landlock 回退，否则按 `linux_allow_landlock_fallback` 落到 fail-closed 的降级上报或"不支持"; 能力上报跟着选中的执行器走，不再对一台起不了沙盒的主机报 `Full`。选择仍然只在构造驱动时做一次，不做运行中切换（取舍 H）。探测与选择拆成可以用事实来测的两层（`starts_a_user_namespace`、`select_executor_with`），新增三条单元测试: 探测看的是程序做什么而不是它叫什么（`/bin/true` 过、`/bin/false` 不过、不存在不过）、探测不会一直等、起不了沙盒的 bwrap 被跳过而能起的优先于 Landlock。**这台机器是 Windows，这些测试没有运行过**: 只做了以 `x86_64-unknown-linux-gnu` 为目标的类型检查（库与单元测试一起，并用一个故意写错的副本确认检查确实覆盖到了改动的文件）。新的选择测试在修改前的代码上不存在（只到编译失败）。没验证到的: 探测在真实受阻环境（`kernel.unprivileged_userns_clone=0`、AppArmor 限制、容器）里的表现，以及构造驱动时多出来的这一次 bwrap 启动的耗时。顺带发现、没有改: `linux_allow_landlock_fallback` 并不控制是否退到 Landlock（只要 Landlock 可用就会选它），README 里"gated by"的说法与代码不符（第 5 节第 36 项）。
+
 - **严重度:** Medium
 - **置信度:** CONFIRMED（选择与上报逻辑）；bwrap 在下述环境的失败形态为 PLAUSIBLE（OS 行为，未实测）
 - **位置:** [`executor.rs:36-70`](../../../crates/slab-linux-sandbox/src/executor.rs#L36-L70)（`select_executor`）、[`bwrap.rs:10-26`](../../../crates/slab-linux-sandbox/src/bwrap.rs#L10-L26)（`find_bwrap`）、[`platform/linux.rs:31-48`](../../../crates/slab-sandboxing/src/platform/linux.rs#L31-L48)（只在构造驱动时选择一次）
@@ -693,6 +706,8 @@
 
 <a id="sbx-07"></a>
 #### SBX-07 · Windows 提权沙盒: 写授权按包 SID 发给每个打开过的工作区且永不回收
+
+- **修复（2026-12-05，`19f7411f`、`7d39580f`）:** **跨工作区累积**（`19f7411f`）: 包 SID 不变（取舍 I）; marker 文件记下这一次授权了哪些根，每次 `Provision` 先把上一次记下的、这次不再授权的根上的授予收回（[`acl.rs`](../../../crates/slab-windows-sandbox/src/acl.rs) 的 `revoke_appcontainer_write`，与授予对称: 用 `SetEntriesInAclW` 的 `REVOKE_ACCESS` 移除那条可继承的 ACE，子树上的继承随之消失; 根已经不存在时不做任何事），再授予新的; marker 读不出来时记一条警告后继续。动手前在不提权的临时目录上核对过 DACL 的行为: 授予是一条显式的可继承 ACE，撤销会传播到子树，显式的拒绝 ACE 排在继承来的授予之前。**临时目录两层不一致**（`7d39580f`）: 提权沙盒有了自己的临时目录 `<app_home>/sandbox-temp`（`slab-utils` 的 `sandbox_temp_dir`），`slab-sandboxing` 把它加进提权驱动的可写根，所以 `Provision` 收到的列表与词法门禁用的是同一份; 子进程的 `TEMP`、`TMP` 指向它，用户自己的 `%TEMP%` 不对 AppContainer 打开（用户的取舍: 专用临时目录）。第 3 点（`deny_write_low_sid` 对 AppContainer 子进程不起作用）随 SBX-03 的 `e746471b` 处理。回归测试: `provisioning_another_workspace_takes_the_grant_off_the_previous_one`、`provisioning_denies_the_protected_directories_of_the_granted_roots`、`a_protected_directory_is_denied_to_the_package_ahead_of_the_grant`（都在真实的临时目录上），`platform/windows.rs` 的 `the_elevated_driver_treats_the_sandbox_temp_dir_as_writable`、`an_elevated_child_gets_the_sandbox_temp_dir_as_its_temp`。修改前的失败记录只到编译失败（新函数）。没做的: 清理界面（取舍 I）。没验证到的: 提权环境下的真实行为——`tests/os_isolation.rs` 按用户的要求完全没有跑。残留记在第 5 节第 34 项: 旧工作区受保护目录上显式的拒绝 ACE 与 Low 完整性标签不收回，早于 marker 记录的那些授予也不收回。
 
 - **严重度:** Medium（需显式开启 `windows_setup_required`）
 - **置信度:** CONFIRMED（第 1、3 点）；第 2 点为 PLAUSIBLE（AppContainer 对 `%TEMP%` 的实际行为未实测）
@@ -706,6 +721,8 @@
 
 <a id="sbx-08"></a>
 #### SBX-08 · Windows 提权路径把 shell 工具的 `env` 从"追加覆盖"变成"整体替换"
+
+- **修复（2026-12-05，`bd371b58`）:** 守护进程用自己的环境块加上请求里的 `env` 来构造子进程的环境（[`daemon.rs`](../../../crates/slab-windows-sandbox/src/daemon.rs) 的 `merge_env_block`）: 请求里的变量按不区分大小写覆盖同名变量，其余继承，与非提权路径的"追加覆盖"一致; 两个只差大小写的覆盖项算作同一个变量，字典序在前的拼写胜出; 结果按变量名排序后写成 `NAME=value\0` 的环境块。回归测试: `unicode_env_keeps_the_variables_the_command_did_not_set`（修改前失败: 带一个变量的请求在旧代码上丢掉了其余全部变量），以及合并后的环境保留未设置的变量、覆盖不区分大小写、请求为空时与原语义一致。没验证到的: 提权环境下的真实运行（提权测试没有跑）。另外，子进程的 `TEMP`、`TMP` 现在由 `slab-sandboxing` 显式传成沙盒自己的临时目录（见 SBX-07）。
 
 - **严重度:** Low
 - **置信度:** CONFIRMED
@@ -1472,7 +1489,7 @@ UI-01 来自第二阶段。第三阶段在这一块读了 `packages/slab-core/sr
 
 ## 5. 待确认项
 
-以下几处读到了可疑代码，但有一环没有核实到底，未计入正式发现。编号 1–4 来自第一阶段，5–9 来自第二阶段，10–15 来自第三阶段，16–19 来自第五阶段（2026-11-28，列在本节末的"收尾复核的定论"之后），20–21 来自批次 0 的修复（2026-11-28），22–30 来自批次 1 的修复（2026-12-05），两组都列在最后; 第 22 项同时是需要用户在合入前定夺的事。**每一条的最终去向见本节末的"收尾复核的定论"**，仍然待确认的几条在那里补了验证步骤：
+以下几处读到了可疑代码，但有一环没有核实到底，未计入正式发现。编号 1–4 来自第一阶段，5–9 来自第二阶段，10–15 来自第三阶段，16–19 来自第五阶段（2026-11-28，列在本节末的"收尾复核的定论"之后），20–21 来自批次 0 的修复（2026-11-28），22–30 来自批次 1 的修复（2026-12-05），31–39 来自批次 2 的修复（2026-12-05），三组都列在最后; 第 22 项原本同时是需要用户在合入前定夺的事，已随批次 2 的 `014dee53` 处理。**每一条的最终去向见本节末的"收尾复核的定论"**，仍然待确认的几条在那里补了验证步骤：
 
 1. **审批表只按 `call_id` 建键**（[`event_hub.rs:390-406`](../../../crates/slab-app-core/src/infra/agent/event_hub.rs#L390-L406)、[`event_hub.rs:643-645`](../../../crates/slab-app-core/src/infra/agent/event_hub.rs#L643-L645)）。这是进程级 Map；若两个并发线程（并行子代理）产生相同的工具调用 id，后注册的会覆盖先注册的，前者的审批横幅永远得不到决定。未核实: 本地模型解析出的工具调用 id 是否保证全局唯一。
 2. **`finalize_unresolved_tool_calls` 的"已应答"集合取自全部历史**（[`turn.rs:784-790`](../../../crates/slab-agent/src/turn.rs#L784-L790)）。若调用 id 跨轮重复，尾部未应答的调用会被误判为已应答，留下悬空的 `tool_calls`。依赖与上一条相同的未核实前提。
@@ -1567,7 +1584,7 @@ UI-01 来自第二阶段。第三阶段在这一块读了 `packages/slab-core/sr
 
 **批次 1 修复过程中新增的待确认项（2026-12-05）:**
 
-22. **打包版桌面应用的来源不在来源闸门的名单里，也不在 CORS 的默认名单里（需要用户定）。** 事实: Tauri 2.12.1 给打包版 WebView 的来源是 `tauri://localhost`，在 Windows 与 Android 上是 wry 的替代写法 `http://tauri.localhost`（`useHttpsScheme` 时是 `https`）——tauri 源码 `src/manager/mod.rs:335` 的 `tauri_protocol_url`，与应用标识符无关。而 [`desktop_api.rs:6-11`](../../../crates/slab-types/src/desktop_api.rs#L6-L11) 的 `DESKTOP_DEV_ALLOWED_ORIGINS` 列的是开发地址和 `cn.cyberhan.slab.localhost`、`cn.cyberhan.slab://localhost` 两个写法，三个 Tauri 来源一个都不在。后果（由代码确定）: SEC-02 的闸门对打包版界面发出的每个带 `Origin` 的请求都答 403，WebSocket 也在内——修改之前 WebSocket 不受 CORS 约束所以连得上。HTTP 的 CORS 默认名单同样没有这个来源，打包版的 HTTP 以前是怎么通过的没有核实。**没有在打包版上实测**（开发模式 `tauri dev` 的来源是 `http://localhost:1420`，在名单里，所以开发与 e2e 都不受影响）。临时办法: 在 `server.cors.allowed_origins` 里加上 `http://tauri.localhost`，闸门与 CORS 都读这一项。建议把三个 Tauri 来源加进内置名单——同一份名单还是 CORS 默认值与插件 CSP `frame-ancestors`（[`plugin/assets.rs:149`](../../../crates/slab-app-core/src/domain/services/plugin/assets.rs#L149)）的来源，所以需要用户定。验证: `bun run build:desktop:debug` 之后运行生成的 exe，看服务端日志里有没有 "refused a request that did not come from a Slab app"。
+22. **打包版桌面应用的来源不在来源闸门的名单里，也不在 CORS 的默认名单里（需要用户定）。** 事实: Tauri 2.12.1 给打包版 WebView 的来源是 `tauri://localhost`，在 Windows 与 Android 上是 wry 的替代写法 `http://tauri.localhost`（`useHttpsScheme` 时是 `https`）——tauri 源码 `src/manager/mod.rs:335` 的 `tauri_protocol_url`，与应用标识符无关。而 [`desktop_api.rs:6-11`](../../../crates/slab-types/src/desktop_api.rs#L6-L11) 的 `DESKTOP_DEV_ALLOWED_ORIGINS` 列的是开发地址和 `cn.cyberhan.slab.localhost`、`cn.cyberhan.slab://localhost` 两个写法，三个 Tauri 来源一个都不在。后果（由代码确定）: SEC-02 的闸门对打包版界面发出的每个带 `Origin` 的请求都答 403，WebSocket 也在内——修改之前 WebSocket 不受 CORS 约束所以连得上。HTTP 的 CORS 默认名单同样没有这个来源，打包版的 HTTP 以前是怎么通过的没有核实。**没有在打包版上实测**（开发模式 `tauri dev` 的来源是 `http://localhost:1420`，在名单里，所以开发与 e2e 都不受影响）。临时办法: 在 `server.cors.allowed_origins` 里加上 `http://tauri.localhost`，闸门与 CORS 都读这一项。建议把三个 Tauri 来源加进内置名单——同一份名单还是 CORS 默认值与插件 CSP `frame-ancestors`（[`plugin/assets.rs:149`](../../../crates/slab-app-core/src/domain/services/plugin/assets.rs#L149)）的来源，所以需要用户定。验证: `bun run build:desktop:debug` 之后运行生成的 exe，看服务端日志里有没有 "refused a request that did not come from a Slab app"。**已处理（2026-12-05，`014dee53`）:** 三个 Tauri 来源加进了内置名单，两个不成立的写法删掉，[SEC-02](#sec-02) 的闸门、CORS 默认名单与插件 CSP 的 `frame-ancestors` 一并跟上。修之前按上面的验证办法在真实构建的打包版上复现了: 80 秒里 142 次来源拒绝，全部是 `http://tauri.localhost`，界面因此起不来。修之后在全部改动提交之后（`7ce6c889`）重新构建（`bun run build:desktop:debug`，6 分 26 秒）再运行 80 秒: 来源拒绝 0 次; 服务端日志的增量里 22 个请求都是 200（`/health`、设置、模型、会话、工作区、插件、界面状态的读写与预检），两个 WebSocket（`/v1/agents/harness`、`/v1/plugins/events`）都升级成功（101），界面的读写正常到达服务端。
 23. **`<img>` 与 `<video>` 的地址带不了令牌。** SEC-07 之后 REST、WebSocket 与 SSE 都能出示令牌，但 `resolveMediaUrl` 拼出的媒体地址由浏览器直接加载，没有 `Authorization` 头。配置令牌之后 `/v1` 下的图片与视频预览会得到 401。只看了代码，没有在浏览器里试。建议: 媒体路由改用短时有效的签名查询参数，或者由桌面宿主经自己的资源协议转发。
 24. **插件 WebView 直连 API 的调用在配置令牌后得到 401。** `slab-plugin-sdk` 自己创建 API 客户端，不经过 `@slab/api` 保存的本地令牌。按代码推断，没有实测。
 25. **`/v1/audio/transcriptions` 仍接受服务端的本地 `path`。** 桌面宿主把麦克风的音频暂存到临时目录后把路径传给接口，服务端按路径读文件; 能调这个接口的调用方就可以让服务端读一段本机音频交给模型。SEC-01 之后它在令牌闸门后面，没配令牌时仍然敞开。建议限定到宿主用的那个暂存目录。只看了代码。
@@ -1575,7 +1592,19 @@ UI-01 来自第二阶段。第三阶段在这一块读了 `packages/slab-core/sr
 27. **`SLAB_CORS_ORIGINS` 只在 `settings.json` 不存在时才播种。** [`provider.rs:409-437`](../../../crates/slab-config/src/provider.rs#L409-L437) 的 `seed_settings_document_from_env_source_if_missing` 在文件已存在时直接返回，环境变量静默无效，没有任何提示。e2e 基座因此空转了很久（见 [SEC-02](#sec-02) 的"修复"一行）; 用户在已有设置文件的情况下设置这个变量也会得到同样的结果。其他 `SLAB_*` 播种变量是同一个机制，没有逐个核对用法说明。
 28. **Swagger UI 的 "Try it out" 会被来源闸门拒绝。** `/swagger-ui` 由服务端自己提供，页面的来源是 API 的地址（例如 `http://127.0.0.1:3000`），不在闸门的名单里; 浏览器对同源的写请求与预检都会带 `Origin`，所以这些请求得到 403。按代码推断，没有在浏览器里试。可以在闸门里把 API 自己的来源加进名单，或者接受这个结果（`/swagger-ui` 与 `/api-docs` 不在 `/v1` 下，本来就不在令牌闸门后面）。
 29. **OpenAPI 文档没有为各条路由声明 401。** SEC-01 之后整棵 `/v1` 树都在令牌闸门后面，文档里的响应定义没有跟上; 本轮没有改 utoipa 注解，所以没有跑 `bun run gen:api`。
-30. **Windows 提权沙盒的 spawn 标签并非与映射迭代顺序无关。** [`pipe.rs:83-93`](../../../crates/slab-windows-sandbox/src/pipe.rs#L83-L93) 的 `canonical_bytes` 把请求经 `serde_json::to_value` 再序列化，当作"规范形式"; 这只有在 `serde_json` 没有启用 `preserve_order` 时才成立，而 workspace 里的 `schemars` 启用了它（`cargo tree -e features -i serde_json`），特性在整个 workspace 的构建里统一。`SpawnRequest.env` 是 `HashMap`，所以标签随迭代顺序变化。现有的测试 [`pipe.rs:396-422`](../../../crates/slab-windows-sandbox/src/pipe.rs#L396-L422) 因此取决于构建方式: 整个 workspace 一起构建时 8 次里失败 4 次，只构建这个 crate 时 6 次全过。本轮收尾时 `bun run test:rust:cargo` 就是这样失败了一次（`cargo test --workspace` 遇到第一个失败的二进制即停）。与批次 1 的改动无关（这个 crate 没有动过，基线上那次通过只是运气）。**未核实:** 生产路径上守护进程是否用重新反序列化后的请求重算标签——如果是，提权沙盒（`windows_setup_required`）对带两个以上环境变量的命令会校验失败。方向是 fail-closed，不会放行未授权的命令。建议归到批次 2（[SBX-07](#sbx-07) 一带）: 规范序列化改成按键排序，不依赖特性开关。
+30. **Windows 提权沙盒的 spawn 标签并非与映射迭代顺序无关。** [`pipe.rs:83-93`](../../../crates/slab-windows-sandbox/src/pipe.rs#L83-L93) 的 `canonical_bytes` 把请求经 `serde_json::to_value` 再序列化，当作"规范形式"; 这只有在 `serde_json` 没有启用 `preserve_order` 时才成立，而 workspace 里的 `schemars` 启用了它（`cargo tree -e features -i serde_json`），特性在整个 workspace 的构建里统一。`SpawnRequest.env` 是 `HashMap`，所以标签随迭代顺序变化。现有的测试 [`pipe.rs:396-422`](../../../crates/slab-windows-sandbox/src/pipe.rs#L396-L422) 因此取决于构建方式: 整个 workspace 一起构建时 8 次里失败 4 次，只构建这个 crate 时 6 次全过。本轮收尾时 `bun run test:rust:cargo` 就是这样失败了一次（`cargo test --workspace` 遇到第一个失败的二进制即停）。与批次 1 的改动无关（这个 crate 没有动过，基线上那次通过只是运气）。**未核实:** 生产路径上守护进程是否用重新反序列化后的请求重算标签——如果是，提权沙盒（`windows_setup_required`）对带两个以上环境变量的命令会校验失败。方向是 fail-closed，不会放行未授权的命令。建议归到批次 2（[SBX-07](#sbx-07) 一带）: 规范序列化改成按键排序，不依赖特性开关。**已处理（2026-12-05，`f0a93640`）:** 规范形式改成递归按键排序，不再依赖特性开关。当时"未核实"的那一环由代码确认: 守护进程确实用重新反序列化之后的请求重算标签，所以开着 `windows_setup_required` 时带两个以上环境变量的命令会被校验拒绝; 这没有运行过（提权路径完全没有跑）。回归测试的红跑是在开了 `preserve_order` 的构建上做的，期望值是手写的规范 JSON。
+
+**批次 2 修复过程中新增的待确认项（2026-12-05）:**
+
+31. **工作区页在没有远端的仓库里提交之后自动 `git push` 报错。** 事实: `GitCommitOptions::workspace_default()` 是"自动暂存 + 干净提交后自动 push"（[`types.rs:134-136`](../../../crates/slab-git/src/types.rs#L134-L136)），而 `should_push_after_commit`（[`repository.rs:667-669`](../../../crates/slab-git/src/repository.rs#L667-L669)）只看"可用、是仓库、没有待处理的条目"，不看有没有配置远端与上游。后果（这一轮写 SBX-03 的测试时实际遇到）: 没有远端的仓库里提交本身成功了，随后的 `git push` 报 "fatal: No configured push destination"，这次提交被包成失败返回，而提交其实已经做了。没有改（测试改用 `push_after_clean_commit: false` 绕开）。建议: 没有远端、或当前分支没有上游时不 push，提交照常返回成功。验证: 在一个 `git init` 出来、没有 `remote` 的临时仓库上调用 `commit`。
+32. **仓库配置 `gpg.program` 加 `commit.gpgsign` 能让宿主自己的 `git commit` 执行一个程序。** SBX-03 的修复（`b92a8aeb`）处理了 hook、fsmonitor、textconv 与外部 diff 驱动; `gpg.program`、签名格式为 ssh 时的 `ssh.program` 这几类同样从被打开仓库的 `.git/config` 读出来执行，没有覆盖（取舍 D 里 `credential.helper` 明确不动，这一条是写测试时想到的）。后果: 仓库可以用 `commit.gpgsign=true` 加 `gpg.program=<路径>` 让工作区页的"提交"在沙盒外运行一个程序。只读了代码，没有构造过。建议: 宿主驱动的提交再带 `-c commit.gpgsign=false`，并核对 `tag.gpgsign` 与 `push.gpgSign`。验证: 在临时仓库里配置这两项、把 `gpg.program` 指向一个会留下标记的脚本，然后经工作区页的服务提交。
+33. **bwrap 给还不存在的受保护名字挂只读占位: 做法与副作用（这一轮按用户的决定没有做）。** 事实: `bind_protected_children` 只在目录已存在时挂只读（[`bwrap.rs`](../../../crates/slab-linux-sandbox/src/bwrap.rs)）。写占位的代码时发现: `build_bwrap_args` 先 `--bind <工作区根> <工作区根>`（可写），而 bwrap 是执行到各个挂载选项时才创建挂载点的，所以之后再对 `<根>/.slab` 挂一个只读的空目录，会在宿主上留下一个真实的空 `.slab`（`.agents` 同理）——副作用落在用户的工作区里。取舍 F 要求先确认的另一件事——空的 `.git` 占位会不会让 git 把目录当成坏仓库——没有 Linux 主机无法验证。现状: 创建这些名字的命令（`git init`、`mkdir .git`）在所有路径上由词法门禁拒绝（`cfec9221`），其余创建方式仍不受限（第 35 项）。留给有 Linux 主机的时候: 先确认上面两件事，再决定给不给 `.slab`、`.agents` 挂占位。
+34. **提权沙盒收回授予之后的残留。** `19f7411f` 让每次 `Provision` 先收回上一次记在 marker 里的根上的包 SID 授予。不收回的还有三样（都是读代码确认的，没有在提权环境下运行过）: ① `e746471b` 给旧工作区的受保护目录加的显式"拒绝包 SID 写入"ACE，它留在那些目录上，关掉功能之后也不消失（无害，但属于对用户目录的永久改动）; ② 工作区根上的 Low 完整性标签; ③ 这套记录建立之前（批次 2 之前）发出的授予——marker 里没有记录，所以不会被收回。取舍 I 定了"不做清理界面"。建议: 至少在文档里写明，或在关掉功能时提供一次性的清理。验证（需要管理员终端）: 开两个工作区、各 Provision 一次，然后用 `icacls` 看第一个工作区的根与 `.git` 上残留了什么。
+35. **词法门禁不解析的写法，在 Job-Only 与关掉 `sandbox-exec` 的 macOS 上仍能写到工作区之外。** SBX-02 的修复（`88527410`）让 `WorkspaceWrite` 读常见文件命令的写目标，取舍 B 把解释器类记为已知缺口。读代码可以确定、没有逐个运行过的还有: `node -e`、`python -c`、`perl -e` 这类解释器; `find . -delete`、`find … -exec rm`、`-execdir`; `tar -x -C <目录>`、`7z x -o<目录>` 这类自己指定输出目录的解包工具; 指向别处的 `git --git-dir=<别处>` / `--work-tree=<别处>` / `-C <别的仓库>` 的写操作; PowerShell 的 `[IO.File]::WriteAllText(…)`、`Export-Csv`、`Set-ItemProperty`、`Invoke-Expression`; 在子 shell 里才赋值的环境变量（`X=../x cmd`）。只读基线不受影响（白名单之外一律拒绝）。这是词法门禁作为唯一屏障时的上限，根本的解法是默认启用 AppContainer 路径（SBX-02 的长期方向）。建议: 至少把 `find` 的 `-delete` / `-exec` 与 `[IO.File]`、`Export-`、`Set-ItemProperty` 补进解析，并在界面上标注"未启用 OS 隔离"（第 38 项）。
+36. **`linux_allow_landlock_fallback` 并不控制是否退到 Landlock。** [`executor.rs`](../../../crates/slab-linux-sandbox/src/executor.rs) 的 `select_executor_with`: 只要 bwrap 不可用而内核的 Landlock ABI 存在，就选 Landlock 回退，不看这个开关; 开关只在 bwrap 与 Landlock 都不可用时决定报"降级（要求设置）"还是"不支持"。`slab-linux-sandbox` 的 README 写的是"filesystem fallback only when `bwrap` is unavailable, gated by `linux_allow_landlock_fallback`"。以代码为准时，关掉开关的用户仍然得到 Landlock 沙盒，而它的隔离比 bwrap 弱（受保护目录保护不了，见 SBX-03）。只读了代码，没有改（不在这一批的范围里）。建议: 让开关真的控制回退，或者改 README 与设置项的说明。验证（需要 Linux）: 开关为 `false`、`PATH` 上没有 bwrap 时构造驱动，看 `setup_kind` 是不是 `BwrapLandlock`。
+37. **Windows 提权路径在所有基线下断网，FullAccess 也在内（这一批按用户的决定没有动）。** 事实: 提权沙盒的网络由两层控制——子进程是没有 `internetClient` 能力的 AppContainer，加上守护进程全局安装、按包 SID 过滤的 WFP 过滤器（[`wfp.rs`](../../../crates/slab-windows-sandbox/src/wfp.rs)）; `SpawnRequest.network_blocked` 与 `PrepareContext.network_blocked` 一路传到守护进程，但守护进程不读。SBX-05 让 FullAccess 放行网络之后，其余路径跟着放行，只有这一条仍然离线（它的能力快照照实上报"网络由 OS 强制"）。用户的决定: 这一批不动，文档写明（`slab-windows-sandbox` 与 `slab-sandboxing` 的 README 已写）。要做的时候两层必须一起改: 按 `network_blocked` 决定装不装 WFP 过滤器，并给放行网络的子进程加上 `internetClient` 能力。验证（需要管理员终端）: FullAccess 加 `windows_setup_required`，在沙盒里 `curl` 一个地址。
+38. **界面与审批卡片不标注"未启用 OS 隔离"（取舍 J: 这一批不做）。** 事实: Windows 默认配置（Job-Only）与 macOS 关掉 `sandbox-exec` 时，命令只受词法门禁约束; 审计时全仓库没有代码读 `filesystem_isolation` / `network_isolation` 来提示用户，设置页也没有沙盒状态的文案（这一轮没有再核对界面）。SBX-02 的修复让词法门禁在这两条路径上严格了很多，但"这里没有 OS 隔离"仍然只有 README 在说。建议: 在审批卡片与设置页按能力快照显示一行状态。
+39. **沙盒 e2e 的等待条件在模型回空消息时等到超时。** 事实: `waitForToolExecution`（[`assistant-ui.ts`](../../../packages/slab-desktop/tests/e2e/support/assistant-ui.ts)）要求工具调用之后有一条非空的最终助手消息、线程状态为 `completed` 才返回。这一轮做基线时，第三个用例（curl 被门禁拒绝）的服务端行为符合预期，但本地模型（Qwen3.5-9B）在工具失败之后回了一条内容为空的消息，用例于是一直轮询; 这次运行在第三个用例的工具执行之后约 8 分钟被我停掉，证据是服务端日志与会话快照。第三个用例已按新行为改写成工具执行成功的命令（`3a524bd0`），改写后三个用例都过，所以眼下不再触发; 别的"工具失败之后"的用例仍可能遇到。没有核实: 模型回空消息是偶发，还是与工具失败的提示有关。建议: 工具调用之后只有空消息时由测试侧再发一句追问，或把"工具已执行"单独作为返回条件。
 
 修复批次 0 时顺带发现、已在对应条目里一并修掉的（不另编号）:
 

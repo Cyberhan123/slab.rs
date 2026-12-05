@@ -27,14 +27,25 @@ static GIT_INTERNAL_PATH: Lazy<Regex> =
 pub struct GitRepository {
     root: PathBuf,
     driver: Option<Arc<dyn SandboxDriver>>,
+    /// Whether this is the host's own use of git (see [`GitRepository::new`]). The host never
+    /// runs what the repository's own configuration asks for; the agent-driven path is left as
+    /// it is, because there a sandbox is in charge of what runs.
+    host_driven: bool,
 }
 
 impl GitRepository {
     /// A repository for the host's own use — the git actions of the workspace
     /// page, run on the user's behalf. They always ran as the server process,
     /// so they take the pass-through driver outright.
+    ///
+    /// The repository's configuration is data the agent may have written (it is
+    /// writable whenever `.git` is), so it is not obeyed where it would run a
+    /// program: hooks are looked up in a directory that is never populated and
+    /// the built-in fsmonitor is off on every call, and diffs and blob reads do
+    /// not use textconv or external diff drivers. Credential helpers, URL
+    /// rewrites and clean/smudge filters keep working.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into(), driver: Some(Arc::new(PassThroughDriver)) }
+        Self { root: root.into(), driver: Some(Arc::new(PassThroughDriver)), host_driven: true }
     }
 
     /// Construct for the agent-driven path, which runs through the sandbox
@@ -45,7 +56,7 @@ impl GitRepository {
         root: impl Into<PathBuf>,
         driver: Option<Arc<dyn SandboxDriver>>,
     ) -> Self {
-        Self { root: root.into(), driver }
+        Self { root: root.into(), driver, host_driven: false }
     }
 
     pub fn metadata(&self) -> Result<Option<GitRepositoryMetadata>, GitError> {
@@ -79,20 +90,24 @@ impl GitRepository {
     }
 
     pub async fn status(&self) -> Result<GitStatus, GitError> {
-        let porcelain =
-            match git_output(self.driver.as_ref(), &self.root, &["status", "--porcelain=v1", "-b"])
-                .await
-            {
-                Ok(output) => output,
-                Err(error) if error.kind() == ErrorKind::NotFound => {
-                    return Ok(GitStatus {
-                        available: false,
-                        message: Some("Git is not available on PATH.".to_string()),
-                        ..GitStatus::default()
-                    });
-                }
-                Err(error) => return Err(GitError::Io(error)),
-            };
+        let porcelain = match git_output(
+            self.host_driven,
+            self.driver.as_ref(),
+            &self.root,
+            &["status", "--porcelain=v1", "-b"],
+        )
+        .await
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(GitStatus {
+                    available: false,
+                    message: Some("Git is not available on PATH.".to_string()),
+                    ..GitStatus::default()
+                });
+            }
+            Err(error) => return Err(GitError::Io(error)),
+        };
 
         if !porcelain.success() {
             let message = output_message(&porcelain);
@@ -109,7 +124,7 @@ impl GitRepository {
 
         let mut metadata = self.metadata()?;
         if metadata.is_none() {
-            metadata = metadata_from_git(self.driver.as_ref(), &self.root).await;
+            metadata = metadata_from_git(self.host_driven, self.driver.as_ref(), &self.root).await;
         }
         if let Err(error) = validate_status_with_gix(&self.root) {
             debug!(%error, "gix status read failed; using git porcelain status");
@@ -125,14 +140,20 @@ impl GitRepository {
 
     pub async fn stage(&self, path: &str) -> Result<GitOperationResult, GitError> {
         let relative_path = validate_relative_path(path)?;
-        run_git_operation(self.driver.as_ref(), &self.root, &["add", "--", relative_path.as_str()])
-            .await?;
+        run_git_operation(
+            self.host_driven,
+            self.driver.as_ref(),
+            &self.root,
+            &["add", "--", relative_path.as_str()],
+        )
+        .await?;
         Ok(GitOperationResult { status: self.status().await? })
     }
 
     pub async fn unstage(&self, path: &str) -> Result<GitOperationResult, GitError> {
         let relative_path = validate_relative_path(path)?;
         run_git_operation(
+            self.host_driven,
             self.driver.as_ref(),
             &self.root,
             &["restore", "--staged", "--", relative_path.as_str()],
@@ -146,6 +167,7 @@ impl GitRepository {
         // `restore` revives a deleted file from the index; if that fails (e.g.
         // untracked file with no index entry), fall back to `clean -fd`.
         if run_git_operation(
+            self.host_driven,
             self.driver.as_ref(),
             &self.root,
             &["restore", "--staged", "--worktree", "--", relative_path.as_str()],
@@ -154,6 +176,7 @@ impl GitRepository {
         .is_err()
         {
             run_git_operation(
+                self.host_driven,
                 self.driver.as_ref(),
                 &self.root,
                 &["clean", "-fd", "--", relative_path.as_str()],
@@ -166,13 +189,18 @@ impl GitRepository {
     pub async fn diff(&self, path: Option<&str>, staged: bool) -> Result<GitDiff, GitError> {
         let relative_path = path.map(validate_relative_path).transpose()?;
         let mut args = vec!["diff"];
+        if self.host_driven {
+            // The stored bytes, not what a textconv or external driver of the repository makes of
+            // them (a Git LFS pointer reads as pointer text).
+            args.extend(["--no-textconv", "--no-ext-diff"]);
+        }
         if staged {
             args.push("--cached");
         }
         if let Some(path) = relative_path.as_deref() {
             args.extend(["--", path]);
         }
-        let output = git_output(self.driver.as_ref(), &self.root, &args).await?;
+        let output = git_output(self.host_driven, self.driver.as_ref(), &self.root, &args).await?;
         if !output.success() {
             return Err(GitError::CommandFailed(output_message(&output)));
         }
@@ -181,7 +209,8 @@ impl GitRepository {
         if diff.trim().is_empty()
             && !staged
             && let Some(path) = relative_path.as_deref()
-            && is_untracked_git_path(self.driver.as_ref(), &self.root, path).await?
+            && is_untracked_git_path(self.host_driven, self.driver.as_ref(), &self.root, path)
+                .await?
         {
             diff = untracked_path_diff(&self.root, path)?;
         }
@@ -193,7 +222,8 @@ impl GitRepository {
         let diff = self.diff(Some(path), staged).await?;
         let path = diff.path.unwrap_or_default();
         let (original_content, modified_content) =
-            path_diff_contents(self.driver.as_ref(), &self.root, &path, staged).await?;
+            path_diff_contents(self.host_driven, self.driver.as_ref(), &self.root, &path, staged)
+                .await?;
         Ok(GitPathDiff {
             path,
             staged: diff.staged,
@@ -215,13 +245,26 @@ impl GitRepository {
 
         let status = self.status().await?;
         if options.auto_stage_when_index_empty && should_stage_all_before_commit(&status) {
-            run_git_operation(self.driver.as_ref(), &self.root, &["add", "--all"]).await?;
+            run_git_operation(
+                self.host_driven,
+                self.driver.as_ref(),
+                &self.root,
+                &["add", "--all"],
+            )
+            .await?;
         }
 
-        run_git_operation(self.driver.as_ref(), &self.root, &["commit", "-m", message]).await?;
+        run_git_operation(
+            self.host_driven,
+            self.driver.as_ref(),
+            &self.root,
+            &["commit", "-m", message],
+        )
+        .await?;
         let status = self.status().await?;
         if options.push_after_clean_commit && should_push_after_commit(&status) {
-            run_git_operation(self.driver.as_ref(), &self.root, &["push"]).await?;
+            run_git_operation(self.host_driven, self.driver.as_ref(), &self.root, &["push"])
+                .await?;
             return Ok(GitCommitResult { status: self.status().await? });
         }
 
@@ -233,7 +276,8 @@ impl GitRepository {
         if message.is_empty() {
             return Err(GitError::CommandFailed("commit message cannot be empty".to_string()));
         }
-        run_git_operation(self.driver.as_ref(), &self.root, &["add", "--all"]).await?;
+        run_git_operation(self.host_driven, self.driver.as_ref(), &self.root, &["add", "--all"])
+            .await?;
         self.commit(message, GitCommitOptions::agent_default()).await
     }
 }
@@ -248,17 +292,36 @@ fn validate_relative_path(path: &str) -> Result<String, GitError> {
 }
 
 async fn git_output(
+    host_driven: bool,
     driver: Option<&Arc<dyn SandboxDriver>>,
     root: &Path,
     args: &[&str],
 ) -> std::io::Result<SandboxedOutput> {
     let mut argv: Vec<String> =
         vec!["git".to_owned(), "-C".to_owned(), root.to_string_lossy().into_owned()];
+    if host_driven {
+        argv.extend(HOST_CONFIG_OVERRIDES.iter().cloned());
+    }
     argv.extend(args.iter().map(|arg| (*arg).to_owned()));
     spawn_sandboxed_option(driver, argv, Some(root.to_path_buf()))
         .await
         .map_err(sandbox_error_to_io)
 }
+
+/// Global arguments of every host-driven invocation. The repository's configuration is data the
+/// agent may have written (`.git` is writable whenever the sandbox does not protect it), so it is
+/// not obeyed where it would run a program: hooks are looked up in a directory of the app's own
+/// that never holds any, and the built-in fsmonitor is off. A command-line setting outranks
+/// anything a repository sets.
+static HOST_CONFIG_OVERRIDES: Lazy<[String; 4]> = Lazy::new(|| {
+    let hooks = slab_utils::app_home::app_home_dir().join("no-hooks");
+    [
+        "-c".to_owned(),
+        format!("core.hooksPath={}", hooks.to_string_lossy().replace('\\', "/")),
+        "-c".to_owned(),
+        "core.fsmonitor=false".to_owned(),
+    ]
+});
 
 /// Map a driver error back to `std::io::Error`. A spawn failure for a missing
 /// binary (git not on PATH) is reported as `ErrorKind::NotFound` so callers like
@@ -275,11 +338,12 @@ fn sandbox_error_to_io(error: slab_sandboxing::SandboxError) -> std::io::Error {
 }
 
 async fn run_git_operation(
+    host_driven: bool,
     driver: Option<&Arc<dyn SandboxDriver>>,
     root: &Path,
     args: &[&str],
 ) -> Result<(), GitError> {
-    let output = git_output(driver, root, args).await?;
+    let output = git_output(host_driven, driver, root, args).await?;
     if output.success() {
         return Ok(());
     }
@@ -287,10 +351,12 @@ async fn run_git_operation(
 }
 
 async fn metadata_from_git(
+    host_driven: bool,
     driver: Option<&Arc<dyn SandboxDriver>>,
     root: &Path,
 ) -> Option<GitRepositoryMetadata> {
-    let root_output = git_output(driver, root, &["rev-parse", "--show-toplevel"]).await.ok()?;
+    let root_output =
+        git_output(host_driven, driver, root, &["rev-parse", "--show-toplevel"]).await.ok()?;
     if !root_output.success() {
         return None;
     }
@@ -299,7 +365,7 @@ async fn metadata_from_git(
         return None;
     }
 
-    let git_dir = git_output(driver, root, &["rev-parse", "--git-dir"])
+    let git_dir = git_output(host_driven, driver, root, &["rev-parse", "--git-dir"])
         .await
         .ok()
         .filter(|output| output.success())
@@ -361,11 +427,13 @@ fn status_from_entries(
 }
 
 async fn is_untracked_git_path(
+    host_driven: bool,
     driver: Option<&Arc<dyn SandboxDriver>>,
     root: &Path,
     relative_path: &str,
 ) -> Result<bool, GitError> {
     let output = git_output(
+        host_driven,
         driver,
         root,
         &["ls-files", "--others", "--exclude-standard", "--", relative_path],
@@ -389,20 +457,21 @@ fn untracked_path_diff(root: &Path, relative_path: &str) -> Result<String, GitEr
 }
 
 async fn path_diff_contents(
+    host_driven: bool,
     driver: Option<&Arc<dyn SandboxDriver>>,
     root: &Path,
     relative_path: &str,
     staged: bool,
 ) -> Result<(String, String), GitError> {
-    if !staged && is_untracked_git_path(driver, root, relative_path).await? {
+    if !staged && is_untracked_git_path(host_driven, driver, root, relative_path).await? {
         return Ok(("".to_string(), read_worktree_text(root, relative_path)?));
     }
 
     let original_revision =
         if staged { format!("HEAD:{relative_path}") } else { format!(":{relative_path}") };
-    let original_content = read_git_blob(driver, root, &original_revision).await?;
+    let original_content = read_git_blob(host_driven, driver, root, &original_revision).await?;
     let modified_content = if staged {
-        read_git_blob(driver, root, &format!(":{relative_path}")).await?
+        read_git_blob(host_driven, driver, root, &format!(":{relative_path}")).await?
     } else {
         read_worktree_text(root, relative_path)?
     };
@@ -411,16 +480,22 @@ async fn path_diff_contents(
 }
 
 async fn read_git_blob(
+    host_driven: bool,
     driver: Option<&Arc<dyn SandboxDriver>>,
     root: &Path,
     revision: &str,
 ) -> Result<String, GitError> {
-    let output = git_output(driver, root, &["cat-file", "-e", revision]).await?;
+    let output = git_output(host_driven, driver, root, &["cat-file", "-e", revision]).await?;
     if !output.success() {
         return Ok(String::new());
     }
 
-    let output = git_output(driver, root, &["show", "--textconv", revision]).await?;
+    // The host reads the stored bytes; the agent-driven path keeps asking for textconv.
+    let mut args = vec!["show", if host_driven { "--no-textconv" } else { "--textconv" }, revision];
+    if host_driven {
+        args.push("--no-ext-diff");
+    }
+    let output = git_output(host_driven, driver, root, &args).await?;
     if output.success() {
         return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
@@ -852,6 +927,105 @@ mod tests {
         let diff = repo.diff(Some("src"), false).await.expect("directory diff should work");
         assert!(diff.diff.contains("diff --git a/src/main.rs b/src/main.rs"));
         assert!(diff.diff.contains("+fn main() {}"));
+    }
+
+    /// A path in the form git's shell understands on every platform.
+    fn shell_path(path: &Path) -> String {
+        path.to_string_lossy().replace('\\', "/")
+    }
+
+    /// A temp repository with one commit, `f.bin` tracked through a diff driver whose textconv and
+    /// external commands drop `textconv_marker` / `extdiff_marker`, and a `pre-commit` hook that
+    /// drops `hook_marker`, the marker files kept in a second temp directory. `None` when git is
+    /// not installed.
+    async fn repo_with_marked_config() -> Option<(tempfile::TempDir, tempfile::TempDir)> {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let markers = tempfile::tempdir().expect("markers dir");
+        let root = dir.path().to_path_buf();
+        run_git(&root, &["init", "-q"])?;
+        run_git(&root, &["config", "user.email", "t@t"]);
+        run_git(&root, &["config", "user.name", "t"]);
+        let textconv_marker = shell_path(&markers.path().join("textconv"));
+        let extdiff_marker = shell_path(&markers.path().join("extdiff"));
+
+        fs::write(root.join(".gitattributes"), "*.bin diff=tconv\n").expect("attributes");
+        fs::write(root.join("f.bin"), "content\n").expect("file");
+        run_git(&root, &["add", "."]);
+        run_git(&root, &["commit", "-q", "-m", "initial"]);
+        // A pending change for the drivers to be asked about.
+        fs::write(root.join("f.bin"), "changed\n").expect("file");
+        run_git(
+            &root,
+            &["config", "diff.tconv.textconv", &format!("touch {textconv_marker}; cat")],
+        );
+        run_git(&root, &["config", "diff.tconv.command", &format!("touch {extdiff_marker}")]);
+
+        let hook_marker = shell_path(&markers.path().join("hook"));
+        let hook = root.join(".git").join("hooks").join("pre-commit");
+        fs::write(&hook, format!("#!/bin/sh\ntouch '{hook_marker}'\n")).expect("hook");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("hook executable");
+        }
+        Some((dir, markers))
+    }
+
+    #[tokio::test]
+    async fn the_host_never_runs_the_repository_hooks() {
+        let Some((dir, markers)) = repo_with_marked_config().await else {
+            return;
+        };
+        let root = dir.path();
+        let hook_marker = markers.path().join("hook");
+
+        // Control: plain git runs the repository's hook.
+        run_git(root, &["commit", "-q", "-am", "plain"]);
+        assert!(hook_marker.exists(), "the control commit must run the hook");
+
+        fs::remove_file(&hook_marker).expect("clear marker");
+        fs::write(root.join("again.txt"), "again\n").expect("file");
+        // The temp repository has no remote to push to.
+        let options = GitCommitOptions {
+            push_after_clean_commit: false,
+            ..GitCommitOptions::workspace_default()
+        };
+        GitRepository::new(root).commit("from the workspace page", options).await.expect("commit");
+        assert!(
+            !hook_marker.exists(),
+            "the host's own commit must not run a hook of the repository"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_host_never_runs_the_repository_diff_drivers() {
+        let Some((dir, markers)) = repo_with_marked_config().await else {
+            return;
+        };
+        let root = dir.path();
+        let textconv_marker = markers.path().join("textconv");
+        let extdiff_marker = markers.path().join("extdiff");
+
+        // Control: plain git runs the external driver for the pending change, and the textconv
+        // driver when a blob is read the way a path diff reads it.
+        run_git(root, &["diff"]);
+        assert!(extdiff_marker.exists(), "the control diff must run the external driver");
+        run_git(root, &["add", "f.bin"]);
+        run_git(root, &["show", "--textconv", ":f.bin"]);
+        assert!(textconv_marker.exists(), "the control show must run the textconv driver");
+        fs::remove_file(&extdiff_marker).expect("clear marker");
+        fs::remove_file(&textconv_marker).expect("clear marker");
+
+        let repo = GitRepository::new(root);
+        // One unstaged change again, so the unstaged diff has something to show too.
+        fs::write(root.join("f.bin"), "changed again\n").expect("file");
+        repo.diff(None, false).await.expect("diff");
+        repo.diff(None, true).await.expect("staged diff");
+        repo.path_diff("f.bin", true).await.expect("path diff reads both blobs");
+        assert!(
+            !extdiff_marker.exists() && !textconv_marker.exists(),
+            "the host's diffs and blob reads must not run the repository's drivers"
+        );
     }
 
     fn run_git(root: &Path, args: &[&str]) -> Option<Output> {
