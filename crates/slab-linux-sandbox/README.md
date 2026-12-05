@@ -9,7 +9,10 @@ Owns the Linux isolation stack that `slab-sandboxing::platform::linux` delegates
 
 - **`bwrap`** (bubblewrap) — the primary filesystem mechanism: builds a namespace view via
   read-only / bind mounts and `--unshare-net`. Real OS-enforced filesystem isolation
-  (`IsolationStrength::OsEnforced`, `SetupKind::Bwrap`/`BwrapSeccomp`).
+  (`IsolationStrength::OsEnforced`, `SetupKind::Bwrap`/`BwrapSeccomp`). It is chosen only after a
+  probe (`bwrap --unshare-user --ro-bind / / -- true`, five seconds) starts a sandbox: a host that
+  denies unprivileged user namespaces has the binary and no sandbox for it, so it is passed over
+  like a missing one. The choice is made once per driver; nothing switches while it runs.
 - **seccomp** — a network-only BPF filter, always stacked under the network predicate
   (`network == Blocked && no managed proxy`). Blocks network syscalls (`socket`/`connect`/`bind`/
   …) except `socket(AF_UNIX, …)`, installed via `PR_SET_NO_NEW_PRIVS` + `SECCOMP_SET_MODE_FILTER`

@@ -3,6 +3,7 @@
 //! crate must NOT import `slab_sandboxing::SandboxEnvironment` — cycle-free invariant).
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::request::SpawnRequest;
 
@@ -23,6 +24,46 @@ pub fn find_bwrap() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// How long `bwrap` gets to start its smallest sandbox.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The `bwrap` to build with: one on `PATH` that can also start a sandbox. A host that denies
+/// unprivileged user namespaces — `kernel.unprivileged_userns_clone=0`,
+/// `user.max_user_namespaces=0`, Ubuntu 23.10+'s AppArmor restriction, most containers — has the
+/// binary, and it fails on every start.
+pub fn working_bwrap() -> Option<PathBuf> {
+    let bwrap = find_bwrap()?;
+    starts_a_user_namespace(&bwrap).then_some(bwrap)
+}
+
+/// Whether the `bwrap` at `path` can start its smallest sandbox — a user namespace with the root
+/// mounted read-only — which is where every real spawn begins.
+fn starts_a_user_namespace(path: &Path) -> bool {
+    let Ok(mut child) = std::process::Command::new(path)
+        .args(["--unshare-user", "--ro-bind", "/", "/", "--", "true"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 /// Build the `bwrap` argv prefix (everything before `-- <command...>`).
@@ -231,5 +272,47 @@ mod tests {
             args.windows(2).any(|pair| pair == ["--bind", expected.as_str()]),
             "expected an absolute --bind {expected}, got {args:?}"
         );
+    }
+
+    /// A program standing in for `bwrap`, in a directory of this test's own.
+    fn stand_in(name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("slab-bwrap-probe-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("directory for the stand-in");
+        let path = dir.join("program");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("stand-in program");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("executable stand-in");
+        path
+    }
+
+    #[test]
+    fn the_probe_judges_what_a_program_does_not_what_it_is_called() {
+        assert!(starts_a_user_namespace(Path::new("/bin/true")), "a program that starts a sandbox");
+        // What `bwrap` is on a host that denies unprivileged user namespaces: present, and
+        // failing on every start.
+        assert!(
+            !starts_a_user_namespace(Path::new("/bin/false")),
+            "a program that cannot start one"
+        );
+        assert!(
+            !starts_a_user_namespace(Path::new("/no/such/bwrap")),
+            "a program that is not there"
+        );
+    }
+
+    #[test]
+    fn the_probe_stops_waiting() {
+        let hanging = stand_in("hanging", "sleep 30");
+        let started = std::time::Instant::now();
+
+        assert!(!starts_a_user_namespace(&hanging));
+        assert!(
+            started.elapsed() < PROBE_TIMEOUT + Duration::from_secs(10),
+            "the probe waited for a program that never answers"
+        );
+        let _ = std::fs::remove_dir_all(hanging.parent().unwrap());
     }
 }

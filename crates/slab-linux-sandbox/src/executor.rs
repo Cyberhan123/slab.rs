@@ -31,15 +31,32 @@ fn network_enforced(network_blocked: bool, managed_proxy_active: bool) -> bool {
     network_blocked && !managed_proxy_active
 }
 
-/// Select the best available executor. Probes bwrap and landlock availability itself; `shim` passes
-/// the config knob + the session-stable network predicate.
+/// Select the executor the host can run. `bwrap` counts as available only when it starts a
+/// sandbox, not when the binary is merely on `PATH`: on a host without unprivileged user
+/// namespaces every spawn would fail at startup under a capability report that claimed `Full`.
+/// The choice is made once, here, and every spawn follows it.
 pub fn select_executor(
     allow_landlock_fallback: bool,
     network_blocked: bool,
     managed_proxy_active: bool,
 ) -> Box<dyn LinuxSandboxExecutor> {
-    let bwrap_available = bwrap::find_bwrap().is_some();
-    let landlock_available = landlock::probe_abi_version().is_some();
+    select_executor_with(
+        bwrap::working_bwrap().is_some(),
+        landlock::probe_abi_version().is_some(),
+        allow_landlock_fallback,
+        network_blocked,
+        managed_proxy_active,
+    )
+}
+
+/// [`select_executor`] over facts instead of probes.
+fn select_executor_with(
+    bwrap_available: bool,
+    landlock_available: bool,
+    allow_landlock_fallback: bool,
+    network_blocked: bool,
+    managed_proxy_active: bool,
+) -> Box<dyn LinuxSandboxExecutor> {
     let (executor, provisioned_tier): (Box<dyn LinuxSandboxExecutor>, Option<&'static str>) =
         if bwrap_available {
             (
@@ -242,6 +259,30 @@ mod tests {
             ),
             "selector must pick a known setup_kind"
         );
+    }
+
+    #[test]
+    fn a_bwrap_that_cannot_start_a_sandbox_is_passed_over() {
+        // The binary is there and the host gives it no user namespace: every spawn would fail
+        // at bwrap's start-up, under a capability report that still claimed `Full`.
+        let exec = select_executor_with(false, true, true, true, false);
+        assert_eq!(exec.capabilities().setup_kind, LinuxSetupKind::BwrapLandlock);
+
+        // With no Landlock either, the knob decides between refusing and reporting unsupported.
+        let exec = select_executor_with(false, false, true, true, false);
+        let capabilities = exec.capabilities();
+        assert!(capabilities.setup_required && capabilities.degraded);
+        assert!(!capabilities.provisioned);
+
+        let exec = select_executor_with(false, false, false, true, false);
+        assert_eq!(exec.capabilities().setup_kind, LinuxSetupKind::None);
+        assert!(!exec.capabilities().provisioned);
+    }
+
+    #[test]
+    fn a_bwrap_that_starts_a_sandbox_is_chosen_over_landlock() {
+        let exec = select_executor_with(true, true, true, true, false);
+        assert_eq!(exec.capabilities().setup_kind, LinuxSetupKind::BwrapSeccomp);
     }
 
     #[test]
