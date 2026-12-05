@@ -32,6 +32,18 @@ child processes via an elevated helper (`slab-sandbox-helper`), opt-in through U
   pays one UAC when the sandbox is enabled on a non-elevated host. Known edge: a second
   slab-server instance reusing a live daemon inherits the first instance's owner, so the daemon
   dies under it when the first instance exits (next spawn fails until that server restarts).
+- **Grants follow the current workspace:** the package SID is derived from the key alone, so it
+  is the same for every workspace of the user. Every `Provision` first takes the package-SID
+  grant back from the roots the previous provisioning recorded in the marker and that are not
+  provisioned now (`acl::revoke_appcontainer_write`, the mirror of the grant), then grants the
+  new ones. Grants older than the marker's record, and the Low integrity label, stay in place.
+- **Child environment:** the daemon builds the child's environment block from its own
+  environment with the request's `env` applied on top — the append/override semantics of the
+  job-only path, so a command runs in one environment whether or not it passed variables.
+- **Temp directory:** the elevated child gets `<app_home>/sandbox-temp` as `TEMP`/`TMP`; the
+  user's own temp directory is not opened to an AppContainer. `slab-sandboxing` adds that
+  directory to the elevated driver's writable roots, so provisioning and the lexical guard
+  share one list.
 
 ## Hard boundaries
 
@@ -51,9 +63,18 @@ cargo test -p slab-windows-sandbox
 cargo clippy -p slab-windows-sandbox --all-targets -- -D warnings
 ```
 
-OS-enforced isolation tests self-skip unless `SLAB_SANDBOX_ELEVATED=1` is set (mirrors
-`slab-sandboxing`'s `SLAB_SANDBOX_SMOKE_ALLOW_SKIP=1` convention); the suite never requires an
-admin shell.
+The OS-enforced isolation tests (`tests/os_isolation.rs`) are `#[ignore]` and also need
+`SLAB_SANDBOX_ELEVATED=1`; they require the whole test process to run from an administrator
+terminal and a freshly built `slab-sandbox-helper.exe` next to the test binary. A plain
+`cargo test -p slab-windows-sandbox` never executes them (the suite never requires an admin
+shell). To run them:
+
+```sh
+SLAB_SANDBOX_ELEVATED=1 cargo test -p slab-windows-sandbox --test os_isolation -- --ignored --nocapture
+```
+
+The DACL side of provisioning (grant and revoke of the package-SID ACE) is covered by ordinary
+unit tests on temporary directories, which need no elevation.
 
 ## Status
 

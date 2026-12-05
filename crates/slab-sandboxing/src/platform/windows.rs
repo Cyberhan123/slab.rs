@@ -39,6 +39,14 @@ impl WindowsSandboxDriver {
         #[cfg(target_os = "windows")]
         {
             let setup_required = env.permissions.platform.windows_setup_required;
+            let mut env = env;
+            if setup_required {
+                // The elevated child is an AppContainer process, which the user's temp directory
+                // is not opened to, so the sandbox has a temp directory of its own. It is one of
+                // the writable roots: the list that gets provisioned is the list the lexical guard
+                // checks.
+                env.permissions.writable_roots.push(slab_utils::app_home::sandbox_temp_dir());
+            }
             let cfg = build_prepare_context(&env);
             let executor: Box<dyn WindowsSandboxExecutor> = if setup_required {
                 Box::new(slab_windows_sandbox::ElevatedAclTokenExecutor::new(cfg.clone()))
@@ -83,9 +91,10 @@ impl SandboxDriver for WindowsSandboxDriver {
             // Lexical guard (defense-in-depth, bypassable) — applies to both paths.
             validate_command(&self.env, &cmd)?;
 
-            let req = build_spawn_request(&self.env, &cmd);
+            let elevated = self.executor.is_elevated_capable();
+            let req = build_spawn_request(&self.env, &cmd, elevated);
             let snap = self.executor.capabilities();
-            if self.executor.is_elevated_capable() && snap.provisioned {
+            if elevated && snap.provisioned {
                 // Elevated Low-IL restricted-token path: child lives in the daemon; bytes relay
                 // over the named pipe. The sink is bridged via SinkAdapter (no slab-sandboxing
                 // dep in the sub-crate).
@@ -141,7 +150,8 @@ impl SandboxDriver for WindowsSandboxDriver {
         {
             // Same lexical guard as the foreground path (defense-in-depth).
             validate_command(&self.env, &cmd)?;
-            let req = build_spawn_request(&self.env, &cmd);
+            // Background execution is job-only (the elevated path is refused below).
+            let req = build_spawn_request(&self.env, &cmd, false);
             let snap = self.executor.capabilities();
             if self.executor.is_elevated_capable() && snap.provisioned {
                 // The elevated daemon path relays pipes and does not support
@@ -230,10 +240,13 @@ fn build_prepare_context(env: &SandboxEnvironment) -> slab_windows_sandbox::Prep
     }
 }
 
+/// `elevated` selects the AppContainer path, whose child gets the sandbox's own temp directory as
+/// `TEMP` / `TMP` (the user's is not opened to it).
 #[cfg(target_os = "windows")]
 fn build_spawn_request(
     env: &SandboxEnvironment,
     cmd: &SandboxedCommand,
+    elevated: bool,
 ) -> slab_windows_sandbox::SpawnRequest {
     use crate::policy::NetworkPolicy;
 
@@ -241,9 +254,15 @@ fn build_spawn_request(
     if let Some(root) = &env.workspace_root {
         writable_roots.push(root.clone());
     }
+    let mut spawn_env = command_env(env, cmd);
+    if elevated {
+        let temp = slab_utils::app_home::sandbox_temp_dir().to_string_lossy().into_owned();
+        spawn_env.insert("TEMP".into(), temp.clone());
+        spawn_env.insert("TMP".into(), temp);
+    }
     slab_windows_sandbox::SpawnRequest {
         argv: cmd.argv.clone(),
-        env: command_env(env, cmd),
+        env: spawn_env,
         cwd: cmd.cwd.clone(),
         denied_paths: env.permissions.denied_paths.clone(),
         denied_globs: env.permissions.denied_globs.clone(),
@@ -313,5 +332,83 @@ fn map_win_err(e: slab_windows_sandbox::WindowsSandboxError) -> SandboxError {
         WindowsSandboxError::UnsupportedPlatform => SandboxError::UnsupportedPlatform,
         WindowsSandboxError::PermissionDenied(s) => SandboxError::PermissionDenied(s),
         other => SandboxError::SetupFailed(other.to_string()),
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::{SandboxPermissions, SandboxPolicy};
+
+    fn command(cwd: &str, text: &str) -> SandboxedCommand {
+        SandboxedCommand {
+            argv: vec!["cmd".into(), "/c".into(), text.into()],
+            env: Default::default(),
+            cwd: Some(PathBuf::from(cwd)),
+            timeout: None,
+            output_sink: None,
+        }
+    }
+
+    #[test]
+    fn the_elevated_driver_treats_the_sandbox_temp_dir_as_writable() {
+        let mut permissions = SandboxPermissions::default();
+        permissions.platform.windows_setup_required = true;
+        let env = SandboxEnvironment::with_permissions(
+            Some(PathBuf::from("workspace")),
+            SandboxPolicy::WorkspaceWrite,
+            permissions,
+        );
+        let driver = WindowsSandboxDriver::new(env);
+        let temp = slab_utils::app_home::sandbox_temp_dir();
+        assert!(
+            driver.env.permissions.writable_roots.iter().any(|root| root == &temp),
+            "the sandbox temp dir must be one of the elevated driver's writable roots"
+        );
+        // One list feeds the provisioning and the lexical guard alike.
+        assert!(
+            build_prepare_context(&driver.env).writable_roots.contains(&temp),
+            "the provisioned roots must include the sandbox temp dir"
+        );
+        let text = format!("echo x > \"{}\"", temp.join("out.txt").display());
+        validate_command(&driver.env, &command("workspace", &text))
+            .expect("a write into the sandbox temp dir passes the lexical guard");
+    }
+
+    #[test]
+    fn the_job_only_driver_keeps_the_users_temp_dir() {
+        let env = SandboxEnvironment::new(
+            Some(PathBuf::from("workspace")),
+            SandboxPolicy::WorkspaceWrite,
+        );
+        let driver = WindowsSandboxDriver::new(env);
+        assert!(
+            driver.env.permissions.writable_roots.is_empty(),
+            "the job-only path has no OS isolation and needs no directory of its own"
+        );
+    }
+
+    #[test]
+    fn an_elevated_child_gets_the_sandbox_temp_dir_as_its_temp() {
+        let env = SandboxEnvironment::new(
+            Some(PathBuf::from("workspace")),
+            SandboxPolicy::WorkspaceWrite,
+        );
+        let mut cmd = command("workspace", "echo hi");
+        cmd.env.insert("TEMP".into(), r"C:\Users\me\AppData\Local\Temp".into());
+        let temp = slab_utils::app_home::sandbox_temp_dir().to_string_lossy().into_owned();
+
+        let elevated = build_spawn_request(&env, &cmd, true);
+        assert_eq!(elevated.env["TEMP"], temp);
+        assert_eq!(elevated.env["TMP"], temp);
+
+        let job_only = build_spawn_request(&env, &cmd, false);
+        assert_eq!(
+            job_only.env["TEMP"], r"C:\Users\me\AppData\Local\Temp",
+            "the job-only child keeps the temp directory it asked for"
+        );
+        assert!(!job_only.env.contains_key("TMP"));
     }
 }
