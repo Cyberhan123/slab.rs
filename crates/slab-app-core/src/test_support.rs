@@ -96,9 +96,55 @@ pub(crate) struct RecordingRuntimeGateway {
     /// error the function builds (e.g. an empty runtime slot answering
     /// `ModelNotLoaded`).
     scripted_unload_error: Mutex<Option<fn() -> AppCoreError>>,
+    /// When set, `load_model` records the spec and then stays in flight until
+    /// the gate is opened — a load that is still running in the runtime.
+    load_gate: Mutex<Option<Arc<LoadGate>>>,
+}
+
+/// Keeps the gateway's `load_model` calls in flight until released, so tests
+/// can put a request in the middle of a load and see what a second one does.
+#[derive(Debug)]
+pub(crate) struct LoadGate {
+    /// How many loads have reached the runtime and are waiting there.
+    arrived: tokio::sync::watch::Sender<usize>,
+    open: tokio::sync::watch::Sender<bool>,
+}
+
+impl LoadGate {
+    /// Resolves once `count` loads have reached the runtime.
+    pub(crate) async fn wait_for_loads(&self, count: usize) {
+        self.arrived
+            .subscribe()
+            .wait_for(|arrived| *arrived >= count)
+            .await
+            .expect("load gate alive");
+    }
+
+    /// Let every waiting load — and the ones arriving later — proceed.
+    pub(crate) fn release(&self) {
+        self.open.send_replace(true);
+    }
+
+    async fn wait_until_open(&self) {
+        self.open.subscribe().wait_for(|open| *open).await.expect("load gate alive");
+    }
+
+    fn record_arrival(&self) {
+        self.arrived.send_modify(|arrived| *arrived += 1);
+    }
 }
 
 impl RecordingRuntimeGateway {
+    /// Hold every subsequent `load_model` call until the returned gate is
+    /// released.
+    pub(crate) fn hold_loads(&self) -> Arc<LoadGate> {
+        let gate = Arc::new(LoadGate {
+            arrived: tokio::sync::watch::Sender::new(0),
+            open: tokio::sync::watch::Sender::new(false),
+        });
+        *self.load_gate.lock().unwrap_or_else(|error| error.into_inner()) = Some(Arc::clone(&gate));
+        gate
+    }
     pub(crate) fn allow_backend(&self, backend_id: RuntimeBackendId) {
         self.available_backends
             .lock()
@@ -250,6 +296,11 @@ impl RuntimeInferenceGateway for RecordingRuntimeGateway {
         spec: &RuntimeBackendLoadSpec,
     ) -> Result<RuntimeBackendStatus, AppCoreError> {
         self.loads.lock().unwrap_or_else(|error| error.into_inner()).push(spec.clone());
+        let gate = self.load_gate.lock().unwrap_or_else(|error| error.into_inner()).clone();
+        if let Some(gate) = gate {
+            gate.record_arrival();
+            gate.wait_until_open().await;
+        }
         if let Some(scripted_error) =
             self.scripted_load_error.lock().unwrap_or_else(|error| error.into_inner()).take()
         {

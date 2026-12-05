@@ -26,6 +26,24 @@ pub struct ModelReplayPlan {
     pub chat_template: Option<String>,
 }
 
+impl ModelReplayPlan {
+    /// Whether this plan records the very load `spec` describes — a load of
+    /// `spec` would only put back what is already there. The free-VRAM sample
+    /// is an input the caller takes per dispatch, not part of what gets
+    /// loaded.
+    fn loads_same_as(&self, spec: &RuntimeBackendLoadSpec) -> bool {
+        fn without_vram_sample(spec: &RuntimeBackendLoadSpec) -> RuntimeBackendLoadSpec {
+            let mut normalized = spec.clone();
+            if let RuntimeBackendLoadSpec::GgmlLlama(config) = &mut normalized {
+                config.free_vram_bytes = None;
+            }
+            normalized
+        }
+
+        without_vram_sample(&self.load_spec) == without_vram_sample(spec)
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 struct BackendRefState {
     active_refs: u64,
@@ -35,6 +53,15 @@ struct BackendRefState {
     last_access_seq: u64,
     replay_plan: Option<ModelReplayPlan>,
     runtime_restart_attempts: usize,
+    /// Held for the whole duration of a load on this backend: the backend's
+    /// "loading" state. The runtime replaces its engine on every load, so
+    /// loads on one backend go one at a time.
+    load_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Bumped once per finished load. A request that queued on `load_lock`
+    /// compares it to tell whether the load it waited for already ran.
+    loads_finished: u64,
+    /// Why the last finished load failed, for the requests that waited for it.
+    last_load_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,7 +242,7 @@ impl ModelAutoUnloadManager {
     /// model again through the normal load path. Auto-reload failures do not
     /// come through here; that path keeps its plan and retries on the next
     /// request.
-    pub async fn notify_explicit_load_failed(&self, backend_id: RuntimeBackendId) {
+    async fn notify_explicit_load_failed(&self, backend_id: RuntimeBackendId) {
         let backend = backend_id;
         let was_tracked = {
             let mut states = self.states.lock().await;
@@ -614,6 +641,89 @@ impl ModelAutoUnloadManager {
         }
     }
 
+    /// An explicit load or switch: the model page, `/v1/models/load` and
+    /// `/switch`, and the `turn/start` preload.
+    ///
+    /// It queues behind a load already running on the same backend — the
+    /// runtime replaces its engine on every load, so a second one tears down
+    /// what the first just put in place for requests that may already be
+    /// generating. The load it waited for may be this very one (an
+    /// auto-reload of the same model, typically); then nothing is loaded
+    /// again.
+    ///
+    /// A load the runtime answered with a failure leaves the backend's slot
+    /// empty (it unloads the previous model first), so the backend goes back
+    /// to "not loaded": no resident flag and no replay plan, the next
+    /// conversation loads the model again through this same path. A channel
+    /// that could not be reached says nothing about the slot; runtime-restart
+    /// detection owns that case.
+    pub async fn load_explicit(
+        self: &Arc<Self>,
+        load_spec: &RuntimeBackendLoadSpec,
+        model_id: Option<String>,
+    ) -> Result<RuntimeBackendStatus, AppCoreError> {
+        let backend = load_spec.backend();
+        let (loads_before, load_lock) = {
+            let mut states = self.states.lock().await;
+            let state = states.entry(backend).or_default();
+            (state.loads_finished, Arc::clone(&state.load_lock))
+        };
+        let _loading = load_lock.lock_owned().await;
+
+        let reused = {
+            let states = self.states.lock().await;
+            let state = &states[&backend];
+            (state.loads_finished != loads_before)
+                .then(|| {
+                    state
+                        .replay_plan
+                        .as_ref()
+                        .filter(|plan| state.resident && plan.loads_same_as(load_spec))
+                })
+                .flatten()
+                .map(|plan| RuntimeBackendStatus {
+                    backend,
+                    status: "loaded".to_owned(),
+                    context_length: None,
+                    training_context_length: None,
+                    chat_template: plan.chat_template.clone(),
+                })
+        };
+        if let Some(status) = reused {
+            info!(
+                backend = %backend,
+                model_id = ?model_id,
+                "model already loaded by the load this one waited for"
+            );
+            return Ok(status);
+        }
+
+        let result = self.load_holding_lock(load_spec, model_id).await;
+        if let Err(error) = &result
+            && !matches!(error, AppCoreError::BackendNotReady(_))
+        {
+            self.notify_explicit_load_failed(backend).await;
+        }
+        result
+    }
+
+    /// One load on `load_spec`'s backend, called while holding that backend's
+    /// load lock. Records how the load ended for the requests waiting on the
+    /// lock.
+    async fn load_holding_lock(
+        self: &Arc<Self>,
+        load_spec: &RuntimeBackendLoadSpec,
+        model_id: Option<String>,
+    ) -> Result<RuntimeBackendStatus, AppCoreError> {
+        let backend = load_spec.backend();
+        let result = self.load_with_lifecycle(load_spec, model_id).await;
+        let mut states = self.states.lock().await;
+        let state = states.entry(backend).or_default();
+        state.loads_finished = state.loads_finished.saturating_add(1);
+        state.last_load_error = result.as_ref().err().map(|error| error.to_string());
+        result
+    }
+
     /// Full-lifecycle model load shared by the normal load path and the
     /// replay path: dispatch `before_load` (the dispatch-time VRAM baseline
     /// rides in the spec — callers sample once before building it, never
@@ -623,7 +733,10 @@ impl ModelAutoUnloadManager {
     /// the engine-resolved `n_ctx` — the value the compaction budget reads.
     /// Routing every load through this sequence keeps the ledger
     /// authoritative for all resident models, replay reloads included.
-    pub async fn load_with_lifecycle(
+    ///
+    /// Callers hold the backend's load lock (see [`Self::load_explicit`] and
+    /// the replay path in `try_reload_if_needed`).
+    async fn load_with_lifecycle(
         self: &Arc<Self>,
         load_spec: &RuntimeBackendLoadSpec,
         model_id: Option<String>,
@@ -843,7 +956,7 @@ impl ModelAutoUnloadManager {
     ) -> Result<(), String> {
         let backend = backend_id;
         let runtime_snapshot = self.runtime_status.snapshot(backend);
-        let plan = {
+        let (plan, loads_before, load_lock) = {
             let mut states = self.states.lock().await;
             let state = states.entry(backend).or_default();
             if runtime_snapshot.restart_attempts > state.runtime_restart_attempts {
@@ -874,7 +987,7 @@ impl ModelAutoUnloadManager {
                 return Ok(());
             };
 
-            plan
+            (plan, state.loads_finished, Arc::clone(&state.load_lock))
         };
 
         if !self.runtime.backend_available(backend) {
@@ -883,6 +996,30 @@ impl ModelAutoUnloadManager {
             state.auto_unloaded = true;
             state.resident = false;
             return Err(format!("backend channel unavailable for auto-reload: {backend}"));
+        }
+
+        // Single flight. The first request to get here does the reload; the
+        // others queue on the backend's load lock and take its outcome. A
+        // reload of their own would replace the engine the first request is
+        // already generating on.
+        let _loading = load_lock.lock_owned().await;
+        {
+            let states = self.states.lock().await;
+            let state = &states[&backend];
+            if !state.auto_unloaded {
+                // The load this request waited for put a model back.
+                return Ok(());
+            }
+            if state.loads_finished != loads_before {
+                // It ran, and it failed: fail with it instead of loading again.
+                return Err(format!(
+                    "auto-reload failed for {backend}: {}",
+                    state
+                        .last_load_error
+                        .clone()
+                        .unwrap_or_else(|| "the model could not be loaded".to_owned())
+                ));
+            }
         }
 
         // The replay plan's `free_vram_bytes` was snapshotted at the original
@@ -901,7 +1038,7 @@ impl ModelAutoUnloadManager {
         // attempts bookkeeping writes the current supervisor snapshot; a
         // restart landing *during* the reload is therefore not re-detected
         // by the next sweep (same semantics as the normal load path).
-        match self.load_with_lifecycle(&load_spec, plan.model_id.clone()).await {
+        match self.load_holding_lock(&load_spec, plan.model_id.clone()).await {
             Ok(status) => {
                 info!(
                     backend = %backend,
@@ -1365,6 +1502,265 @@ mod tests {
             Some(false)
         );
         assert!(hook.events().is_empty());
+    }
+
+    /// Backend with a replayable plan for `spec`: loaded once, then unloaded
+    /// the way the idle timer or an eviction would.
+    async fn replayable_app(app: &TestAppCore, spec: RuntimeBackendLoadSpec) {
+        app.auto_unload
+            .notify_model_loaded(ModelReplayPlan {
+                backend_id: RuntimeBackendId::GgmlLlama,
+                model_id: Some("m".to_owned()),
+                load_spec: spec,
+                chat_template: None,
+            })
+            .await;
+        app.auto_unload
+            .mark_replayable_unloaded(
+                RuntimeBackendId::GgmlLlama,
+                slab_gpu_memory_scheduler::UnloadReason::MemoryPressure,
+            )
+            .await;
+    }
+
+    fn spawn_acquire(
+        app: &TestAppCore,
+    ) -> tokio::task::JoinHandle<Result<ModelUsageGuard, String>> {
+        let manager = Arc::clone(&app.auto_unload);
+        tokio::spawn(
+            async move { manager.acquire_for_inference(RuntimeBackendId::GgmlLlama).await },
+        )
+    }
+
+    /// RUN-15: the runtime replaces the engine on every load, so a second
+    /// auto-reload on the same backend cuts off the request the first reload
+    /// just served. A request that arrives while a reload is in flight waits
+    /// for that reload instead of starting one of its own.
+    #[tokio::test]
+    async fn concurrent_requests_share_one_auto_reload() {
+        let (app, _hook, spec) = lifecycle_app().await;
+        replayable_app(&app, spec).await;
+        let gate = app.runtime.hold_loads();
+
+        let first = spawn_acquire(&app);
+        gate.wait_for_loads(1).await;
+
+        let second = spawn_acquire(&app);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            app.runtime.loads().len(),
+            1,
+            "the second request waits for the in-flight reload"
+        );
+
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(10), first)
+            .await
+            .expect("first request finishes")
+            .expect("first task joins")
+            .expect("the first request's reload succeeds");
+        tokio::time::timeout(Duration::from_secs(10), second)
+            .await
+            .expect("second request finishes")
+            .expect("second task joins")
+            .expect("the second request continues on the shared reload");
+        assert_eq!(app.runtime.loads().len(), 1, "one reload served both requests");
+    }
+
+    /// RUN-15: when the reload the other requests waited for fails, they fail
+    /// with it — nobody loads the model a second time.
+    #[tokio::test]
+    async fn concurrent_requests_fail_together_when_the_shared_reload_fails() {
+        let (app, _hook, spec) = lifecycle_app().await;
+        replayable_app(&app, spec).await;
+        // One-shot: the reload in flight fails, a second load would succeed.
+        app.runtime.set_scripted_load_error(
+            crate::test_support::RecordingRuntimeGateway::runtime_load_failed,
+        );
+        let gate = app.runtime.hold_loads();
+
+        let first = spawn_acquire(&app);
+        gate.wait_for_loads(1).await;
+        let second = spawn_acquire(&app);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            app.runtime.loads().len(),
+            1,
+            "the second request waits for the in-flight reload"
+        );
+
+        gate.release();
+        let first = tokio::time::timeout(Duration::from_secs(10), first)
+            .await
+            .expect("first request finishes")
+            .expect("first task joins")
+            .expect_err("the reload fails");
+        let second = tokio::time::timeout(Duration::from_secs(10), second)
+            .await
+            .expect("second request finishes")
+            .expect("second task joins")
+            .expect_err("the request that waited fails with the reload");
+        assert!(
+            first.contains("auto-reload failed"),
+            "the reload's own error is reported: {first}"
+        );
+        assert_eq!(second, first, "the waiting request fails with the same error");
+        assert_eq!(app.runtime.loads().len(), 1, "the failed reload was not retried by the waiter");
+    }
+
+    /// RUN-15: an explicit load (the `turn/start` preload, the model page) for
+    /// the model an in-flight auto-reload is already putting in place waits
+    /// for that reload and then has nothing left to do: loading again would
+    /// replace the engine the reloaded request is generating on.
+    #[tokio::test]
+    async fn explicit_load_waits_for_an_in_flight_reload_and_reuses_it() {
+        use crate::domain::models::ModelLoadCommand;
+        use crate::test_support::ready_local_llama_command;
+
+        let app = TestAppCore::new().await;
+        app.runtime.allow_backend(RuntimeBackendId::GgmlLlama);
+        let model_path = app.write_model_file("single-flight.gguf");
+        let model = app
+            .model
+            .create_model(ready_local_llama_command("single-flight", &model_path))
+            .await
+            .expect("create model");
+        let command = || ModelLoadCommand {
+            model_id: Some(model.id.clone()),
+            backend_id: None,
+            model_path: None,
+            num_workers: None,
+        };
+        app.model.load_model(command()).await.expect("load model");
+        app.auto_unload
+            .mark_replayable_unloaded(
+                RuntimeBackendId::GgmlLlama,
+                slab_gpu_memory_scheduler::UnloadReason::MemoryPressure,
+            )
+            .await;
+        let gate = app.runtime.hold_loads();
+
+        let request = spawn_acquire(&app);
+        gate.wait_for_loads(1).await;
+        let service = app.model.clone();
+        let explicit_command = command();
+        let explicit = tokio::spawn(async move { service.load_model(explicit_command).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            app.runtime.loads().len(),
+            2,
+            "the explicit load waits for the in-flight reload"
+        );
+
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(10), request)
+            .await
+            .expect("request finishes")
+            .expect("request task joins")
+            .expect("the request's reload succeeds");
+        let status = tokio::time::timeout(Duration::from_secs(10), explicit)
+            .await
+            .expect("explicit load finishes")
+            .expect("explicit load task joins")
+            .expect("the explicit load succeeds");
+        assert_eq!(app.runtime.loads().len(), 2, "the model was not loaded a second time");
+        assert_eq!(status.status, "loaded");
+        assert_eq!(app.auto_unload.backend_resident(RuntimeBackendId::GgmlLlama).await, Some(true));
+    }
+
+    /// RUN-15: waiting only skips the load when what the backend ended up
+    /// with is the very load that was asked for. An explicit load of another
+    /// model still runs once the in-flight reload is over.
+    #[tokio::test]
+    async fn explicit_load_of_another_model_still_runs_after_an_in_flight_reload() {
+        use crate::domain::models::ModelLoadCommand;
+        use crate::test_support::ready_local_llama_command;
+
+        let app = TestAppCore::new().await;
+        app.runtime.allow_backend(RuntimeBackendId::GgmlLlama);
+        let x_path = app.write_model_file("single-flight-x.gguf");
+        let y_path = app.write_model_file("single-flight-y.gguf");
+        let x = app
+            .model
+            .create_model(ready_local_llama_command("single-flight-x", &x_path))
+            .await
+            .expect("create x");
+        let y = app
+            .model
+            .create_model(ready_local_llama_command("single-flight-y", &y_path))
+            .await
+            .expect("create y");
+        let command = |model_id: &str| ModelLoadCommand {
+            model_id: Some(model_id.to_owned()),
+            backend_id: None,
+            model_path: None,
+            num_workers: None,
+        };
+        app.model.load_model(command(&x.id)).await.expect("load x");
+        app.auto_unload
+            .mark_replayable_unloaded(
+                RuntimeBackendId::GgmlLlama,
+                slab_gpu_memory_scheduler::UnloadReason::MemoryPressure,
+            )
+            .await;
+        let gate = app.runtime.hold_loads();
+
+        let request = spawn_acquire(&app);
+        gate.wait_for_loads(1).await;
+        let service = app.model.clone();
+        let y_command = command(&y.id);
+        let explicit = tokio::spawn(async move { service.load_model(y_command).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(app.runtime.loads().len(), 2);
+
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(10), request)
+            .await
+            .expect("request finishes")
+            .expect("request task joins")
+            .expect("the request's reload succeeds");
+        tokio::time::timeout(Duration::from_secs(10), explicit)
+            .await
+            .expect("explicit load finishes")
+            .expect("explicit load task joins")
+            .expect("the switch to y succeeds");
+        assert_eq!(app.runtime.loads().len(), 3, "x, the reload of x, then y");
+        assert!(
+            app.model.runtime_state_for_model(&y).await.expect("runtime state").loaded,
+            "y is the resident model"
+        );
+    }
+
+    /// An explicit load of a model that is already resident and that waited
+    /// for nothing still loads — that is how the model page applies changed
+    /// load settings.
+    #[tokio::test]
+    async fn explicit_load_without_waiting_still_reloads() {
+        use crate::domain::models::ModelLoadCommand;
+        use crate::test_support::ready_local_llama_command;
+
+        let app = TestAppCore::new().await;
+        app.runtime.allow_backend(RuntimeBackendId::GgmlLlama);
+        let model_path = app.write_model_file("reload-on-request.gguf");
+        let model = app
+            .model
+            .create_model(ready_local_llama_command("reload-on-request", &model_path))
+            .await
+            .expect("create model");
+
+        for _ in 0..2 {
+            app.model
+                .load_model(ModelLoadCommand {
+                    model_id: Some(model.id.clone()),
+                    backend_id: None,
+                    model_path: None,
+                    num_workers: None,
+                })
+                .await
+                .expect("load model");
+        }
+
+        assert_eq!(app.runtime.loads().len(), 2, "each explicit load reaches the runtime");
     }
 
     #[tokio::test]

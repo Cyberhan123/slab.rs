@@ -453,25 +453,11 @@ async fn load_model_candidate(
 
     // Full lifecycle load (shared with the replay path): before_load → load
     // under pressure control → fresh replay plan → after_load with the
-    // engine-resolved n_ctx into the ledger.
-    let response = match state
-        .auto_unload()
-        .load_with_lifecycle(&load_spec, resolved_target.model_id.clone())
-        .await
-    {
-        Ok(response) => response,
-        Err(error) => {
-            // A load the runtime answered leaves the backend's slot empty (it
-            // unloads the previous model first), so the backend must stop
-            // claiming that model is resident. A channel that could not be
-            // reached says nothing about the slot; runtime-restart detection
-            // owns that case.
-            if !matches!(error, AppCoreError::BackendNotReady(_)) {
-                state.auto_unload().notify_explicit_load_failed(candidate.backend_id).await;
-            }
-            return Err(error);
-        }
-    };
+    // engine-resolved n_ctx into the ledger. One load at a time per backend;
+    // a failed load resets the backend to "not loaded" (both live in
+    // `load_explicit`).
+    let response =
+        state.auto_unload().load_explicit(&load_spec, resolved_target.model_id.clone()).await?;
     let status = decode_model_status(response)?;
 
     if resolved_target.persist_selected_engine_id
