@@ -13,8 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use futures::{StreamExt, stream};
@@ -464,65 +463,111 @@ pub(crate) async fn cloud_chat_stream(
             map_genai_error("chat_stream", error)
         })?;
 
-    // genai ends a stream whose response body closed early exactly like a finished
-    // one. The Chat Completions and Anthropic streamers emit their end event only
-    // for the provider's terminal event, so a stream without it was cut off; the
-    // Responses streamer adds an end event without a stop reason instead.
-    let synthesized_end_means_cut_off = matches!(target.adapter_kind, AdapterKind::OpenAIResp);
-    let saw_terminal_event = Arc::new(AtomicBool::new(false));
-    let events_saw_terminal_event = Arc::clone(&saw_terminal_event);
-    let trace_target = target.clone();
-    let events = response.stream.filter_map(move |item| {
-        let mapped = match item {
-            Ok(GenaiChatStreamEvent::Chunk(chunk)) => {
-                let token = chunk.content;
-                if token.is_empty() { None } else { Some(Ok(CloudDelta::Content(token))) }
-            }
-            Ok(GenaiChatStreamEvent::ReasoningChunk(chunk)) => {
-                let token = chunk.content;
-                if token.is_empty() { None } else { Some(Ok(CloudDelta::Reasoning(token))) }
-            }
-            Ok(GenaiChatStreamEvent::End(end)) => {
-                events_saw_terminal_event.store(true, Ordering::SeqCst);
-                let stop_reason =
-                    end.captured_stop_reason.as_ref().map(|reason| reason.raw().to_owned());
-                if stop_reason.is_none() && synthesized_end_means_cut_off {
-                    Some(Err(cut_off_stream(RESPONSES_STREAM_INCOMPLETE)))
-                } else {
-                    // Read before `captured_into_tool_calls` consumes `end`.
-                    let usage = end.captured_usage.as_ref().and_then(genai_usage_to_text_usage);
-                    let captured = end.captured_into_tool_calls().unwrap_or_default();
-                    let tool_calls =
-                        captured.iter().map(genai_tool_call_to_conversation).collect::<Vec<_>>();
-                    Some(Ok(CloudDelta::Completed { tool_calls, stop_reason, usage }))
-                }
-            }
-            Ok(GenaiChatStreamEvent::ToolCallChunk(_))
-            | Ok(GenaiChatStreamEvent::ThoughtSignatureChunk(_))
-            | Ok(GenaiChatStreamEvent::Start) => None,
-            Err(error) => {
-                if let Some(trace) = trace.as_ref() {
-                    log_cloud_http_response_error(&trace_target, trace, &error);
-                }
-                Some(Err(map_genai_error("chat_stream", error)))
-            }
-        };
-        futures::future::ready(mapped)
-    });
-    // A stream that ends without its terminal event is not a finished reply: the
-    // text that arrived may be half an answer and a tool call in flight is lost,
-    // since native calls only finalize in the terminal event.
-    let tail_saw_terminal_event = Arc::clone(&saw_terminal_event);
-    let cut_off = stream::once(async move {
-        if tail_saw_terminal_event.load(Ordering::SeqCst) {
-            None
-        } else {
-            Some(Err(cut_off_stream(STREAM_WITHOUT_TERMINAL_EVENT)))
-        }
-    })
-    .filter_map(futures::future::ready);
+    Ok(Box::pin(cloud_deltas(
+        Box::pin(response.stream),
+        CloudStreamRules {
+            // genai ends a stream whose response body closed early exactly like a
+            // finished one. The Chat Completions and Anthropic streamers emit their
+            // end event only for the provider's terminal event, so a stream without
+            // it was cut off; the Responses streamer adds an end event without a
+            // stop reason instead.
+            synthesized_end_means_cut_off: matches!(target.adapter_kind, AdapterKind::OpenAIResp),
+            trace,
+            trace_target: target.clone(),
+        },
+    )))
+}
 
-    Ok(Box::pin(events.chain(cut_off)))
+type GenaiEventStream = std::pin::Pin<
+    Box<dyn futures::Stream<Item = Result<GenaiChatStreamEvent, genai::Error>> + Send>,
+>;
+
+/// What one cloud stream has to obey beyond what genai enforces.
+struct CloudStreamRules {
+    /// Whether an end event without a stop reason is genai's substitute for a
+    /// terminal event that never came (true for the Responses adapter only).
+    synthesized_end_means_cut_off: bool,
+    trace: Option<CloudHttpTraceContext>,
+    trace_target: ResolvedCloudModel,
+}
+
+/// genai's events as [`CloudDelta`]s, ended the way a reply must end:
+///
+/// - at the first error — genai keeps reading a provider's stream after it
+///   reported an error, so whatever follows is never looked at;
+/// - with an error when the provider's body ends without its terminal event:
+///   the text that arrived may be half an answer, and a tool call in flight is
+///   lost, since native calls only finalize in the terminal event.
+fn cloud_deltas(
+    events: GenaiEventStream,
+    rules: CloudStreamRules,
+) -> impl futures::Stream<Item = Result<CloudDelta, AppCoreError>> {
+    stream::unfold(
+        CloudStreamState { events, rules, saw_terminal_event: false, done: false },
+        |mut state| async move {
+            loop {
+                if state.done {
+                    return None;
+                }
+                match state.events.next().await {
+                    Some(Ok(GenaiChatStreamEvent::Chunk(chunk))) if !chunk.content.is_empty() => {
+                        return Some((Ok(CloudDelta::Content(chunk.content)), state));
+                    }
+                    Some(Ok(GenaiChatStreamEvent::ReasoningChunk(chunk)))
+                        if !chunk.content.is_empty() =>
+                    {
+                        return Some((Ok(CloudDelta::Reasoning(chunk.content)), state));
+                    }
+                    Some(Ok(GenaiChatStreamEvent::End(end))) => {
+                        state.saw_terminal_event = true;
+                        let stop_reason =
+                            end.captured_stop_reason.as_ref().map(|reason| reason.raw().to_owned());
+                        if stop_reason.is_none() && state.rules.synthesized_end_means_cut_off {
+                            return Some((Err(cut_off_stream(RESPONSES_STREAM_INCOMPLETE)), state));
+                        }
+                        // Read before `captured_into_tool_calls` consumes `end`.
+                        let usage = end.captured_usage.as_ref().and_then(genai_usage_to_text_usage);
+                        let captured = end.captured_into_tool_calls().unwrap_or_default();
+                        let tool_calls = captured
+                            .iter()
+                            .map(genai_tool_call_to_conversation)
+                            .collect::<Vec<_>>();
+                        let completed = CloudDelta::Completed { tool_calls, stop_reason, usage };
+                        return Some((Ok(completed), state));
+                    }
+                    // `Start` goes out before any network I/O and carries nothing.
+                    Some(Ok(
+                        GenaiChatStreamEvent::Start
+                        | GenaiChatStreamEvent::Chunk(_)
+                        | GenaiChatStreamEvent::ReasoningChunk(_)
+                        | GenaiChatStreamEvent::ToolCallChunk(_)
+                        | GenaiChatStreamEvent::ThoughtSignatureChunk(_),
+                    )) => continue,
+                    Some(Err(error)) => {
+                        state.done = true;
+                        if let Some(trace) = state.rules.trace.as_ref() {
+                            log_cloud_http_response_error(&state.rules.trace_target, trace, &error);
+                        }
+                        return Some((Err(map_genai_error("chat_stream", error)), state));
+                    }
+                    None => {
+                        state.done = true;
+                        let error = (!state.saw_terminal_event)
+                            .then(|| cut_off_stream(STREAM_WITHOUT_TERMINAL_EVENT));
+                        return error.map(|error| (Err(error), state));
+                    }
+                };
+            }
+        },
+    )
+}
+
+struct CloudStreamState {
+    events: GenaiEventStream,
+    rules: CloudStreamRules,
+    saw_terminal_event: bool,
+    /// An error ended the stream; the next poll yields nothing without waiting.
+    done: bool,
 }
 
 // Wording matters: `classify_llm_error` must not read either as transient — a
@@ -1960,6 +2005,33 @@ mod test {
                     assert!(tool_calls.is_empty());
                 }
                 other => panic!("the stream must end with the completion, got {other:?}"),
+            }
+        }
+
+        /// A provider that reports an error mid-stream may still close with
+        /// `[DONE]`. genai keeps reading past the error; the first one ends the
+        /// stream for slab, so nothing after it reaches a consumer.
+        #[tokio::test]
+        async fn a_stream_ends_at_its_first_error() {
+            let in_stream_error =
+                json!({ "error": { "message": "upstream failed", "type": "server_error", "code": null } })
+                    .to_string();
+            let fake = spawn_fake_cloud(
+                Reply::Sse(vec![
+                    chat_chunk(json!({ "content": "Hel" }), None),
+                    in_stream_error,
+                    chat_chunk(json!({ "content": "lo" }), None),
+                    "[DONE]".to_owned(),
+                ]),
+                Reply::Status(404, "no responses route"),
+            )
+            .await;
+
+            let events = stream_from_fake(&fake, AdapterKind::OpenAI, false).await;
+
+            match events.as_slice() {
+                [Ok(CloudDelta::Content(text)), Err(_)] if text == "Hel" => {}
+                other => panic!("the stream must end at the error, got {other:?}"),
             }
         }
 
