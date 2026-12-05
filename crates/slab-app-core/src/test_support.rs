@@ -88,6 +88,14 @@ pub(crate) struct RecordingRuntimeGateway {
     /// resolved context). Lets offline tests script the engine-resolved
     /// `n_ctx`/chat template the lifecycle path reports.
     scripted_load_status: Mutex<Option<RuntimeBackendStatus>>,
+    /// When set, `load_model` still records the spec but fails with the error
+    /// the function builds. Mirrors the runtime, which unloads the previous
+    /// model before loading the new one — a failed load leaves its slot empty.
+    scripted_load_error: Mutex<Option<fn() -> AppCoreError>>,
+    /// When set, `unload_model` still records the backend but fails with the
+    /// error the function builds (e.g. an empty runtime slot answering
+    /// `ModelNotLoaded`).
+    scripted_unload_error: Mutex<Option<fn() -> AppCoreError>>,
 }
 
 impl RecordingRuntimeGateway {
@@ -137,12 +145,50 @@ impl RecordingRuntimeGateway {
         *self.scripted_load_status.lock().unwrap_or_else(|error| error.into_inner()) = Some(status);
     }
 
+    /// Make every subsequent `load_model` call fail with the error `error`
+    /// builds (the spec is still recorded).
+    pub(crate) fn set_scripted_load_error(&self, error: fn() -> AppCoreError) {
+        *self.scripted_load_error.lock().unwrap_or_else(|error| error.into_inner()) = Some(error);
+    }
+
+    /// Make every subsequent `unload_model` call fail with the error `error`
+    /// builds (the backend is still recorded).
+    pub(crate) fn set_scripted_unload_error(&self, error: fn() -> AppCoreError) {
+        *self.scripted_unload_error.lock().unwrap_or_else(|error| error.into_inner()) = Some(error);
+    }
+
     fn record_chat_request(&self, request: RuntimeTextGenerationRequest) {
         self.chat_requests.lock().unwrap_or_else(|error| error.into_inner()).push(request);
     }
 
     fn unavailable() -> AppCoreError {
         AppCoreError::BackendNotReady("test runtime gateway is unavailable".to_owned())
+    }
+
+    /// The error the runtime answers when a backend's slot is already empty
+    /// (`ModelNotLoaded` → `failed_precondition`, code
+    /// `runtime_model_not_loaded`), in the shape the gRPC gateway hands to the
+    /// model services.
+    pub(crate) fn runtime_model_not_loaded() -> AppCoreError {
+        AppCoreError::RuntimeFailure {
+            message: "model is not loaded".to_owned(),
+            data: Box::new(crate::error::AppCoreErrorData::runtime_failure(
+                "runtime_model_not_loaded",
+                serde_json::json!({ "message": "model is not loaded" }),
+            )),
+        }
+    }
+
+    /// A load failure the runtime reports after taking the request (here: the
+    /// GGML engine rejecting the model file).
+    pub(crate) fn runtime_load_failed() -> AppCoreError {
+        AppCoreError::RuntimeFailure {
+            message: "failed to load model".to_owned(),
+            data: Box::new(crate::error::AppCoreErrorData::runtime_failure(
+                "runtime_ggml_engine",
+                serde_json::json!({ "message": "failed to load model" }),
+            )),
+        }
     }
 }
 
@@ -204,6 +250,11 @@ impl RuntimeInferenceGateway for RecordingRuntimeGateway {
         spec: &RuntimeBackendLoadSpec,
     ) -> Result<RuntimeBackendStatus, AppCoreError> {
         self.loads.lock().unwrap_or_else(|error| error.into_inner()).push(spec.clone());
+        if let Some(scripted_error) =
+            self.scripted_load_error.lock().unwrap_or_else(|error| error.into_inner()).take()
+        {
+            return Err((scripted_error)());
+        }
         if let Some(status) =
             self.scripted_load_status.lock().unwrap_or_else(|error| error.into_inner()).clone()
         {
@@ -223,6 +274,11 @@ impl RuntimeInferenceGateway for RecordingRuntimeGateway {
         backend_id: RuntimeBackendId,
     ) -> Result<RuntimeBackendStatus, AppCoreError> {
         self.unloads.lock().unwrap_or_else(|error| error.into_inner()).push(backend_id);
+        if let Some(scripted_error) =
+            self.scripted_unload_error.lock().unwrap_or_else(|error| error.into_inner()).take()
+        {
+            return Err((scripted_error)());
+        }
         Ok(RuntimeBackendStatus {
             backend: backend_id,
             status: "unloaded".to_owned(),

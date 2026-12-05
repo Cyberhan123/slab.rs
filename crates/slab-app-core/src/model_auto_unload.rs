@@ -208,6 +208,50 @@ impl ModelAutoUnloadManager {
             .await;
     }
 
+    /// An explicit load or switch failed after the request reached the
+    /// runtime. The runtime loads "unload old, then load new", so the
+    /// backend's slot is now empty: stop claiming the previous model is
+    /// resident and drop its replay plan — the next conversation loads the
+    /// model again through the normal load path. Auto-reload failures do not
+    /// come through here; that path keeps its plan and retries on the next
+    /// request.
+    pub async fn notify_explicit_load_failed(&self, backend_id: RuntimeBackendId) {
+        let backend = backend_id;
+        let was_tracked = {
+            let mut states = self.states.lock().await;
+            let state = states.entry(backend).or_default();
+            let was_tracked = state.resident || state.replay_plan.is_some();
+            state.idle_seq = state.idle_seq.saturating_add(1);
+            state.auto_unloaded = false;
+            state.resident = false;
+            state.last_access_seq = self.next_access_seq();
+            state.replay_plan = None;
+            was_tracked
+        };
+
+        if !was_tracked {
+            return;
+        }
+
+        info!(backend = %backend, "explicit model load failed; backend reset to not loaded");
+        // The previous model really left the runtime, so the mirrors that
+        // tracked it (the GPU ledger) are cleared like any other unload.
+        self.gpu_scheduler
+            .hooks()
+            .dispatch_before_unload(&slab_gpu_memory_scheduler::UnloadContext {
+                backend,
+                reason: slab_gpu_memory_scheduler::UnloadReason::Manual,
+            })
+            .await;
+        self.gpu_scheduler
+            .hooks()
+            .dispatch_after_unload(&slab_gpu_memory_scheduler::UnloadContext {
+                backend,
+                reason: slab_gpu_memory_scheduler::UnloadReason::Manual,
+            })
+            .await;
+    }
+
     pub async fn ensure_idle_for_manual_unload(
         &self,
         backend_id: RuntimeBackendId,
@@ -1257,6 +1301,70 @@ mod tests {
             hook.events(),
             vec![HookEvent::AfterUnload(slab_gpu_memory_scheduler::UnloadReason::Manual)]
         );
+    }
+
+    /// RUN-06: a load the runtime answered with a failure leaves the slot
+    /// empty. The backend goes back to "not loaded" — no resident flag and no
+    /// replay plan — so an inference acquire does not attempt a replay reload;
+    /// the normal load path owns the next load.
+    #[tokio::test]
+    async fn explicit_load_failure_resets_backend_to_not_loaded() {
+        let (app, hook, spec) = lifecycle_app().await;
+        app.auto_unload
+            .notify_model_loaded(ModelReplayPlan {
+                backend_id: RuntimeBackendId::GgmlLlama,
+                model_id: Some("m".to_owned()),
+                load_spec: spec,
+                chat_template: None,
+            })
+            .await;
+        // Also make the state "replayable": the reset must clear that too.
+        app.auto_unload
+            .mark_replayable_unloaded(
+                RuntimeBackendId::GgmlLlama,
+                slab_gpu_memory_scheduler::UnloadReason::MemoryPressure,
+            )
+            .await;
+
+        app.auto_unload.notify_explicit_load_failed(RuntimeBackendId::GgmlLlama).await;
+
+        assert_eq!(
+            app.auto_unload.backend_resident(RuntimeBackendId::GgmlLlama).await,
+            Some(false)
+        );
+        assert!(
+            app.auto_unload.snapshot_for_model(RuntimeBackendId::GgmlLlama, "m").await.is_none(),
+            "the replay plan is gone"
+        );
+        assert_eq!(
+            hook.events(),
+            vec![
+                HookEvent::AfterUnload(slab_gpu_memory_scheduler::UnloadReason::MemoryPressure),
+                HookEvent::BeforeUnload(slab_gpu_memory_scheduler::UnloadReason::Manual),
+                HookEvent::AfterUnload(slab_gpu_memory_scheduler::UnloadReason::Manual),
+            ]
+        );
+
+        app.auto_unload
+            .acquire_for_inference(RuntimeBackendId::GgmlLlama)
+            .await
+            .expect("no reload is attempted");
+        assert!(app.runtime.loads().is_empty());
+    }
+
+    /// A failed load on a backend that never held a model has nothing to
+    /// reset: no unload is announced for a model that was not there.
+    #[tokio::test]
+    async fn explicit_load_failure_on_empty_backend_fires_no_unload_hooks() {
+        let (app, hook, _spec) = lifecycle_app().await;
+
+        app.auto_unload.notify_explicit_load_failed(RuntimeBackendId::GgmlLlama).await;
+
+        assert_eq!(
+            app.auto_unload.backend_resident(RuntimeBackendId::GgmlLlama).await,
+            Some(false)
+        );
+        assert!(hook.events().is_empty());
     }
 
     #[tokio::test]
