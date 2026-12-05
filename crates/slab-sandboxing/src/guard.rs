@@ -15,7 +15,7 @@ pub enum FilesystemEnforcement {
     /// denied paths and globs.
     OsEnforced,
     /// Nothing but the guard stands between the command and the user's files: the Windows
-    /// Job-only path.
+    /// Job-only path, and macOS with `sandbox-exec` turned off.
     LexicalOnly,
 }
 
