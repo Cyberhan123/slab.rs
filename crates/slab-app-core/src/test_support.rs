@@ -207,6 +207,12 @@ impl RecordingRuntimeGateway {
         self
     }
 
+    /// In-place variant of [`Self::with_scripted_stream`] for tests that get
+    /// the gateway already wrapped in an `Arc` (e.g. `TestAppCore::runtime`).
+    pub(crate) fn set_scripted_stream(&self, chunks: Vec<RuntimeTextGenerationChunk>) {
+        *self.scripted_stream.lock().unwrap_or_else(|error| error.into_inner()) = Some(chunks);
+    }
+
     /// Snapshot of every text-generation request observed via `chat` /
     /// `chat_stream` (arrival order).
     pub(crate) fn chat_requests(&self) -> Vec<RuntimeTextGenerationRequest> {

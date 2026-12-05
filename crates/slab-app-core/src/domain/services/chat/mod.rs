@@ -868,4 +868,107 @@ mod test {
 
         assert!(matches!(result, Err(AppCoreError::BadRequestData { .. })));
     }
+
+    /// A local catalog model on an available backend, for tests that script
+    /// the runtime's stream. Returns the model id.
+    async fn streaming_model(app: &crate::test_support::TestAppCore, file_name: &str) -> String {
+        app.runtime.allow_backend(slab_types::RuntimeBackendId::GgmlLlama);
+        let model_path = app.write_model_file(file_name);
+        app.model
+            .create_model(crate::test_support::ready_local_llama_command(file_name, &model_path))
+            .await
+            .expect("create model")
+            .id
+    }
+
+    /// Every frame of a streaming chat completion for `model_id`.
+    async fn stream_frames(app: &crate::test_support::TestAppCore, model_id: &str) -> Vec<String> {
+        use futures::StreamExt;
+
+        let mut command = make_command("user", "hello");
+        command.model = model_id.to_owned();
+        command.common.stream = true;
+        let ChatCompletionOutput::Stream(mut stream) = ChatService::new(app.model_state.clone())
+            .create_chat_completion(command)
+            .await
+            .expect("the stream starts")
+        else {
+            panic!("expected a stream");
+        };
+        let mut frames = Vec::new();
+        while let Some(frame) = stream.next().await {
+            frames.push(frame);
+        }
+        frames
+    }
+
+    /// The string at `pointer` in a stream frame that is a JSON object.
+    fn frame_str(frame: &str, pointer: &str) -> Option<String> {
+        let value = frame.parse::<serde_json::Value>().ok()?;
+        value.pointer(pointer)?.as_str().map(str::to_owned)
+    }
+
+    /// RUN-05: the runtime cuts a generation off when the model under it is
+    /// replaced, and its stream then just ends. No finish reason may be
+    /// invented for the text that arrived — the stream ends with an error, so
+    /// the truncated reply is not taken for a complete one.
+    #[tokio::test]
+    async fn local_stream_without_a_terminal_event_ends_with_an_error() {
+        use crate::domain::ports::RuntimeTextGenerationChunk;
+
+        let app = crate::test_support::TestAppCore::new().await;
+        let model_id = streaming_model(&app, "cut-off-stream.gguf").await;
+        app.runtime.set_scripted_stream(vec![
+            RuntimeTextGenerationChunk { delta: "hel".to_owned(), ..Default::default() },
+            RuntimeTextGenerationChunk { delta: "lo".to_owned(), ..Default::default() },
+        ]);
+
+        let frames = stream_frames(&app, &model_id).await;
+
+        let text: String = frames
+            .iter()
+            .filter_map(|frame| frame_str(frame, "/choices/0/delta/content"))
+            .collect();
+        assert_eq!(text, "hello", "the text forwarded before the cut-off still arrives");
+        let error = frames
+            .iter()
+            .find_map(|frame| frame_str(frame, "/error/message"))
+            .expect("the stream ends with an error");
+        assert!(error.contains("without a terminal event"), "{error}");
+        assert!(
+            frames.iter().all(|frame| frame_str(frame, "/choices/0/finish_reason").is_none()),
+            "no finish reason is invented: {frames:?}"
+        );
+    }
+
+    /// A stream the runtime finished properly — a terminal event, with or
+    /// without a finish reason of its own — ends with a finish chunk and no
+    /// error.
+    #[tokio::test]
+    async fn local_stream_with_a_terminal_event_finishes_normally() {
+        use crate::domain::ports::RuntimeTextGenerationChunk;
+
+        for (reason, expected) in [(Some("length"), "length"), (None, "stop")] {
+            let app = crate::test_support::TestAppCore::new().await;
+            let model_id = streaming_model(&app, "finished-stream.gguf").await;
+            app.runtime.set_scripted_stream(vec![
+                RuntimeTextGenerationChunk { delta: "hi".to_owned(), ..Default::default() },
+                RuntimeTextGenerationChunk {
+                    done: true,
+                    finish_reason: reason.map(str::to_owned),
+                    ..Default::default()
+                },
+            ]);
+
+            let frames = stream_frames(&app, &model_id).await;
+
+            assert!(
+                frames.iter().all(|frame| frame_str(frame, "/error/message").is_none()),
+                "no error for reason {reason:?}: {frames:?}"
+            );
+            let finish =
+                frames.iter().find_map(|frame| frame_str(frame, "/choices/0/finish_reason"));
+            assert_eq!(finish.as_deref(), Some(expected), "reason {reason:?}");
+        }
+    }
 }

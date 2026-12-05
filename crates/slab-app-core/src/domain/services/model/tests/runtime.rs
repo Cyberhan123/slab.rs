@@ -278,6 +278,61 @@ async fn model_runtime_rejects_manual_unload_while_inference_active() {
     assert!(app.runtime.unloads().is_empty());
 }
 
+/// RUN-05: the runtime replaces its engine on every load, so a load onto a
+/// backend with requests in flight cuts their generation off. It is refused
+/// the same way a manual unload is, and nothing is loaded over the running
+/// requests.
+#[tokio::test]
+async fn model_runtime_rejects_load_and_switch_while_inference_active() {
+    let app = TestAppCore::new().await;
+    let x_path = app.write_model_file("busy-load-x.gguf");
+    let y_path = app.write_model_file("busy-load-y.gguf");
+    let x = app
+        .model
+        .create_model(ready_local_llama_command("busy-load-x", &x_path))
+        .await
+        .expect("create x");
+    let y = app
+        .model
+        .create_model(ready_local_llama_command("busy-load-y", &y_path))
+        .await
+        .expect("create y");
+    app.runtime.allow_backend(RuntimeBackendId::GgmlLlama);
+    app.model.load_model(load_command(&x.id)).await.expect("load x");
+    let _guard = app.auto_unload.acquire(RuntimeBackendId::GgmlLlama).await;
+
+    let load = app
+        .model
+        .load_model(load_command(&y.id))
+        .await
+        .expect_err("a load onto a busy backend is refused");
+    let switch = app
+        .model
+        .switch_model(load_command(&y.id))
+        .await
+        .expect_err("a switch onto a busy backend is refused");
+    // The `turn/start` preload takes the same path.
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    let preload = app
+        .model
+        .ensure_model_loaded_with_progress(load_command(&y.id), tx)
+        .await
+        .expect_err("a preload onto a busy backend is refused");
+    for error in [&load, &switch, &preload] {
+        assert!(
+            matches!(error, AppCoreError::Conflict(message)
+                if message.contains("active inference") && message.contains("ggml.llama")),
+            "unexpected error: {error}"
+        );
+    }
+
+    assert_eq!(app.runtime.loads().len(), 1, "nothing was loaded over the running requests");
+    assert!(
+        app.model.runtime_state_for_model(&x).await.expect("runtime state").loaded,
+        "x stays resident"
+    );
+}
+
 /// RUN-06: the runtime loads "unload old, then load new", so a failed switch
 /// leaves its slot empty. The backend must stop claiming the previous model
 /// is resident, and the next conversation must load it again through the

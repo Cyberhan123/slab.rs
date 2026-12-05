@@ -58,7 +58,7 @@ impl ModelService {
         let backend_id = resolve_unload_backend(&self.model_state, &command).await?;
         info!(backend = %backend_id, model_id = ?command.model_id, "unloading model");
 
-        self.model_state.auto_unload().ensure_idle_for_manual_unload(backend_id).await?;
+        self.model_state.auto_unload().ensure_backend_idle(backend_id).await?;
         self.model_state
             .gpu_scheduler()
             .hooks()

@@ -1374,9 +1374,11 @@ impl GGMLLlamaEngine {
             }
 
             if effectively_completed && !forward_failed && !stream_error && !cancelled {
-                let finish_reason = terminal_finish_reason
-                    .clone()
-                    .or_else(|| stop_matched.then(|| "stop".to_owned()));
+                let finish_reason = finished_stream_reason(
+                    terminal_finish_reason.as_deref(),
+                    stop_matched,
+                    completed,
+                );
                 if let Some(finish_reason) = finish_reason {
                     if let Some(trace_context) = agent_trace.as_ref() {
                         record_json_from_context(
@@ -1488,9 +1490,37 @@ impl GGMLLlamaEngine {
             if effectively_completed && !forward_failed && !stream_error {
                 // `Done` is the client's stream-end signal. Sent only after the
                 // session was committed above, so a follow-on inference sees a
-                // Ready binding. Ignore send errors: `forward_failed` is no
-                // longer read after this point.
+                // Ready binding. Ignore send errors: nobody is left to read
+                // them.
                 let _ = stream_tx.send(BaseStreamChunk::Done).await;
+            } else if stream_cut_off(
+                completed,
+                stop_matched,
+                stream_error,
+                cancelled,
+                forward_failed,
+            ) {
+                // The worker's stream closed before the generation finished:
+                // the engine was replaced or the session dropped under it. The
+                // text forwarded so far is a truncated reply, so the stream
+                // ends with an error instead of just ending. Like `Done`, only
+                // once the session above is resolved.
+                if let Some(trace_context) = agent_trace.as_ref() {
+                    record_json_from_context(
+                        trace_context,
+                        "slab-runtime",
+                        "llama_stream_interrupted",
+                        serde_json::json!({
+                            "forwarded": generated,
+                        }),
+                    );
+                }
+                warn!(
+                    session_id = sid,
+                    "llama stream ended before the generation finished; reporting an error"
+                );
+                let _ =
+                    stream_tx.send(BaseStreamChunk::Error(STREAM_CUT_OFF_MESSAGE.to_owned())).await;
             }
         });
 
@@ -1907,6 +1937,44 @@ fn reasoning_event_payload(reasoning: String) -> serde_json::Value {
     .expect("llama stream reasoning event should serialize")
 }
 
+/// What the forward task of `dispatch_inference_stream` sends when the
+/// worker's stream closed before the generation finished.
+const STREAM_CUT_OFF_MESSAGE: &str = "model generation was interrupted before it finished";
+
+/// The finish reason the forward task reports for a generation that finished:
+/// the worker's own when it sent a `Stop`, `"stop"` when a stop sequence
+/// matched on this side, and `"length"` when the worker finished without a
+/// `Stop` — it does so when the context (or the token budget) ran out, which
+/// truncated the generation. Never `None`: the client has to be able to tell
+/// a finished stream from one that was cut off.
+fn finished_stream_reason(
+    worker_reason: Option<&str>,
+    stop_matched: bool,
+    completed: bool,
+) -> Option<String> {
+    if let Some(reason) = worker_reason {
+        return Some(reason.to_owned());
+    }
+    if stop_matched {
+        return Some("stop".to_owned());
+    }
+    completed.then(|| "length".to_owned())
+}
+
+/// Whether the forwarding loop ended with the generation unfinished for a
+/// reason the client has to hear about: the worker's stream — or the cancel
+/// channel — closed before a `Done`. A user cancel and a client that stopped
+/// reading end the stream quietly.
+fn stream_cut_off(
+    completed: bool,
+    stop_matched: bool,
+    stream_error: bool,
+    cancelled: bool,
+    forward_failed: bool,
+) -> bool {
+    !(completed || stop_matched) && !stream_error && !cancelled && !forward_failed
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -2269,5 +2337,50 @@ mod stop_sequence_tests {
         assert_eq!(hold_back, "我".len());
         assert!(generated.is_char_boundary(safe_end));
         assert_eq!(&generated[safe_end..], "我");
+    }
+}
+
+#[cfg(test)]
+mod stream_tail_tests {
+    use super::{finished_stream_reason, stream_cut_off};
+
+    #[test]
+    fn a_finished_generation_always_reports_a_finish_reason() {
+        assert_eq!(
+            finished_stream_reason(Some("stop"), false, true).as_deref(),
+            Some("stop"),
+            "the worker's own reason wins"
+        );
+        assert_eq!(finished_stream_reason(Some("length"), false, true).as_deref(), Some("length"));
+        // RUN-05: the worker ends a generation that ran out of context (or
+        // budget) with `Done` and no `Stop`. That is a truncation.
+        assert_eq!(
+            finished_stream_reason(None, false, true).as_deref(),
+            Some("length"),
+            "a finished generation without a worker reason is a truncation"
+        );
+        assert_eq!(
+            finished_stream_reason(None, true, false).as_deref(),
+            Some("stop"),
+            "a stop sequence matched on this side"
+        );
+        assert_eq!(
+            finished_stream_reason(None, false, false),
+            None,
+            "nothing is reported for a generation that did not finish"
+        );
+    }
+
+    #[test]
+    fn only_a_cut_off_stream_is_reported_as_one() {
+        // RUN-05: the worker's stream closed before `Done` — the engine was
+        // replaced under it. The client must hear about it.
+        assert!(stream_cut_off(false, false, false, false, false));
+        // Every way a stream ends on purpose stays quiet.
+        assert!(!stream_cut_off(true, false, false, false, false), "finished");
+        assert!(!stream_cut_off(false, true, false, false, false), "stop sequence matched");
+        assert!(!stream_cut_off(false, false, true, false, false), "the worker reported an error");
+        assert!(!stream_cut_off(false, false, false, true, false), "the user cancelled");
+        assert!(!stream_cut_off(false, false, false, false, true), "the client stopped reading");
     }
 }

@@ -325,7 +325,10 @@ impl ModelAutoUnloadManager {
             .await;
     }
 
-    pub async fn ensure_idle_for_manual_unload(
+    /// The busy check a manual unload and an explicit load share: the runtime
+    /// replaces its engine on every load, so either would cut off the requests
+    /// generating on the backend.
+    pub async fn ensure_backend_idle(
         &self,
         backend_id: RuntimeBackendId,
     ) -> Result<(), AppCoreError> {
@@ -743,6 +746,10 @@ impl ModelAutoUnloadManager {
     /// auto-reload of the same model, typically); then nothing is loaded
     /// again.
     ///
+    /// With requests generating on the backend the load is refused (`Conflict`)
+    /// like a manual unload is. An auto-reload never comes through here — the
+    /// request that triggers it holds a reference of its own.
+    ///
     /// A load the runtime answered with a failure leaves the backend's slot
     /// empty (it unloads the previous model first), so the backend goes back
     /// to "not loaded": no resident flag and no replay plan, the next
@@ -789,6 +796,10 @@ impl ModelAutoUnloadManager {
             );
             return Ok(status);
         }
+
+        // Checked under the load lock, so it also covers a request that started
+        // generating on the backend while this call queued.
+        self.ensure_backend_idle(backend).await?;
 
         let result = self.load_holding_lock(load_spec, model_id).await;
         if let Err(error) = &result
@@ -1760,11 +1771,11 @@ mod tests {
         assert_eq!(app.auto_unload.backend_resident(RuntimeBackendId::GgmlLlama).await, Some(true));
     }
 
-    /// RUN-15: waiting only skips the load when what the backend ended up
-    /// with is the very load that was asked for. An explicit load of another
-    /// model still runs once the in-flight reload is over.
+    /// RUN-05: once an in-flight reload is over, the request it served is
+    /// generating on the backend. A load of another model queued behind that
+    /// reload would replace the engine under it, so it is refused.
     #[tokio::test]
-    async fn explicit_load_of_another_model_still_runs_after_an_in_flight_reload() {
+    async fn explicit_load_of_another_model_is_refused_behind_an_in_flight_reload() {
         use crate::domain::models::ModelLoadCommand;
         use crate::test_support::ready_local_llama_command;
 
@@ -1806,20 +1817,79 @@ mod tests {
         assert_eq!(app.runtime.loads().len(), 2);
 
         gate.release();
-        tokio::time::timeout(Duration::from_secs(10), request)
+        // Bound by name so the request keeps its reference while the queued
+        // load gets its answer.
+        let _generating = tokio::time::timeout(Duration::from_secs(10), request)
             .await
             .expect("request finishes")
             .expect("request task joins")
             .expect("the request's reload succeeds");
-        tokio::time::timeout(Duration::from_secs(10), explicit)
+        let error = tokio::time::timeout(Duration::from_secs(10), explicit)
             .await
             .expect("explicit load finishes")
             .expect("explicit load task joins")
-            .expect("the switch to y succeeds");
-        assert_eq!(app.runtime.loads().len(), 3, "x, the reload of x, then y");
+            .expect_err("a load over a generating request is refused");
         assert!(
-            app.model.runtime_state_for_model(&y).await.expect("runtime state").loaded,
-            "y is the resident model"
+            matches!(&error, AppCoreError::Conflict(message) if message.contains("active inference")),
+            "unexpected error: {error}"
+        );
+        assert_eq!(app.runtime.loads().len(), 2, "nothing was loaded over the request");
+        assert!(
+            app.model.runtime_state_for_model(&x).await.expect("runtime state").loaded,
+            "x is still the resident model"
+        );
+    }
+
+    /// RUN-15: explicit loads on one backend run one at a time, and one that
+    /// asks for a different model than the load it queued behind still runs.
+    #[tokio::test]
+    async fn explicit_loads_on_one_backend_run_one_at_a_time() {
+        use crate::domain::models::ModelLoadCommand;
+        use crate::test_support::ready_local_llama_command;
+
+        let app = TestAppCore::new().await;
+        app.runtime.allow_backend(RuntimeBackendId::GgmlLlama);
+        let mut models = Vec::new();
+        for file_name in ["queued-a.gguf", "queued-b.gguf", "queued-c.gguf"] {
+            let model_path = app.write_model_file(file_name);
+            models.push(
+                app.model
+                    .create_model(ready_local_llama_command(file_name, &model_path))
+                    .await
+                    .expect("create model"),
+            );
+        }
+        let command = |model_id: &str| ModelLoadCommand {
+            model_id: Some(model_id.to_owned()),
+            backend_id: None,
+            model_path: None,
+            num_workers: None,
+        };
+        app.model.load_model(command(&models[0].id)).await.expect("load the first model");
+        let gate = app.runtime.hold_loads();
+
+        let service = app.model.clone();
+        let second_command = command(&models[1].id);
+        let second = tokio::spawn(async move { service.load_model(second_command).await });
+        gate.wait_for_calls(1).await;
+        let service = app.model.clone();
+        let third_command = command(&models[2].id);
+        let third = tokio::spawn(async move { service.load_model(third_command).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(app.runtime.loads().len(), 2, "the third load queues behind the second");
+
+        gate.release();
+        for load in [second, third] {
+            tokio::time::timeout(Duration::from_secs(10), load)
+                .await
+                .expect("load finishes")
+                .expect("load task joins")
+                .expect("the load succeeds");
+        }
+        assert_eq!(app.runtime.loads().len(), 3, "each queued load still runs");
+        assert!(
+            app.model.runtime_state_for_model(&models[2]).await.expect("runtime state").loaded,
+            "the last model loaded is the resident one"
         );
     }
 
