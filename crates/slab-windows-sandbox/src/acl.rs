@@ -26,8 +26,9 @@ use std::path::Path;
 
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::{
-    BuildTrusteeWithSidW, DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
-    SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_W,
+    ACCESS_MODE, BuildTrusteeWithSidW, DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS,
+    GetNamedSecurityInfoW, REVOKE_ACCESS, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
+    TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
     ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation, AddMandatoryAce,
@@ -250,7 +251,42 @@ pub(crate) fn grant_appcontainer_write(
             .map_err(|e| WindowsSandboxError::SetupFailed(format!("create_dir_all: {e}")))?;
     }
 
-    // Read the existing DACL so the grant-ACE merges in without stripping the owner's access.
+    merge_dacl_entry(path, explicit_access(GRANT_ACCESS, APPCONTAINER_GRANT_MASK, package_sid))
+}
+
+/// The inverse of [`grant_appcontainer_write`]: drop the package SID's explicit grant from
+/// `path`. `SetNamedSecurityInfoW` propagates the removal to the subtree the same way it
+/// propagated the grant, so children lose their inherited copy. Nothing else changes — the
+/// owner's ACEs stay, and so does the Low mandatory label. A path that no longer exists has
+/// nothing to revoke.
+pub(crate) fn revoke_appcontainer_write(
+    path: &Path,
+    package_sid: PSID,
+) -> Result<(), WindowsSandboxError> {
+    if !path.exists() {
+        return Ok(());
+    }
+    merge_dacl_entry(path, explicit_access(REVOKE_ACCESS, 0, package_sid))
+}
+
+/// One inheritable explicit-access entry for a trustee.
+fn explicit_access(mode: ACCESS_MODE, mask: u32, sid: PSID) -> EXPLICIT_ACCESS_W {
+    let mut trustee: TRUSTEE_W = unsafe { zeroed() };
+    // SAFETY: `trustee` is a zeroed, valid `TRUSTEE_W`; the function only fills in its fields
+    // with the `sid` pointer, whose owner outlives the call.
+    unsafe { BuildTrusteeWithSidW(&mut trustee, sid) };
+    EXPLICIT_ACCESS_W {
+        grfAccessPermissions: mask,
+        grfAccessMode: mode,
+        grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        Trustee: trustee,
+    }
+}
+
+/// Merge `entry` into `path`'s DACL, keeping every other ACE (the owner's access included), and
+/// let `SetNamedSecurityInfoW` propagate the change to the existing subtree.
+fn merge_dacl_entry(path: &Path, entry: EXPLICIT_ACCESS_W) -> Result<(), WindowsSandboxError> {
+    // Read the existing DACL so the entry merges in without stripping the owner's access.
     let wide = wide_path(path);
     let mut existing_dacl: *mut ACL = std::ptr::null_mut();
     let mut existing_sd: *mut c_void = std::ptr::null_mut();
@@ -272,19 +308,9 @@ pub(crate) fn grant_appcontainer_write(
         )));
     }
 
-    // SID-based trustee + inheritable GRANT_ACCESS entry with the full-access mask.
-    let mut trustee: TRUSTEE_W = unsafe { zeroed() };
-    unsafe { BuildTrusteeWithSidW(&mut trustee, package_sid) };
-    let ea = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: APPCONTAINER_GRANT_MASK,
-        grfAccessMode: GRANT_ACCESS,
-        grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-        Trustee: trustee,
-    };
-
     let old_acl = if existing_dacl.is_null() { std::ptr::null() } else { existing_dacl };
     let mut new_dacl: *mut ACL = std::ptr::null_mut();
-    let err = unsafe { SetEntriesInAclW(1, &ea, old_acl, &mut new_dacl) };
+    let err = unsafe { SetEntriesInAclW(1, &entry, old_acl, &mut new_dacl) };
     unsafe {
         if !existing_sd.is_null() {
             LocalFree(existing_sd as _);
@@ -310,7 +336,7 @@ pub(crate) fn grant_appcontainer_write(
     unsafe { LocalFree(new_dacl as _) };
     if err != 0 {
         return Err(WindowsSandboxError::WindowsApi(format!(
-            "SetNamedSecurityInfoW(DACL grant) failed: code {err}"
+            "SetNamedSecurityInfoW(DACL) failed: code {err}"
         )));
     }
     Ok(())
@@ -531,5 +557,117 @@ mod tests {
         let target = dir.path().join("workspace");
         std::fs::create_dir_all(&target).unwrap();
         grant_appcontainer_write(&target, sid.as_psid()).expect("grant AppContainer package SID");
+    }
+
+    /// `(total ACEs, ACEs naming sid, explicit ACEs naming sid)` in `path`'s DACL. Reading a DACL
+    /// needs no elevation (the owner may), so these counts can be asserted in a plain test run.
+    fn dacl_counts(path: &Path, sid: PSID) -> (usize, usize, usize) {
+        use windows_sys::Win32::Security::{ACCESS_ALLOWED_ACE, INHERITED_ACE};
+        use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+
+        let wide = wide_path(path);
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        let err = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        assert_eq!(err, 0, "read the DACL of {}", path.display());
+
+        let mut counts = (0, 0, 0);
+        if !dacl.is_null() {
+            let mut size_info: ACL_SIZE_INFORMATION = unsafe { zeroed() };
+            let ok = unsafe {
+                GetAclInformation(
+                    dacl,
+                    &mut size_info as *mut ACL_SIZE_INFORMATION as *mut c_void,
+                    size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                )
+            };
+            assert_ne!(ok, 0, "ACL size information of {}", path.display());
+            for index in 0..size_info.AceCount {
+                let mut ace: *mut c_void = std::ptr::null_mut();
+                let ok = unsafe { GetAce(dacl, index, &mut ace) };
+                if ok == 0 || ace.is_null() {
+                    continue;
+                }
+                counts.0 += 1;
+                let header = unsafe { &*(ace as *const ACE_HEADER) };
+                if header.AceType != ACCESS_ALLOWED_ACE_TYPE as u8 {
+                    continue;
+                }
+                // ACCESS_ALLOWED_ACE: header (4) + mask (4), then the SID.
+                let allowed = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
+                let ace_sid = &allowed.SidStart as *const u32 as PSID;
+                if unsafe { EqualSid(ace_sid, sid) } != 0 {
+                    counts.1 += 1;
+                    if header.AceFlags & INHERITED_ACE as u8 == 0 {
+                        counts.2 += 1;
+                    }
+                }
+            }
+        }
+        if !sd.is_null() {
+            unsafe { LocalFree(sd as _) };
+        }
+        counts
+    }
+
+    #[test]
+    fn revoke_removes_the_package_grant_and_its_inherited_copies() {
+        let sid = crate::appcontainer::PackageSid::from_fingerprint("test-revoke").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        let sub = root.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        grant_appcontainer_write(&root, sid.as_psid()).unwrap();
+        assert_eq!(dacl_counts(&root, sid.as_psid()).2, 1, "the grant is explicit on the root");
+        assert_eq!(dacl_counts(&sub, sid.as_psid()).1, 1, "the grant reaches the existing subtree");
+
+        revoke_appcontainer_write(&root, sid.as_psid()).unwrap();
+        assert_eq!(dacl_counts(&root, sid.as_psid()).2, 0, "the explicit grant is gone");
+        assert_eq!(dacl_counts(&sub, sid.as_psid()).1, 0, "and so are the inherited copies");
+    }
+
+    #[test]
+    fn revoke_leaves_the_other_aces_alone() {
+        let sid = crate::appcontainer::PackageSid::from_fingerprint("test-revoke-others").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let before = dacl_counts(&root, sid.as_psid()).0;
+
+        grant_appcontainer_write(&root, sid.as_psid()).unwrap();
+        revoke_appcontainer_write(&root, sid.as_psid()).unwrap();
+
+        assert_eq!(dacl_counts(&root, sid.as_psid()).0, before, "the owner's ACEs are untouched");
+    }
+
+    #[test]
+    fn revoking_a_grant_that_was_never_made_succeeds() {
+        let sid = crate::appcontainer::PackageSid::from_fingerprint("test-revoke-fresh").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("workspace");
+        std::fs::create_dir_all(&target).unwrap();
+        revoke_appcontainer_write(&target, sid.as_psid())
+            .expect("nothing to revoke is not an error");
+    }
+
+    #[test]
+    fn revoking_a_path_that_is_gone_is_a_no_op() {
+        let sid = crate::appcontainer::PackageSid::from_fingerprint("test-revoke-missing").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        revoke_appcontainer_write(&dir.path().join("gone"), sid.as_psid())
+            .expect("a missing path has nothing to revoke");
     }
 }

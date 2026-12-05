@@ -24,7 +24,7 @@ use std::ffi::{OsString, c_void};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -208,6 +208,55 @@ pub async fn run_daemon(
     Ok(())
 }
 
+/// Remove the package-SID grant from every root a previous provision granted — as recorded in the
+/// marker — that this provision does not grant. Grants older than the marker's record, and a
+/// marker that cannot be read, leave nothing to go by: those roots stay as they are.
+fn revoke_stale_grants(
+    state: &ConnectionState,
+    writable_roots: &[PathBuf],
+    key_fingerprint: &str,
+) -> Result<(), WindowsSandboxError> {
+    let package_sid = state.wfp.package_sid.as_psid();
+    match crate::marker::read_marker(&state.marker_path) {
+        Ok(Some(previous)) if previous.key_fingerprint == key_fingerprint => {
+            for root in stale_grants(&previous.writable_roots_lowered, writable_roots) {
+                tracing::info!(
+                    root = %root.display(),
+                    "taking back the sandbox grant of a previously provisioned root"
+                );
+                acl::revoke_appcontainer_write(&root, package_sid)?;
+            }
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+        Err(error) => {
+            tracing::warn!(%error, "sandbox marker is unreadable; earlier grants are left in place");
+            Ok(())
+        }
+    }
+}
+
+/// The roots that were provisioned before and are not provisioned now.
+fn stale_grants(previous: &[PathBuf], current: &[PathBuf]) -> Vec<PathBuf> {
+    previous
+        .iter()
+        .filter(|root| !current.iter().any(|other| same_root(root, other)))
+        .cloned()
+        .collect()
+}
+
+/// Whether two paths denote the same directory: resolved through the filesystem while both exist
+/// (case, relative segments, links), otherwise compared as case-folded strings without a
+/// trailing separator.
+fn same_root(a: &Path, b: &Path) -> bool {
+    fn resolve(path: &Path) -> PathBuf {
+        dunce::canonicalize(path).unwrap_or_else(|_| {
+            PathBuf::from(path.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase())
+        })
+    }
+    resolve(a) == resolve(b)
+}
+
 /// Record the daemon's owner-driven shutdown in the unified sandbox audit log (the daemon's stderr
 /// is hidden, so this is the only observable trace). Covers both the normal owner-exited path and
 /// the fail-closed cannot-watch-owner startup refusal (distinguished by `error`).
@@ -278,6 +327,11 @@ async fn handle_connection(
                 ) {
                     return Err(WindowsSandboxError::HmacMismatch);
                 }
+                // The package SID is shared by every workspace of this user, so a grant left on a
+                // root that was provisioned before would let this workspace's child write there.
+                // Take those grants back before the new ones go on (fail-closed: a grant that
+                // cannot be taken back blocks provisioning instead of lingering).
+                revoke_stale_grants(&state, &writable_roots, &key_fingerprint)?;
                 // Apply integrity labels: lower writable roots (so the Low-IL child can write its
                 // workspace) + deny-write-Low on protected paths. Fail-closed on any ACL error.
                 for root in &writable_roots {
@@ -990,5 +1044,41 @@ mod tests {
             text.contains("systemroot=") && text.contains("path="),
             "the daemon's own environment must be inherited: {text}"
         );
+    }
+
+    #[test]
+    fn stale_grants_are_the_roots_that_are_not_provisioned_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let c = dir.path().join("c");
+
+        let previous = vec![a.clone(), b.clone()];
+        let current = vec![b.clone(), c.clone()];
+        assert_eq!(stale_grants(&previous, &current), vec![a.clone()]);
+        assert_eq!(stale_grants(&previous, &[]).len(), 2);
+        assert!(
+            stale_grants(std::slice::from_ref(&a), std::slice::from_ref(&a)).is_empty(),
+            "a root provisioned again is kept, not revoked"
+        );
+        assert!(stale_grants(&[], std::slice::from_ref(&a)).is_empty());
+    }
+
+    #[test]
+    fn the_same_root_is_recognized_however_it_is_spelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("Alpha");
+        std::fs::create_dir_all(&a).unwrap();
+        assert!(same_root(&a, &PathBuf::from(a.to_string_lossy().to_ascii_uppercase())));
+        assert!(same_root(&a, &dir.path().join(".").join("Alpha")));
+
+        // Gone from disk: still the same path once folded, with or without a trailing separator.
+        let gone = dir.path().join("gone");
+        let spelled = PathBuf::from(format!("{}\\", gone.to_string_lossy().to_ascii_uppercase()));
+        assert!(same_root(&gone, &spelled));
+        assert!(!same_root(&gone, &dir.path().join("gone-2")));
+        assert!(!same_root(&a, &dir.path().join("Beta")));
     }
 }
