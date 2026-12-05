@@ -84,14 +84,29 @@ const RESPONSES_PROBE_FAILURE_BACKOFF: Duration = Duration::from_secs(5 * 60);
 /// Bound for a single probe: an unresponsive endpoint must not stall the chat request.
 const RESPONSES_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Process-wide probe results: provider_id -> (supports, recorded_at), plus a probe lock
-/// serializing first-time probes (they are idempotent minimal POSTs, so one global lock is
-/// the cheap dedup; TTL hits never take it).
+/// Process-wide probe results, plus a probe lock serializing first-time probes
+/// (they are idempotent minimal POSTs, so one global lock is the cheap dedup;
+/// TTL hits never take it).
 static RESPONSES_PROBE_STATE: OnceLock<ResponsesProbeState> = OnceLock::new();
 
 struct ResponsesProbeState {
-    cache: Mutex<HashMap<String, (bool, std::time::Instant)>>,
+    cache: Mutex<HashMap<ResponsesProbeKey, (bool, std::time::Instant)>>,
     probe_lock: tokio::sync::Mutex<()>,
+}
+
+/// What a probe result was taken on. The provider alone is not enough: the
+/// answer at one address says nothing about the next one the provider is
+/// moved to, and nothing clears the cache when the address is edited.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ResponsesProbeKey {
+    provider_id: String,
+    api_base: String,
+}
+
+impl ResponsesProbeKey {
+    fn of(provider_id: &str, api_base: &str) -> Self {
+        Self { provider_id: provider_id.to_owned(), api_base: api_base.to_owned() }
+    }
 }
 
 fn responses_probe_state() -> &'static ResponsesProbeState {
@@ -99,6 +114,14 @@ fn responses_probe_state() -> &'static ResponsesProbeState {
         cache: Mutex::new(HashMap::new()),
         probe_lock: tokio::sync::Mutex::new(()),
     })
+}
+
+fn with_responses_probe_cache<T>(
+    read: impl FnOnce(&mut HashMap<ResponsesProbeKey, (bool, std::time::Instant)>) -> T,
+) -> T {
+    let state = responses_probe_state();
+    let mut cache = state.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    read(&mut cache)
 }
 
 /// Whether a cached probe result is still usable. Successful probes are trusted far longer
@@ -109,18 +132,41 @@ fn responses_probe_fresh(supports: bool, age: Duration) -> bool {
     age < ttl
 }
 
-fn responses_probe_cache_get(provider_id: &str) -> Option<bool> {
-    let state = responses_probe_state();
-    let cache = state.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.get(provider_id).and_then(|&(supports, recorded_at)| {
-        responses_probe_fresh(supports, recorded_at.elapsed()).then_some(supports)
+fn responses_probe_cache_get(key: &ResponsesProbeKey) -> Option<bool> {
+    with_responses_probe_cache(|cache| {
+        cache.get(key).and_then(|&(supports, recorded_at)| {
+            responses_probe_fresh(supports, recorded_at.elapsed()).then_some(supports)
+        })
     })
 }
 
-fn responses_probe_cache_put(provider_id: &str, supports: bool) {
-    let state = responses_probe_state();
-    let mut cache = state.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.insert(provider_id.to_owned(), (supports, std::time::Instant::now()));
+fn responses_probe_cache_put(key: ResponsesProbeKey, supports: bool) {
+    with_responses_probe_cache(|cache| {
+        cache.insert(key, (supports, std::time::Instant::now()));
+    });
+}
+
+/// A `/responses` request the endpoint answered with 404 or 405 contradicts the
+/// probe result it was routed by — the provider's address changed without the
+/// cache hearing of it. The entry is dropped, so the next request probes again
+/// instead of failing against the missing route for an hour.
+fn forget_refuted_responses_probe(target: &ResolvedCloudModel, error: &genai::Error) {
+    if target.adapter_kind != AdapterKind::OpenAIResp {
+        return;
+    }
+    let route_is_missing = matches!(genai_error_status(error), Some(404 | 405));
+    if !route_is_missing {
+        return;
+    }
+    let key = ResponsesProbeKey::of(&target.provider_id, &target.api_base);
+    with_responses_probe_cache(|cache| {
+        cache.remove(&key);
+    });
+    warn!(
+        provider_id = %target.provider_id,
+        api_base = %target.api_base,
+        "endpoint has no /responses route; forgetting the probe result so the next request probes again"
+    );
 }
 
 /// Map a routing resolution plus probe outcome to the concrete chat adapter.
@@ -152,13 +198,14 @@ async fn resolve_chat_adapter_kind(
     if let slab_cloud_provider::AdapterKindResolution::Kind(kind) = resolution {
         return kind;
     }
-    if let Some(supports) = responses_probe_cache_get(&provider.id) {
+    let key = ResponsesProbeKey::of(&provider.id, &provider.api_base);
+    if let Some(supports) = responses_probe_cache_get(&key) {
         return adapter_kind_from_probe_result(resolution, supports);
     }
     // Serialize first-time probes (double-checked after acquiring): concurrent first
     // requests for the same provider share one probe instead of firing N.
     let _guard = responses_probe_state().probe_lock.lock().await;
-    if let Some(supports) = responses_probe_cache_get(&provider.id) {
+    if let Some(supports) = responses_probe_cache_get(&key) {
         return adapter_kind_from_probe_result(resolution, supports);
     }
     let supports = tokio::time::timeout(
@@ -171,7 +218,7 @@ async fn resolve_chat_adapter_kind(
     )
     .await
     .unwrap_or(false);
-    responses_probe_cache_put(&provider.id, supports);
+    responses_probe_cache_put(key, supports);
     if supports {
         info!(
             provider_id = %provider.id,
@@ -436,6 +483,7 @@ async fn cloud_chat_completion_with_timeouts(
             if let Some(trace) = trace.as_ref() {
                 log_cloud_http_response_error(target, trace, &error);
             }
+            forget_refuted_responses_probe(target, &error);
             map_genai_error("chat", error)
         })?;
 
@@ -526,6 +574,7 @@ async fn cloud_chat_stream_with_timeouts(
             if let Some(trace) = trace.as_ref() {
                 log_cloud_http_response_error(target, trace, &error);
             }
+            forget_refuted_responses_probe(target, &error);
             map_genai_error("chat_stream", error)
         })?;
 
@@ -539,7 +588,7 @@ async fn cloud_chat_stream_with_timeouts(
             // stop reason instead.
             synthesized_end_means_cut_off: matches!(target.adapter_kind, AdapterKind::OpenAIResp),
             trace,
-            trace_target: target.clone(),
+            target: target.clone(),
             timeouts,
         },
     )))
@@ -555,7 +604,7 @@ struct CloudStreamRules {
     /// terminal event that never came (true for the Responses adapter only).
     synthesized_end_means_cut_off: bool,
     trace: Option<CloudHttpTraceContext>,
-    trace_target: ResolvedCloudModel,
+    target: ResolvedCloudModel,
     timeouts: StreamTimeouts,
 }
 
@@ -664,8 +713,9 @@ fn cloud_deltas(
                     Some(Err(error)) => {
                         state.done = true;
                         if let Some(trace) = state.rules.trace.as_ref() {
-                            log_cloud_http_response_error(&state.rules.trace_target, trace, &error);
+                            log_cloud_http_response_error(&state.rules.target, trace, &error);
                         }
+                        forget_refuted_responses_probe(&state.rules.target, &error);
                         return Some((Err(map_genai_error("chat_stream", error)), state));
                     }
                     None => {
@@ -984,6 +1034,25 @@ fn genai_error_is_timeout(error: &genai::Error) -> bool {
         _ => None,
     };
     reqwest_error.is_some_and(reqwest::Error::is_timeout)
+}
+
+/// The HTTP status the provider refused a request with. genai reports it
+/// directly for a non-streaming request, and inside the boxed error of a
+/// stream that was refused before its first byte.
+fn genai_error_status(error: &genai::Error) -> Option<u16> {
+    match error {
+        genai::Error::HttpError { status, .. } => Some(status.as_u16()),
+        genai::Error::WebModelCall { webc_error, .. }
+        | genai::Error::WebAdapterCall { webc_error, .. } => match webc_error {
+            genai::webc::Error::ResponseFailedStatus { status, .. } => Some(status.as_u16()),
+            _ => None,
+        },
+        genai::Error::WebStream { error, .. } => match error.downcast_ref::<genai::Error>() {
+            Some(genai::Error::HttpError { status, .. }) => Some(status.as_u16()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn ensure_genai_endpoint_base(api_base: &str) -> Result<String, AppCoreError> {
@@ -1958,9 +2027,9 @@ mod test {
         tool
     }
 
-    /// Streams against a local fake provider: what a cloud stream looks like
-    /// when the provider ends the response body without its terminal event.
-    mod cut_off_streams {
+    /// The cloud path against a local fake provider: streams that end early,
+    /// requests that are never answered, and the `/responses` capability probe.
+    mod fake_provider {
         use super::{
             CloudChatRequestConfig, ResolvedCloudModel, make_function_tool, make_message,
             make_target,
@@ -1971,8 +2040,9 @@ mod test {
         };
         use crate::domain::services::ChatService;
         use crate::domain::services::llm::cloud::{
-            CloudDelta, RequestTimeouts, StreamTimeouts, cloud_chat_completion_with_timeouts,
-            cloud_chat_stream_with_timeouts,
+            CloudDelta, CloudProviderConfig, RequestTimeouts, StreamTimeouts,
+            cloud_chat_completion_with_timeouts, cloud_chat_stream_with_timeouts,
+            resolve_chat_adapter_kind,
         };
         use crate::domain::services::llm::fake_openai::{FakeCloud, Reply, spawn_fake_cloud};
         use crate::error::AppCoreError;
@@ -1980,7 +2050,7 @@ mod test {
         use futures::StreamExt;
         use genai::adapter::AdapterKind;
         use serde_json::{Value, json};
-        use slab_config::ApiStyle;
+        use slab_config::{ApiStyle, ProviderFamily};
         use slab_types::{ConversationMessage, ConversationMessageContent};
         use std::time::Duration;
 
@@ -2376,6 +2446,124 @@ mod test {
                 },
                 local: LocalChatParams::default(),
                 cloud: CloudChatParams::default(),
+            }
+        }
+
+        // ── the `/responses` capability probe ──
+
+        const NO_ROUTE: Reply = Reply::Status(404, "no responses route");
+
+        /// The probe counts every status but 404/405 as "the route exists".
+        fn route_exists() -> Reply {
+            Reply::Status(400, "unknown model")
+        }
+
+        /// A provider on `auto`, whose address decides whether it is probed.
+        fn probed_provider(id: &str, api_base: &str) -> CloudProviderConfig {
+            CloudProviderConfig {
+                id: id.to_owned(),
+                family: ProviderFamily::OpenaiCompatible,
+                name: "Fake cloud".to_owned(),
+                api_base: api_base.to_owned(),
+                api_style: ApiStyle::Auto,
+                api_key: Some("test-key".to_owned()),
+                api_key_env: None,
+            }
+        }
+
+        /// The probe result is remembered per provider AND address: one taken
+        /// at the old address says nothing about the new one.
+        #[tokio::test]
+        async fn a_changed_api_base_is_probed_again() {
+            let old = spawn_fake_cloud(NO_ROUTE, route_exists()).await;
+            let new = spawn_fake_cloud(route_exists(), NO_ROUTE).await;
+            let at_old = probed_provider("probe-cache-address", &old.api_base);
+            let at_new = probed_provider("probe-cache-address", &new.api_base);
+
+            assert_eq!(
+                resolve_chat_adapter_kind(&at_old, "gpt-4.1-mini").await,
+                AdapterKind::OpenAIResp
+            );
+            assert_eq!(
+                resolve_chat_adapter_kind(&at_new, "gpt-4.1-mini").await,
+                AdapterKind::OpenAI,
+                "a changed address must be probed, not taken from the old one's result"
+            );
+        }
+
+        /// A real `/responses` request answered with 404 means the remembered
+        /// probe result is stale; it is dropped so the next request probes again
+        /// instead of failing against the missing route for an hour. Covered for
+        /// both ways of asking: a non-streaming request fails when it is made, a
+        /// stream when it is first polled.
+        #[tokio::test]
+        async fn a_responses_request_answered_404_drops_the_probe_result() {
+            let fake = spawn_fake_cloud(route_exists(), route_exists()).await;
+            let messages = [make_message("user", "hello")];
+
+            for (id, stream) in
+                [("probe-cache-invalidate", false), ("probe-cache-invalidate-stream", true)]
+            {
+                let provider = probed_provider(id, &fake.api_base);
+                fake.answer_responses_with(route_exists());
+                assert_eq!(
+                    resolve_chat_adapter_kind(&provider, "gpt-4.1-mini").await,
+                    AdapterKind::OpenAIResp
+                );
+
+                // The address behind the provider loses the route.
+                fake.answer_responses_with(NO_ROUTE);
+                let target = ResolvedCloudModel {
+                    provider_id: id.to_owned(),
+                    adapter_kind: AdapterKind::OpenAIResp,
+                    api_base: fake.api_base.clone(),
+                    ..make_target()
+                };
+                let config = CloudChatRequestConfig {
+                    max_tokens: None,
+                    temperature: 0.7,
+                    top_p: None,
+                    structured_output: None,
+                    reasoning_effort: None,
+                    verbosity: None,
+                    tools: Vec::new(),
+                    stream,
+                    include_usage: false,
+                };
+                let failed = if stream {
+                    let mut stream = cloud_chat_stream_with_timeouts(
+                        &target,
+                        &messages,
+                        config,
+                        false,
+                        STREAM_TIMEOUTS,
+                    )
+                    .await
+                    .expect("the stream opens");
+                    matches!(
+                        tokio::time::timeout(NEVER, stream.next())
+                            .await
+                            .expect("the stream stalled"),
+                        Some(Err(_))
+                    )
+                } else {
+                    cloud_chat_completion_with_timeouts(
+                        &target,
+                        &messages,
+                        config,
+                        false,
+                        REQUEST_TIMEOUTS,
+                    )
+                    .await
+                    .is_err()
+                };
+                assert!(failed, "the route is gone");
+
+                assert_eq!(
+                    resolve_chat_adapter_kind(&provider, "gpt-4.1-mini").await,
+                    AdapterKind::OpenAI,
+                    "a probe result the endpoint contradicted must not be trusted"
+                );
             }
         }
     }
