@@ -13,8 +13,10 @@
 //! DPAPI-sealed, same-user). The daemon verifies before acting. This is defense-in-depth — the
 //! pipe name is derived from the key fingerprint (unguessable to other users) and the SACL labels
 //! are the real boundary — but the daemon is elevated, so we gate every mutating command on the
-//! tag. `spawn.env` is a HashMap, so the tag is computed over a CANONICAL form (sorted keys) via
-//! `serde_json::to_value` (BTreeMap-backed; the workspace does not enable `preserve_order`).
+//! tag. `spawn.env` is a HashMap, so the tag is computed over a CANONICAL form: every JSON object
+//! key-sorted, at every nesting level, by [`canonical_bytes`] itself. It is deliberately not left
+//! to `serde_json`, whose object order depends on whether the workspace build enabled its
+//! `preserve_order` feature (it does, through `schemars`).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -78,13 +80,29 @@ pub enum PipeFrame {
     Kill { job_token: String, tag: String },
 }
 
-/// Canonical (sorted-key) JSON bytes for a value, so a HashMap field serializes identically on
-/// both sides of the pipe. See module docs on why `preserve_order` is off.
+/// Canonical JSON bytes for a value: every object's keys sorted, at every nesting level, so a
+/// HashMap field serializes identically on both sides of the pipe (see the module docs).
 fn canonical_bytes<T: Serialize>(v: &T) -> Result<Vec<u8>, WindowsSandboxError> {
     let value = serde_json::to_value(v)
         .map_err(|e| WindowsSandboxError::SetupFailed(format!("canonical to_value: {e}")))?;
-    serde_json::to_vec(&value)
+    let sorted = sort_object_keys(value);
+    serde_json::to_vec(&sorted)
         .map_err(|e| WindowsSandboxError::SetupFailed(format!("canonical to_vec: {e}")))
+}
+
+/// Recursively re-order every JSON object by key (`String` order, i.e. by UTF-8 bytes).
+fn sort_object_keys(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(String, serde_json::Value)> = map.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.into_iter().map(|(key, value)| (key, sort_object_keys(value))).collect()
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(sort_object_keys).collect())
+        }
+        other => other,
+    }
 }
 
 /// HMAC-SHA256 tag (hex) over the canonical form of `v`.
@@ -419,5 +437,51 @@ mod tests {
         let ta = spawn_tag(&key, "t", &sa).unwrap();
         let tb = spawn_tag(&key, "t", &sb).unwrap();
         assert_eq!(ta, tb, "tag must be canonical (env-key-order independent)");
+    }
+
+    /// The canonical form is "every object's keys in byte order", whatever `serde_json` features
+    /// the workspace build turned on. Pinned against a hand-written encoding, so a change of the
+    /// serialization strategy cannot pass silently. Run with
+    /// `--features serde_json/preserve_order` to exercise the other object layout too.
+    #[test]
+    fn canonical_form_is_sorted_json_whatever_the_object_layout() {
+        let key = key();
+        let canonical = br#"["job-1",{"argv":["cmd","/c","echo hi"],"cwd":"C:\\tmp","denied_globs":["**/.git/config"],"denied_paths":["C:\\secret"],"env":{"A_FIRST":"2","Z_LAST":"1"},"network_blocked":false,"use_conpty":false,"workspace_root":"C:\\ws","writable_roots":["C:\\ws"]}]"#;
+        let expected = hex::encode(mac::sign(&key, canonical));
+        assert_eq!(spawn_tag(&key, "job-1", &sample_spawn()).unwrap(), expected);
+    }
+
+    #[test]
+    fn spawn_tag_is_stable_across_independently_hashed_env_maps() {
+        // Every map gets its own random hasher seed, so their iteration orders differ; the tag
+        // must not depend on any of them.
+        use std::collections::HashMap;
+        use std::collections::hash_map::RandomState;
+
+        let key = key();
+        let entries = [
+            ("PATH", "p"),
+            ("HOME", "h"),
+            ("TEMP", "t"),
+            ("TMP", "t"),
+            ("USERPROFILE", "u"),
+            ("APPDATA", "a"),
+            ("LOCALAPPDATA", "l"),
+            ("RUST_BACKTRACE", "1"),
+        ];
+        let mut tags = Vec::new();
+        for round in 0..16 {
+            let mut env: HashMap<String, String> = HashMap::with_hasher(RandomState::new());
+            for index in 0..entries.len() {
+                let (name, value) = entries[(index + round) % entries.len()];
+                env.insert(name.into(), value.into());
+            }
+            let spawn = SpawnRequest { env, ..sample_spawn() };
+            tags.push(spawn_tag(&key, "job-2", &spawn).unwrap());
+        }
+        assert!(
+            tags.windows(2).all(|pair| pair[0] == pair[1]),
+            "tag must not depend on the env map's iteration order: {tags:?}"
+        );
     }
 }
