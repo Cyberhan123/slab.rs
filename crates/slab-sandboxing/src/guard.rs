@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
 use crate::read_only::is_read_only_shell_command;
-use crate::{NetworkPolicy, SandboxEnvironment, SandboxError, SandboxPolicy, SandboxedCommand};
+use crate::{SandboxEnvironment, SandboxError, SandboxPolicy, SandboxedCommand};
 
 /// How far the operating system enforces the filesystem side of the policy for the command
 /// about to run. It decides what the lexical guard has to catch itself.
@@ -56,8 +56,9 @@ fn validate_command_with(
         CommandLine::Shell { text, .. } => (*text).to_owned(),
         CommandLine::Program { argv } => argv.join(" "),
     };
+    // The network is not read here: whether a command connects is the operating system's to
+    // enforce, and a reading of the command line cannot tell a connection from a quoted address.
     ensure_no_namespace_escape(&command_text)?;
-    ensure_network_policy(env, &command_text)?;
 
     let lexical_only = enforcement == FilesystemEnforcement::LexicalOnly;
     match env.policy {
@@ -282,29 +283,6 @@ fn ensure_no_path_namespace_escape(path: &str) -> Result<(), SandboxError> {
         )));
     }
     Ok(())
-}
-
-fn ensure_network_policy(env: &SandboxEnvironment, command: &str) -> Result<(), SandboxError> {
-    if !matches!(env.permissions.network, NetworkPolicy::Blocked) {
-        return Ok(());
-    }
-
-    let lower = command.to_ascii_lowercase();
-    if !(lower.contains("http://") || lower.contains("https://")) {
-        return Ok(());
-    }
-
-    if let Some(proxy) = &env.permissions.managed_proxy {
-        let allowed_loopback = proxy.allowed_loopback_ports.iter().any(|port| {
-            lower.contains(&format!("127.0.0.1:{port}"))
-                || lower.contains(&format!("localhost:{port}"))
-        });
-        if allowed_loopback {
-            return Ok(());
-        }
-    }
-
-    Err(SandboxError::PermissionDenied("network access is blocked by sandbox policy".to_string()))
 }
 
 fn ensure_not_protected(env: &SandboxEnvironment, path: &Path) -> Result<(), SandboxError> {
@@ -1407,6 +1385,27 @@ mod tests {
                 .expect_err("refused");
             assert!(error.to_string().contains("refused"), "{argv:?}: {error}");
         }
+    }
+
+    #[test]
+    fn a_url_in_a_command_is_not_a_network_denial() {
+        // Whether a command reaches the network is the operating system's to enforce — bwrap's
+        // `--unshare-net`, the seccomp filter, seatbelt. The guard cannot tell a command that
+        // connects from one that quotes an address, and refusing both refused `git commit -m
+        // "fix https://…"` while letting `curl example.com` through.
+        for text in [
+            "git commit -m fix https://github.com/o/r/issues/1",
+            "git remote add origin https://github.com/o/r.git",
+            "echo https://example.com > notes.txt",
+        ] {
+            validate_command(&env(SandboxPolicy::WorkspaceWrite), &command("workspace", text))
+                .unwrap_or_else(|error| panic!("{text:?}: {error}"));
+        }
+        without_os_filesystem_isolation(
+            SandboxPolicy::ReadOnly,
+            &command("workspace", "grep -rn https://example.com src"),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
     }
 
     fn command(cwd: &str, text: &str) -> SandboxedCommand {

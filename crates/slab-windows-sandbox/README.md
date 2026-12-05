@@ -50,6 +50,11 @@ child processes via an elevated helper (`slab-sandbox-helper`), opt-in through U
   order. A name that does not exist yet cannot be protected this way; the lexical guard in
   `slab-sandboxing` refuses to create it. (The older `deny_write_low_sid` on `denied_paths`
   names the Low integrity SID, which the AppContainer child does not carry.)
+- **Network:** the Job-only path has no network isolation at all; its capability snapshot says
+  so (`network_isolation: None`). The elevated path is held by two OS layers — the child is an
+  AppContainer without `internetClient`, and a session-scoped WFP filter keyed on the package
+  SID — and neither reads the request's `network_blocked`: the elevated sandbox is offline
+  under every baseline, `FullAccess` included.
 
 ## Hard boundaries
 

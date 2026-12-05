@@ -26,6 +26,12 @@ Sandbox policy types and platform drivers for Slab.
 - The read-only shell whitelist (`read_only.rs`) and the sensitive-path predicate it leans on.
   `slab-exec-policy` re-exports both: it needs the whitelist to decide what "approve for me"
   may run without asking.
+- The network policy (`NetworkPolicy`), which the agent bootstrap sets from the baseline:
+  `FullAccess` opens the network, the other baselines keep it closed. It is enforced by the
+  operating system only — bwrap's `--unshare-net` with a seccomp filter, seatbelt's deny
+  default — never by reading the command line, which cannot tell a connection from a quoted
+  address. The Windows Job-only path has no network isolation and reports so in its
+  capabilities; the elevated Windows path stays offline under every baseline.
 
 This crate should stay focused on sandbox policy evaluation and process isolation primitives. Tool routing, plugin authorization, UI approvals, and API handlers belong in higher-level host crates.
 
