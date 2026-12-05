@@ -62,7 +62,18 @@ struct BackendRefState {
     loads_finished: u64,
     /// Why the last finished load failed, for the requests that waited for it.
     last_load_error: Option<String>,
+    /// Set once an idle unload is committed until the runtime has answered it:
+    /// requests arriving meanwhile wait (see `wait_while_unloading`) instead
+    /// of reaching the slot the unload is emptying.
+    unloading: bool,
+    /// `notify_waiters` when `unloading` goes back to false.
+    unload_settled: Arc<tokio::sync::Notify>,
 }
+
+/// How long a request waits for an unload that is already running on its
+/// backend. The unload RPC normally answers well inside this; the bound only
+/// keeps an unload that never answers from holding requests forever.
+const UNLOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelRuntimeStateSnapshot {
@@ -177,6 +188,8 @@ impl ModelAutoUnloadManager {
         let backend = backend_id;
         let guard = self.acquire(backend).await;
 
+        self.wait_while_unloading(backend, UNLOAD_WAIT_TIMEOUT).await;
+
         if let Err(error) = self.try_reload_if_needed(backend).await {
             drop(guard);
             return Err(error);
@@ -188,6 +201,39 @@ impl ModelAutoUnloadManager {
             .await;
 
         Ok(guard)
+    }
+
+    /// A request that lands while the backend's model is being unloaded waits
+    /// for that to end: sent straight on it reaches the runtime after the slot
+    /// is emptied. Bounded by `limit`. What follows is the caller's — once the
+    /// unload is over the backend is `auto_unloaded`, so the request takes the
+    /// reload path.
+    async fn wait_while_unloading(&self, backend_id: RuntimeBackendId, limit: Duration) {
+        let settled = {
+            let states = self.states.lock().await;
+            let Some(state) = states.get(&backend_id) else {
+                return;
+            };
+            Arc::clone(&state.unload_settled)
+        };
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            // Armed before the flag is read: the unload cannot end in between
+            // without this waiter seeing it.
+            let notified = settled.notified();
+            let unloading =
+                self.states.lock().await.get(&backend_id).is_some_and(|state| state.unloading);
+            if !unloading {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                warn!(
+                    backend = %backend_id,
+                    "model unload did not finish in time; a request goes on without waiting"
+                );
+                return;
+            }
+        }
     }
 
     pub async fn notify_model_loaded(self: &Arc<Self>, plan: ModelReplayPlan) {
@@ -474,6 +520,16 @@ impl ModelAutoUnloadManager {
 
         tokio::time::sleep(idle_duration).await;
 
+        self.unload_if_still_idle(backend_id, idle_seq, idle_duration).await;
+    }
+
+    /// What the idle timer does once it has fired for `idle_seq`.
+    async fn unload_if_still_idle(
+        &self,
+        backend_id: RuntimeBackendId,
+        idle_seq: u64,
+        idle_duration: Duration,
+    ) {
         let can_unload = {
             let states = self.states.lock().await;
             states
@@ -494,6 +550,13 @@ impl ModelAutoUnloadManager {
                 backend = %backend_id,
                 "skipping auto-unload because backend channel is unavailable"
             );
+            return;
+        }
+
+        // Enter "unloading" under the same lock as a last look at the backend:
+        // a request that arrived while the checks above ran cancels the unload
+        // here, and every request from now on waits for it.
+        if !self.begin_unload(backend_id, idle_seq).await {
             return;
         }
 
@@ -527,6 +590,35 @@ impl ModelAutoUnloadManager {
                     "auto-unload request failed"
                 );
             }
+        }
+        self.end_unload(backend_id).await;
+    }
+
+    /// Re-confirms that the backend is still idle for `idle_seq` and, if so,
+    /// marks it "unloading" in the same step.
+    async fn begin_unload(&self, backend_id: RuntimeBackendId, idle_seq: u64) -> bool {
+        let mut states = self.states.lock().await;
+        let Some(state) = states.get_mut(&backend_id) else {
+            return false;
+        };
+        if state.active_refs != 0 || state.idle_seq != idle_seq {
+            return false;
+        }
+        state.unloading = true;
+        true
+    }
+
+    /// Ends "unloading" once the runtime has answered, after the state is
+    /// final, and wakes the requests that were waiting for it.
+    async fn end_unload(&self, backend_id: RuntimeBackendId) {
+        let settled = {
+            let mut states = self.states.lock().await;
+            states.get_mut(&backend_id).and_then(|state| {
+                std::mem::take(&mut state.unloading).then(|| Arc::clone(&state.unload_settled))
+            })
+        };
+        if let Some(settled) = settled {
+            settled.notify_waiters();
         }
     }
 
@@ -1543,7 +1635,7 @@ mod tests {
         let gate = app.runtime.hold_loads();
 
         let first = spawn_acquire(&app);
-        gate.wait_for_loads(1).await;
+        gate.wait_for_calls(1).await;
 
         let second = spawn_acquire(&app);
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1580,7 +1672,7 @@ mod tests {
         let gate = app.runtime.hold_loads();
 
         let first = spawn_acquire(&app);
-        gate.wait_for_loads(1).await;
+        gate.wait_for_calls(1).await;
         let second = spawn_acquire(&app);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
@@ -1641,7 +1733,7 @@ mod tests {
         let gate = app.runtime.hold_loads();
 
         let request = spawn_acquire(&app);
-        gate.wait_for_loads(1).await;
+        gate.wait_for_calls(1).await;
         let service = app.model.clone();
         let explicit_command = command();
         let explicit = tokio::spawn(async move { service.load_model(explicit_command).await });
@@ -1706,7 +1798,7 @@ mod tests {
         let gate = app.runtime.hold_loads();
 
         let request = spawn_acquire(&app);
-        gate.wait_for_loads(1).await;
+        gate.wait_for_calls(1).await;
         let service = app.model.clone();
         let y_command = command(&y.id);
         let explicit = tokio::spawn(async move { service.load_model(y_command).await });
@@ -1763,6 +1855,179 @@ mod tests {
         assert_eq!(app.runtime.loads().len(), 2, "each explicit load reaches the runtime");
     }
 
+    /// Idle backend with auto-unload on, as the idle timer left it. Returns
+    /// the sequence number its timer would carry.
+    async fn idle_backend(app: &TestAppCore, spec: RuntimeBackendLoadSpec) -> u64 {
+        app.pmid
+            .update_setting(
+                "models.auto_unload.enabled",
+                slab_config::UpdateSettingCommand {
+                    op: slab_config::UpdateSettingOperation::Set,
+                    value: Some(serde_json::json!(true).into()),
+                },
+            )
+            .await
+            .expect("enable auto-unload");
+        app.auto_unload
+            .notify_model_loaded(ModelReplayPlan {
+                backend_id: RuntimeBackendId::GgmlLlama,
+                model_id: Some("m".to_owned()),
+                load_spec: spec,
+                chat_template: None,
+            })
+            .await;
+        app.auto_unload.states.lock().await[&RuntimeBackendId::GgmlLlama].idle_seq
+    }
+
+    fn spawn_idle_unload(app: &TestAppCore, idle_seq: u64) -> tokio::task::JoinHandle<()> {
+        let manager = Arc::clone(&app.auto_unload);
+        tokio::spawn(async move {
+            manager
+                .unload_if_still_idle(
+                    RuntimeBackendId::GgmlLlama,
+                    idle_seq,
+                    Duration::from_secs(60),
+                )
+                .await;
+        })
+    }
+
+    async fn is_unloading(app: &TestAppCore) -> bool {
+        app.auto_unload.states.lock().await[&RuntimeBackendId::GgmlLlama].unloading
+    }
+
+    /// Backend whose idle timer just fired: the timer's payload runs with the
+    /// unload held inside the runtime. Returns the timer task and the gate.
+    async fn idle_unload_in_flight(
+        app: &TestAppCore,
+        spec: RuntimeBackendLoadSpec,
+    ) -> (tokio::task::JoinHandle<()>, Arc<crate::test_support::RuntimeGate>) {
+        let idle_seq = idle_backend(app, spec).await;
+        let gate = app.runtime.hold_unloads();
+        let timer = spawn_idle_unload(app, idle_seq);
+        gate.wait_for_calls(1).await;
+        (timer, gate)
+    }
+
+    /// RUN-14: a request that lands while the idle unload is running must wait
+    /// for it and then reload. Sent straight on it reaches the runtime after
+    /// the slot is emptied and fails with `ModelNotLoaded`.
+    #[tokio::test]
+    async fn request_arriving_during_idle_unload_waits_then_reloads() {
+        let (app, _hook, spec) = lifecycle_app().await;
+        let (timer, gate) = idle_unload_in_flight(&app, spec).await;
+
+        let request = spawn_acquire(&app);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !request.is_finished(),
+            "the request waits for the unload instead of racing it to the emptied slot"
+        );
+
+        gate.release();
+        let _guard = tokio::time::timeout(Duration::from_secs(10), request)
+            .await
+            .expect("request finishes")
+            .expect("request task joins")
+            .expect("the request continues once the unload is over");
+        tokio::time::timeout(Duration::from_secs(10), timer)
+            .await
+            .expect("timer finishes")
+            .expect("timer task joins");
+        assert_eq!(app.runtime.loads().len(), 1, "the waiting request reloaded the model");
+        assert_eq!(app.auto_unload.backend_resident(RuntimeBackendId::GgmlLlama).await, Some(true));
+        assert!(!is_unloading(&app).await, "the unload ended");
+    }
+
+    /// The idle unload announces itself before the RPC and lands in the
+    /// choke point after it, like the pressure eviction does.
+    #[tokio::test]
+    async fn idle_unload_fires_before_and_after_unload() {
+        let (app, hook, spec) = lifecycle_app().await;
+        let idle_seq = idle_backend(&app, spec).await;
+
+        app.auto_unload
+            .unload_if_still_idle(RuntimeBackendId::GgmlLlama, idle_seq, Duration::from_secs(60))
+            .await;
+
+        assert_eq!(app.runtime.unloads(), vec![RuntimeBackendId::GgmlLlama]);
+        assert_eq!(
+            hook.events(),
+            vec![
+                HookEvent::BeforeUnload(slab_gpu_memory_scheduler::UnloadReason::IdleTimeout),
+                HookEvent::AfterUnload(slab_gpu_memory_scheduler::UnloadReason::IdleTimeout),
+            ]
+        );
+        assert_eq!(
+            app.auto_unload.backend_resident(RuntimeBackendId::GgmlLlama).await,
+            Some(false)
+        );
+    }
+
+    /// RUN-14: "unloading" is entered under the same lock as one last look at
+    /// the backend — a request that took a reference in the meantime cancels
+    /// the unload instead of racing it.
+    #[tokio::test]
+    async fn idle_unload_is_not_committed_once_a_request_holds_the_backend() {
+        let (app, _hook, spec) = lifecycle_app().await;
+        let idle_seq = idle_backend(&app, spec).await;
+        let _request = app.auto_unload.acquire(RuntimeBackendId::GgmlLlama).await;
+
+        assert!(!app.auto_unload.begin_unload(RuntimeBackendId::GgmlLlama, idle_seq).await);
+        assert!(!is_unloading(&app).await);
+    }
+
+    /// The wait is bounded: an unload the runtime never answers must not hold
+    /// requests forever.
+    #[tokio::test]
+    async fn request_gives_up_waiting_when_the_unload_never_answers() {
+        let (app, _hook, spec) = lifecycle_app().await;
+        let (timer, gate) = idle_unload_in_flight(&app, spec).await;
+
+        let started = tokio::time::Instant::now();
+        app.auto_unload
+            .wait_while_unloading(RuntimeBackendId::GgmlLlama, Duration::from_millis(200))
+            .await;
+        assert!(started.elapsed() >= Duration::from_millis(200), "the wait lasted up to its bound");
+        assert!(is_unloading(&app).await, "the unload is still running");
+
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(10), timer)
+            .await
+            .expect("timer finishes")
+            .expect("timer task joins");
+        assert!(!is_unloading(&app).await, "the unload ended");
+        assert_eq!(
+            app.auto_unload.backend_resident(RuntimeBackendId::GgmlLlama).await,
+            Some(false)
+        );
+    }
+
+    /// A failed unload RPC ends "unloading" with the backend as it was: still
+    /// resident, and a request afterwards neither waits nor reloads.
+    #[tokio::test]
+    async fn failed_idle_unload_ends_the_unloading_state() {
+        use crate::test_support::RecordingRuntimeGateway;
+
+        let (app, _hook, spec) = lifecycle_app().await;
+        let idle_seq = idle_backend(&app, spec).await;
+        app.runtime.set_scripted_unload_error(RecordingRuntimeGateway::runtime_model_not_loaded);
+
+        app.auto_unload
+            .unload_if_still_idle(RuntimeBackendId::GgmlLlama, idle_seq, Duration::from_secs(60))
+            .await;
+
+        assert_eq!(app.runtime.unloads(), vec![RuntimeBackendId::GgmlLlama]);
+        assert_eq!(app.auto_unload.backend_resident(RuntimeBackendId::GgmlLlama).await, Some(true));
+        assert!(!is_unloading(&app).await);
+        let _guard = tokio::time::timeout(Duration::from_secs(5), spawn_acquire(&app))
+            .await
+            .expect("a later request is not held")
+            .expect("request task joins")
+            .expect("the backend is still resident");
+        assert!(app.runtime.loads().is_empty());
+    }
+
     #[tokio::test]
     async fn runtime_restart_choke_point_fires_post_hoc_before_then_after() {
         let (app, hook, _spec) = lifecycle_app().await;
@@ -1784,9 +2049,9 @@ mod tests {
     }
 
     /// Parameterized over the choke-point-reachable reasons: after_unload
-    /// always fires with the matching reason. (IdleTimeout's real
-    /// before_unload lives in the multi-minute idle timer, which is not
-    /// drivable in-crate; Manual's before lives in `ModelService`.)
+    /// always fires with the matching reason. (IdleTimeout's before_unload
+    /// lives in `unload_if_still_idle` — see the idle-unload tests above;
+    /// Manual's before lives in `ModelService`.)
     #[tokio::test]
     async fn after_unload_always_fires_with_matching_reason() {
         for reason in [

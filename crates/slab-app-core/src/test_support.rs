@@ -98,35 +98,44 @@ pub(crate) struct RecordingRuntimeGateway {
     scripted_unload_error: Mutex<Option<fn() -> AppCoreError>>,
     /// When set, `load_model` records the spec and then stays in flight until
     /// the gate is opened — a load that is still running in the runtime.
-    load_gate: Mutex<Option<Arc<LoadGate>>>,
+    load_gate: Mutex<Option<Arc<RuntimeGate>>>,
+    /// When set, `unload_model` records the backend and then stays in flight
+    /// until the gate is opened — an unload still running in the runtime.
+    unload_gate: Mutex<Option<Arc<RuntimeGate>>>,
 }
 
-/// Keeps the gateway's `load_model` calls in flight until released, so tests
-/// can put a request in the middle of a load and see what a second one does.
+/// Keeps the gateway's `load_model` / `unload_model` calls in flight until
+/// released, so tests can put a request in the middle of one and see what a
+/// second one does.
 #[derive(Debug)]
-pub(crate) struct LoadGate {
-    /// How many loads have reached the runtime and are waiting there.
+pub(crate) struct RuntimeGate {
+    /// How many calls have reached the runtime and are waiting there.
     arrived: tokio::sync::watch::Sender<usize>,
     open: tokio::sync::watch::Sender<bool>,
 }
 
-impl LoadGate {
-    /// Resolves once `count` loads have reached the runtime.
-    pub(crate) async fn wait_for_loads(&self, count: usize) {
-        self.arrived
-            .subscribe()
-            .wait_for(|arrived| *arrived >= count)
-            .await
-            .expect("load gate alive");
+impl RuntimeGate {
+    /// Resolves once `count` calls have reached the runtime. Fails after ten
+    /// seconds rather than hanging a test whose call never arrived.
+    pub(crate) async fn wait_for_calls(&self, count: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            self.arrived
+                .subscribe()
+                .wait_for(|arrived| *arrived >= count)
+                .await
+                .expect("runtime gate alive");
+        })
+        .await
+        .expect("the call reached the runtime");
     }
 
-    /// Let every waiting load — and the ones arriving later — proceed.
+    /// Let every waiting call — and the ones arriving later — proceed.
     pub(crate) fn release(&self) {
         self.open.send_replace(true);
     }
 
     async fn wait_until_open(&self) {
-        self.open.subscribe().wait_for(|open| *open).await.expect("load gate alive");
+        self.open.subscribe().wait_for(|open| *open).await.expect("runtime gate alive");
     }
 
     fn record_arrival(&self) {
@@ -137,13 +146,32 @@ impl LoadGate {
 impl RecordingRuntimeGateway {
     /// Hold every subsequent `load_model` call until the returned gate is
     /// released.
-    pub(crate) fn hold_loads(&self) -> Arc<LoadGate> {
-        let gate = Arc::new(LoadGate {
+    pub(crate) fn hold_loads(&self) -> Arc<RuntimeGate> {
+        self.hold(&self.load_gate)
+    }
+
+    /// Hold every subsequent `unload_model` call until the returned gate is
+    /// released.
+    pub(crate) fn hold_unloads(&self) -> Arc<RuntimeGate> {
+        self.hold(&self.unload_gate)
+    }
+
+    fn hold(&self, slot: &Mutex<Option<Arc<RuntimeGate>>>) -> Arc<RuntimeGate> {
+        let gate = Arc::new(RuntimeGate {
             arrived: tokio::sync::watch::Sender::new(0),
             open: tokio::sync::watch::Sender::new(false),
         });
-        *self.load_gate.lock().unwrap_or_else(|error| error.into_inner()) = Some(Arc::clone(&gate));
+        *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(Arc::clone(&gate));
         gate
+    }
+
+    /// Records the call at `slot`'s gate and waits there if the gate is held.
+    async fn pass_through(&self, slot: &Mutex<Option<Arc<RuntimeGate>>>) {
+        let gate = slot.lock().unwrap_or_else(|error| error.into_inner()).clone();
+        if let Some(gate) = gate {
+            gate.record_arrival();
+            gate.wait_until_open().await;
+        }
     }
     pub(crate) fn allow_backend(&self, backend_id: RuntimeBackendId) {
         self.available_backends
@@ -296,11 +324,7 @@ impl RuntimeInferenceGateway for RecordingRuntimeGateway {
         spec: &RuntimeBackendLoadSpec,
     ) -> Result<RuntimeBackendStatus, AppCoreError> {
         self.loads.lock().unwrap_or_else(|error| error.into_inner()).push(spec.clone());
-        let gate = self.load_gate.lock().unwrap_or_else(|error| error.into_inner()).clone();
-        if let Some(gate) = gate {
-            gate.record_arrival();
-            gate.wait_until_open().await;
-        }
+        self.pass_through(&self.load_gate).await;
         if let Some(scripted_error) =
             self.scripted_load_error.lock().unwrap_or_else(|error| error.into_inner()).take()
         {
@@ -325,6 +349,7 @@ impl RuntimeInferenceGateway for RecordingRuntimeGateway {
         backend_id: RuntimeBackendId,
     ) -> Result<RuntimeBackendStatus, AppCoreError> {
         self.unloads.lock().unwrap_or_else(|error| error.into_inner()).push(backend_id);
+        self.pass_through(&self.unload_gate).await;
         if let Some(scripted_error) =
             self.scripted_unload_error.lock().unwrap_or_else(|error| error.into_inner()).take()
         {
