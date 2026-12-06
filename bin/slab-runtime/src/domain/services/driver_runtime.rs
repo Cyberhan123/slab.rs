@@ -7,7 +7,7 @@ use tokio::sync::Mutex;
 
 use super::ExecutionHub;
 use crate::domain::models::{TaskCodec, TaskHandle};
-use crate::domain::runtime::{CoreError, CpuStage, PipelineBuilder};
+use crate::domain::runtime::{CoreError, CpuStage, DEFAULT_WAIT_TIMEOUT, PipelineBuilder};
 
 #[derive(Clone, Debug)]
 pub(crate) struct DriverRuntime {
@@ -159,8 +159,28 @@ impl DriverRuntime {
         TInput: Send + Sync + 'static,
         TOutput: DeserializeOwned + Clone + Send + Sync + 'static,
     {
-        let payload =
-            self.submit_without_options(route, input, preprocess_stages).await?.result().await?;
+        self.invoke_without_options_within(route, input, preprocess_stages, DEFAULT_WAIT_TIMEOUT)
+            .await
+    }
+
+    /// [`Self::invoke_without_options`] with a wait of its own, for a request
+    /// that may legitimately take longer than the default.
+    pub(crate) async fn invoke_without_options_within<TInput, TOutput>(
+        &self,
+        route: RequestRoute,
+        input: TInput,
+        preprocess_stages: Vec<CpuStage>,
+        timeout: std::time::Duration,
+    ) -> Result<TOutput, CoreError>
+    where
+        TInput: Send + Sync + 'static,
+        TOutput: DeserializeOwned + Clone + Send + Sync + 'static,
+    {
+        let payload = self
+            .submit_without_options(route, input, preprocess_stages)
+            .await?
+            .result_timeout(timeout)
+            .await?;
         decode_typed_output(payload, self.capability_id.as_ref())
     }
 

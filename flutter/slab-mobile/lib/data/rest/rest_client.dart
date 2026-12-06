@@ -175,16 +175,35 @@ class SlabRestClient {
         return body is Map<String, Object?> ? body : const <String, Object?>{};
       });
 
+  /// The server answers a load, a switch or an unload only once the runtime
+  /// has done it, so these three wait far longer than the 30-second default.
+  static const modelOperationTimeout = Duration(minutes: 30);
+
+  /// `POST /v1/models/load` — waits for the model to become resident.
   Future<void> loadModel(String modelId) => _run(() async {
-        await _dio.postUri<Object?>(_uri('/v1/models/load'), data: {'model_id': modelId});
+        await _dio.postUri<Object?>(
+          _uri('/v1/models/load'),
+          data: {'model_id': modelId},
+          options: Options(receiveTimeout: modelOperationTimeout),
+        );
       });
 
+  /// `POST /v1/models/switch` — waits for the model to become resident.
   Future<void> switchModel(String modelId) => _run(() async {
-        await _dio.postUri<Object?>(_uri('/v1/models/switch'), data: {'model_id': modelId});
+        await _dio.postUri<Object?>(
+          _uri('/v1/models/switch'),
+          data: {'model_id': modelId},
+          options: Options(receiveTimeout: modelOperationTimeout),
+        );
       });
 
+  /// `POST /v1/models/unload` — waits for the model to leave the runtime.
   Future<void> unloadModel(String modelId) => _run(() async {
-        await _dio.postUri<Object?>(_uri('/v1/models/unload'), data: {'model_id': modelId});
+        await _dio.postUri<Object?>(
+          _uri('/v1/models/unload'),
+          data: {'model_id': modelId},
+          options: Options(receiveTimeout: modelOperationTimeout),
+        );
       });
 
   /// `GET /v1/settings` — the schema-driven settings document.

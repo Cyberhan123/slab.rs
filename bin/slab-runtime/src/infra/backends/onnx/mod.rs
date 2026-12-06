@@ -32,7 +32,7 @@ pub fn register(
         spawn_workers(shared_rx, control_tx, count, move |peer_bus| {
             worker::OnnxWorker::new(peer_bus)
         });
-    });
+    })?;
 
     Ok(())
 }

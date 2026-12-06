@@ -20,7 +20,7 @@ use serde_json::Value;
 use slab_jsonrpc::router::ErasedHandler;
 use slab_proto::harness::messages::{
     ApprovalResolveParams, QuestionnaireResolveParams, ShutdownParams, ThreadArchiveParams,
-    ThreadCompactStartParams, ThreadRollbackParams, TurnInterruptParams,
+    ThreadCompactStartParams, ThreadRollbackParams,
 };
 
 use super::session::HarnessSession;
@@ -30,11 +30,6 @@ pub(crate) trait ThreadReferenced {
     fn thread_id(&self) -> &str;
 }
 
-impl ThreadReferenced for TurnInterruptParams {
-    fn thread_id(&self) -> &str {
-        &self.thread_id
-    }
-}
 impl ThreadReferenced for ApprovalResolveParams {
     fn thread_id(&self) -> &str {
         &self.thread_id

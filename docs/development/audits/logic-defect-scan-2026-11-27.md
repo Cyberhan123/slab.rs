@@ -9,9 +9,10 @@
 - **第五阶段:** 2026-11-28 续做于同一提交（仍是 `225a9aa7`），审查前四个阶段"只覆盖一部分"的区域里没读过的部分。做到哪里、新增了多少条见本行后面的更新与第 6 节的"第五阶段的实际覆盖"。目前已写入: 推理运行时与 Agent 服务层的尾巴（新增 5 条: RUN-17、RUN-18、RUN-19、RUN-20、SVC-03）; 页面层（新增 3 条: SEC-07、UI-03、UI-04，另有 5 条并入已有条目）; 数据层与媒体任务、网关与桌面宿主的小尾巴（新增 4 条: SEC-08、SVC-04、SVC-05、DB-03，另有 1 处并入 SEC-01）。**第五阶段到此收尾**: 页面层、数据层都只读完了一部分，媒体后端只做了扫描，没读的逐文件清单同样在第 6 节。
 - **修复·批次 0（2026-11-28）:** 在分支 `fix/logic-defects-batch-0` 上修了批次 0 的 16 条（SEC-03、SEC-05、RUN-11、RUN-12、RUN-08、DB-01、DB-02、SBX-04、PLG-01、PLG-02、PLG-08、PLG-09、HOST-01、MB-01、CFG-01、EVT-01），经 PR #294 合入 `main`（合并提交 `3d5691a3`），各条的提交见条目开头的"修复"一行。这一轮不再只是读代码: 能写回归测试的条目都按"先写一个会失败的测试、再修到通过"来做，其中 HOST-01 没有留下修改前的失败记录; SEC-03 / SEC-05、RUN-11、DB-01 另在真实构建的 `slab-server` 上做了修复前后的对照。仍未能验证的只有 SBX-04 的运行时行为（这台机器是 Windows）。其余 55 条未修复。合入时带进去两样与修复无关的东西: 一是提交 `df9e8522`（提交说明是"Refactor code structure for improved readability and maintainability"，不是逐条修复的提交）里有本文件、最终报告、`docs/development/index.md` 和 `flutter/slab-mobile/pubspec.lock` 的改动，最后那个是 `flutter pub get` 在这台机器上的副产物; 二是合入时 `lint:rust` 是红的（批次 0 新增的测试代码触发 clippy），在之后的收尾提交里修掉，见第 6 节末尾。
 - **修复·批次 1（2026-12-05）:** 在分支 `fix/logic-defects-batch-1` 上修了批次 1 的 8 条（SEC-02、SEC-07、SEC-01、SEC-06、HOST-02、SBX-01、POL-02、SEC-08），逐条的提交见条目开头的"修复"一行; 经 PR #295 合入 `main`（合并提交 `21eefc76`）。做法与批次 0 相同: 先写一个会失败的测试、再修到通过，每条修完都对涉及的 crate 跑 `cargo test` 与 clippy; SEC-06 的失败记录只到编译错误（新参数还不存在），没有行为层面的失败记录。全量验证的数字见最终报告 3.3 的"批次 1 的验证结果"。**合入时没有定的两件事**——打包版桌面应用的来源 `http://tauri.localhost` 不在 SEC-02 来源闸门的名单里（第 5 节第 22 项）; SBX-01 在 FullAccess 基线下即使平台沙盒不可用也照常执行命令——都在批次 2 里处理了，见下一行。
-- **修复·批次 2（2026-12-05）:** 在分支 `fix/logic-defects-batch-2` 上修了批次 2 的 7 条（SBX-08、SBX-07、SBX-03、SBX-02、SBX-05、SBX-06、POL-03），另加批次 1 留下的三件尾巴: 提权沙盒的 spawn 标签（第 5 节第 30 项，`f0a93640`）、打包版桌面应用的来源（第 22 项，`014dee53`; 修之前在真实构建的打包版上复现了: 80 秒里 142 次来源拒绝，界面起不来; 修之后重新构建再跑一次，80 秒里 0 次，界面正常）、FullAccess 下用户显式要求的沙盒没有到位时不再退到直通（`f9ec020d`）。macOS 关掉 `sandbox-exec` 的一侧放在最后做（`7ce6c889`）。按用户的决定没有做的: SBX-03 的 bwrap 占位（第 5 节第 33 项）、Windows 提权路径在 FullAccess 下仍然断网（第 37 项）、界面上标注"未启用 OS 隔离"（第 38 项）。这台机器只有 Windows: 提权测试按用户的要求完全没有跑，Linux 与 macOS 的改动只做了类型检查（Linux 的目标本来就装着; macOS 的目标是这一轮为了类型检查用 `rustup target add x86_64-apple-darwin` 加的，可用 `rustup target remove` 撤掉）。全量验证的数字见最终报告 3.3 的"批次 2 的验证结果"。写到这里时分支还没有推送，也没有开 PR。其余 40 条未修复，下一轮是批次 3（模型生命周期状态机）。
+- **修复·批次 2（2026-12-05）:** 在分支 `fix/logic-defects-batch-2` 上修了批次 2 的 7 条（SBX-08、SBX-07、SBX-03、SBX-02、SBX-05、SBX-06、POL-03），另加批次 1 留下的三件尾巴: 提权沙盒的 spawn 标签（第 5 节第 30 项，`f0a93640`）、打包版桌面应用的来源（第 22 项，`014dee53`; 修之前在真实构建的打包版上复现了: 80 秒里 142 次来源拒绝，界面起不来; 修之后重新构建再跑一次，80 秒里 0 次，界面正常）、FullAccess 下用户显式要求的沙盒没有到位时不再退到直通（`f9ec020d`）。macOS 关掉 `sandbox-exec` 的一侧放在最后做（`7ce6c889`）。按用户的决定没有做的: SBX-03 的 bwrap 占位（第 5 节第 33 项）、Windows 提权路径在 FullAccess 下仍然断网（第 37 项）、界面上标注"未启用 OS 隔离"（第 38 项）。这台机器只有 Windows: 提权测试按用户的要求完全没有跑，Linux 与 macOS 的改动只做了类型检查（Linux 的目标本来就装着; macOS 的目标是这一轮为了类型检查用 `rustup target add x86_64-apple-darwin` 加的，可用 `rustup target remove` 撤掉）。全量验证的数字见最终报告 3.3 的"批次 2 的验证结果"。经 PR #296 合入 `main`（合并提交 `013da535`）。合入之后其余 40 条未修复，下一轮是批次 3（模型生命周期状态机）。
+- **修复·批次 3（2026-12-06）:** 在分支 `fix/logic-defects-batch-3` 上（从 `013da535` 切出）修了批次 3 的 11 条（RUN-06、RUN-15、RUN-14、RUN-05、FE-01、RUN-17、RUN-18、RUN-20、RUN-02、RUN-04、RUN-16），逐条的提交见条目开头的"修复"一行。做法与前几批相同: 先写一个会失败的测试、再修到通过，每条修完都对涉及的 crate 跑 `cargo test` 与 clippy;红跑只到编译失败的只有 RUN-05 在运行时那一半的新测试（新的终止事件类型在修改前还不存在），其余各条都留下了行为层面的失败记录。运行时验证在真实构建的 `slab-server` 上做（修复前 `013da535`、修复后 `44e2819d`，只用 Qwen2.5-0.5B; 第二个模型是它经 slab 自己的量化接口得到的 Q4 副本，坏的 GGUF 是截断到 60% 的副本，放在临时目录里，用完删除）: RUN-04、RUN-06、RUN-14 修复前的失败都复现了，**RUN-05 修复前的表现与条目原先写的不一样**——流没有被掐断（两个模型的上下文并存、旧会话关不掉），详见条目; FE-01 只在服务端一侧看过，两个客户端界面上的表现没有验证（没有手机，桌面端也没有在界面上试）。云模型的三条（RUN-17、RUN-18、RUN-20）只对本地的假服务端验证，没有对真实厂商发过请求。全量验证的数字见最终报告 3.3 的"批次 3 的验证结果"。这一批发现、没有修的七件记在第 5 节第 40–46 项。写到这里时分支还没有推送，也没有开 PR。其余 29 条未修复，下一轮是批次 4（会话 KV 复用）。
 - **收录标准:** 只收录**能在当前代码中指出确切触发条件与错误后果**的逻辑缺陷。风格、命名、缺文档、缺测试、重构建议一律不收。每条给出 `file:line` 证据、核查过的调用方/守卫、以及置信度。
-- **置信度含义:** `CONFIRMED` = 路径上每一行都已读过且结论确定；`PLAUSIBLE` = 有强证据但有一环未证实（会指明是哪一环）。所有结论都来自读代码，**没有一条在运行时复现过**（批次 0 修复的 16 条、批次 1 修复的 8 条与批次 2 修复的 7 条除外，哪些在运行时验证过、怎么验证的、哪些没有验证到，见各条目开头的"修复"一行）。
+- **置信度含义:** `CONFIRMED` = 路径上每一行都已读过且结论确定；`PLAUSIBLE` = 有强证据但有一环未证实（会指明是哪一环）。所有结论都来自读代码，**没有一条在运行时复现过**（批次 0 修复的 16 条、批次 1 修复的 8 条、批次 2 修复的 7 条与批次 3 修复的 11 条除外，哪些在运行时验证过、怎么验证的、哪些没有验证到，见各条目开头的"修复"一行）。
 - **严重度口径:** Critical = 安全边界绕过、数据丢失 / 损坏、核心路径崩溃或挂死；High = 常见路径行为错误且无绕过方式；Medium = 边界情况行为错误或功能降级；Low = 轻微。
 
 ---
@@ -25,6 +26,8 @@
 **批次 1 修复（2026-12-05）:** 上面 71 条里再有 8 条已修复——Critical 2 条（SEC-02、SBX-01）、High 3 条（SEC-01、SEC-07、SEC-08）、Medium 2 条（SEC-06、POL-02）、Low 1 条（HOST-02）。至此已修复 24 条，其余 47 条未修复: Critical 0、High 6、Medium 20、Low 21。批次 1 留的两处（SEC-02 的来源名单里没有打包版桌面应用的来源，第 5 节第 22 项; SBX-01 在 FullAccess 基线下即使平台沙盒不可用也照常执行命令）已在批次 2 处理。
 
 **批次 2 修复（2026-12-05）:** 上面 71 条里再有 7 条已修复——High 3 条（SBX-02、SBX-03、SBX-05）、Medium 3 条（SBX-06、SBX-07、POL-03）、Low 1 条（SBX-08）。其中 SBX-03 的 bwrap 占位、SBX-05 在 Windows 提权路径上的网络，按用户的决定这一轮没有做，写在各条的"修复"一行里。至此已修复 31 条，其余 40 条未修复: High 3、Medium 17、Low 20。
+
+**批次 3 修复（2026-12-06）:** 上面 71 条里再有 11 条已修复——High 1 条（FE-01）、Medium 5 条（RUN-04、RUN-05、RUN-06、RUN-17、RUN-18）、Low 5 条（RUN-02、RUN-14、RUN-15、RUN-16、RUN-20）。至此已修复 42 条，其余 29 条未修复: High 2、Medium 12、Low 15。RUN-05 修复前在真实构建上的表现与条目原先写的不同（流没有被掐断），见该条的"修复"一行。
 
 三个阶段各自认定的最需要先处理的事项如下，按发现时的顺序与严重度列出（第 2 条为第二阶段新增，其余沿自第一阶段）；收尾复核后的统一处理顺序见第 7 节与最终报告:
 
@@ -62,7 +65,7 @@
 | [SEC-01](#sec-01) | **High** | 管理令牌鉴权只覆盖 4 个路由组（已修复 `024ac5bb`） | 网关 |
 | [SEC-03](#sec-03) | **Critical** | trace 中间件无上限缓冲请求体与响应体（已修复 `67818956`） | 网关 |
 | [POL-01](#pol-01) | **High** | 工作区级审批规则跨工作区生效，重启后不加载 | 权限引擎 |
-| [FE-01](#fe-01) | **High** | 30 秒统一请求超时与两个长耗时 RPC 冲突 | 前端 / 移动端 |
+| [FE-01](#fe-01) | **High** | 30 秒统一请求超时与两个长耗时 RPC 冲突（已修复 `c971fbfa`；界面表现未在真机验证） | 前端 / 移动端 |
 | [POL-02](#pol-02) | Medium | "替我审批"的 Shell 自动放行依赖可绕过的黑名单（已修复 `7d3621cb`） | 权限引擎 |
 | [POL-03](#pol-03) | Medium | 非 Shell 类别的前缀规则没有分隔符边界（已修复 `d97d0e4d`） | 权限引擎 |
 | [HOST-01](#host-01) | Medium | 插件 RPC 客户端：全局锁跨越整个请求、死连接不重置（已修复 `f2da2112`） | 桌面宿主 |
@@ -102,13 +105,13 @@
 | [DB-01](#db-01) | Medium | 运行中任务只在优雅关机后才标记中断；被杀后永久 running，同一模型无法再下载（已修复 `626f43ec`） | 仓储 / 任务 |
 | [DB-02](#db-02) | Low | `cancel_task` 检查与写入不原子，会覆盖已完成的任务并清空结果（已修复 `504293fb`） | 仓储 / 任务 |
 | [RUN-01](#run-01) | Medium | 审批表与已应答集合以模型给的 `call_id` 为键，模型重复 id 时会串 | 推理 / Agent |
-| [RUN-02](#run-02) | Low | 推理租约拿到名额后无限期等管理读锁，超时只约束前半步 | 推理运行时 |
+| [RUN-02](#run-02) | Low | 推理租约拿到名额后无限期等管理读锁，超时只约束前半步（已修复 `a6cf613d`） | 推理运行时 |
 | [UI-01](#ui-01) | Low | 设置页"恢复默认"期间输入的新草稿被静默丢弃 | 页面层 |
 | [UI-02](#ui-02) | Medium | 工作区文件监听断一次就不再恢复，之后的磁盘变化不再同步到编辑器 | 页面层 |
 | [RUN-03](#run-03) | **High** | 发过图片的会话，之后每次调用都因 marker 数与 bitmap 数不等而失败 | 推理运行时 |
-| [RUN-04](#run-04) | Medium | 量化超过 5 分钟被判失败而运行时照常跑完；期间同一后端的聊天全部超时 | 推理运行时 |
-| [RUN-05](#run-05) | Medium | 加载 / 切换模型掐断进行中的生成，流被当成正常完成 | 推理运行时 / 模型加载 |
-| [RUN-06](#run-06) | Medium | 切换模型失败后原模型已被卸载，app-core 仍记为"已加载" | 模型加载 |
+| [RUN-04](#run-04) | Medium | 量化超过 5 分钟被判失败而运行时照常跑完；期间同一后端的聊天全部超时（已修复 `1a41b1ce`） | 推理运行时 |
+| [RUN-05](#run-05) | Medium | 加载 / 切换模型掐断进行中的生成，流被当成正常完成（已修复 `450c2bda`；修复前在真实构建上流没有被掐断，见条目） | 推理运行时 / 模型加载 |
+| [RUN-06](#run-06) | Medium | 切换模型失败后原模型已被卸载，app-core 仍记为"已加载"（已修复 `cb01f34b`） | 模型加载 |
 | [RUN-07](#run-07) | Low | 流式生成命中 stop 序列后，会话快照必然提交失败 | 推理运行时 |
 | [RUN-08](#run-08) | Medium | 快照恢复失败后既不回退也不清除，同一会话此后每次调用都重复失败（已修复 `519c8af0`） | 推理运行时 |
 | [RUN-09](#run-09) | Medium | 并发会话共用一份 n_ctx，容量检查按单会话算，超限时一起报错 | 推理运行时 |
@@ -116,14 +119,14 @@
 | [RUN-11](#run-11) | **Critical** | schema → GBNF 编译器没有复杂度上限，小请求即可让服务进程栈溢出退出（已修复 `5fc37c08`） | 推理运行时 / 网关 |
 | [RUN-12](#run-12) | Medium | 本地流式补全遇到含非 ASCII 字符的 stop 序列会 panic（已修复 `13ab0954`） | 推理运行时 |
 | [RUN-13](#run-13) | Low | 带会话 id 的 chat completions：重试与续写在历史里留下重复消息 | 推理 / Agent |
-| [RUN-14](#run-14) | Low | 空闲卸载在检查之后不再复核，卸载期间到达的请求以 `ModelNotLoaded` 失败 | 模型加载 |
-| [RUN-15](#run-15) | Low | 自动重载没有单飞保护，并发请求各加载一遍，第二次会掐断第一次 | 模型加载 |
-| [RUN-16](#run-16) | Low | 模型自带的 chat template 在请求路径里同步渲染，没有步数上限 | 推理运行时 |
+| [RUN-14](#run-14) | Low | 空闲卸载在检查之后不再复核，卸载期间到达的请求以 `ModelNotLoaded` 失败（已修复 `ff9e47de`） | 模型加载 |
+| [RUN-15](#run-15) | Low | 自动重载没有单飞保护，并发请求各加载一遍，第二次会掐断第一次（已修复 `bb68ccd5`） | 模型加载 |
+| [RUN-16](#run-16) | Low | 模型自带的 chat template 在请求路径里同步渲染，没有步数上限（已修复 `44e2819d`） | 推理运行时 |
 | [MB-02](#mb-02) | Medium | 移动端重连后待审批的请求消失，最后被超时拒绝 | 移动端 |
-| [RUN-17](#run-17) | Medium | 云模型的流在终止事件之前断开时被当成正常完成 | 推理运行时 / 云模型 |
-| [RUN-18](#run-18) | Medium | 云模型调用没有任何超时；压缩摘要路径卡住后无法中断 | 推理运行时 / 云模型 |
+| [RUN-17](#run-17) | Medium | 云模型的流在终止事件之前断开时被当成正常完成（已修复 `36c852ff` `e9048dc2`，未对真实厂商验证） | 推理运行时 / 云模型 |
+| [RUN-18](#run-18) | Medium | 云模型调用没有任何超时；压缩摘要路径卡住后无法中断（已修复 `40cbe26a`，未对真实厂商验证） | 推理运行时 / 云模型 |
 | [RUN-19](#run-19) | Low | GBNF 语法有误时静默退回无约束采样 | 推理运行时 |
-| [RUN-20](#run-20) | Low | `/responses` 探测缓存只按厂商 id 记，改了 `api_base` 后一小时内不自愈 | 推理运行时 / 云模型 |
+| [RUN-20](#run-20) | Low | `/responses` 探测缓存只按厂商 id 记，改了 `api_base` 后一小时内不自愈（已修复 `8fcdfdb4`，未对真实厂商验证） | 推理运行时 / 云模型 |
 | [SVC-03](#svc-03) | Low | 汇总：`/responses` 恢复时合并整条链、恢复事件恒为 completed、流式用量恒为零 | 网关 |
 | [UI-03](#ui-03) | Low | 助手输入框接受任意类型的附件，但只有图片会发给模型；附件没有体积上限 | 页面层 |
 | [UI-04](#ui-04) | Low | 汇总：hub 页下载跟踪 30 分钟就判超时、一次轮询失败就判失败；新建对话时工作区打开失败会清掉消息 | 页面层 |
@@ -536,6 +539,8 @@
 <a id="fe-01"></a>
 #### FE-01 · 所有 JSON-RPC 请求共用 30 秒超时，但 `turn/start` 要等模型下载并加载完、`thread/compact/start` 要等 LLM 摘要完才应答
 
+- **修复（2026-12-06，`c971fbfa`）:** 服务端的 `turn/start` 立即应答（`turn.status: "queued"`），模型在后续任务里准备，`model/load/*` 通知照旧; 加载失败时不创建回合、不落库，两个客户端把 `model/load/completed`（status 为 error）当作这次发送的结束。模型就绪之后回合才启动，除非这期间线程被打断或客户端的套接字已经关闭; 被打断的补发一条 `turn/completed`（interrupted），因为客户端已经被告知这一轮排上了。客户端一侧: 桌面端等模型就绪才确认这一轮，加载失败时草稿回到输入框; `thread/compact/start` 在两端都等 10 分钟; `turn/start` 超时后补发一条 `turn/interrupt`（服务端可能还在准备模型）; 移动端 REST 的加载、切换、卸载等 30 分钟。取舍 F–K，方案经用户确认。回归测试: slab-server 的 `turn_start_answers_before_the_model_is_ready_and_reports_a_failed_load`、`turn_start_with_an_unknown_model_is_reflected_in_the_reply`（修改前都失败: 前者 `turn/start` 把加载失败当作自己的应答返回，后者未知模型也启动了后台任务）; 前端 `harness-transport.test.ts` 3 条、`conversation-controller.test.ts` 1 条、`harness-client.test.ts` 1 条，移动端 `conversation_controller_test.dart` 2 条（加载失败后这一轮应回到 idle; 超时后应补发 `turn/interrupt`），修改前都是行为层面的失败。运行时验证（真实构建的 `slab-server`，Qwen2.5-0.5B）: 修复后需要加载的 `turn/start` 在 1–2 毫秒内应答 `queued`，随后是 `model/load/delta` 与 `model/load/completed`，加载被拒时 `model/load/completed` 报 error; 修复前同样的 `turn/start` 被加载占住 0.63–0.66 秒。**没有验证到的: 两个客户端界面上的表现**——加载进度、失败后草稿回填、超时后的 `turn/interrupt`、手动压缩的 10 分钟等待都只有单元测试; 没有手机，桌面端也没有在界面上试。字面实现带来的行为，留给用户确认: 桌面端要等模型就绪才确认这一轮; 加载期间按停止会跳过这一轮，草稿不放回输入框; `thread/compact/start` 超时后"压缩中"的标记保留到下一次 resume 成功; 移动端 REST 的 30 分钟同时盖住了等响应头与两次收包之间的间隔。
+
 - **严重度:** High
 - **置信度:** CONFIRMED（两侧代码）；实际界面表现未在真机复现
 - **位置:**
@@ -941,6 +946,8 @@ RUN-01、RUN-02 来自第二阶段对遗留线索的核实。第三阶段把这�
 <a id="run-02"></a>
 #### RUN-02 · 推理租约在拿到并发名额后无限期等待管理读锁，传入的超时只约束前半步
 
+- **修复（2026-12-06，`a6cf613d`）:** 两步等待（并发名额、管理读锁）共用一个 deadline，顺序不变。拿到了名额但在时限之内等不到读锁的请求，交还名额并带着错误返回。管理租约等写锁的那一段仍然不设超时。取舍 L。顺带统一了后端表锁中毒时的处理: 以前注册后端时 panic（而且是在 worker 已经起来之后）、取句柄时返回错误、列表时返回空列表，现在三处都返回同一个错误，注册改为先拿表锁再起 worker，失败时不会留下没登记的 worker; 为此 `register_backend` 的返回值从 `()` 变成 `Result`。回归测试（`slab-runtime-core` 的 `admission.rs`）: `inference_lease_waiting_for_the_management_lock_times_out`、`inference_lease_times_out_once_for_the_slot_and_the_lock`（修改前都挂住: 等读锁的那一步没有上限）、`a_poisoned_backend_map_is_an_error_everywhere`（修改前列表把中毒的表当成"什么都没登记"）。字面实现带来的行为，留给用户确认: 加载或卸载持写锁超过 30 秒时，同一后端的推理请求在 `GPU_ACQUIRE_TIMEOUT`（30 秒）之后以 `Timeout` 失败，不再等加载结束。没有在真实模型上验证。
+
 - **严重度:** Low
 - **置信度:** CONFIRMED
 - **位置:** [`crates/slab-runtime-core/src/internal/scheduler/backend/admission.rs:178-201`](../../../crates/slab-runtime-core/src/internal/scheduler/backend/admission.rs#L178-L201)（推理租约）、[`admission.rs:204-211`](../../../crates/slab-runtime-core/src/internal/scheduler/backend/admission.rs#L204-L211)（管理租约）
@@ -978,6 +985,8 @@ RUN-01、RUN-02 来自第二阶段对遗留线索的核实。第三阶段把这�
 <a id="run-04"></a>
 #### RUN-04 · 量化超过 5 分钟就被判失败，而运行时照常跑完并写出文件；期间同一后端的聊天全部超时
 
+- **修复（2026-12-06，`1a41b1ce`）:** 量化的同步调用挪到阻塞线程上，请求在它做完时才应答，worker 循环在这期间照常处理聊天与控制信号。等待量化的上限是 30 分钟; 其余 unary 请求保持 5 分钟的上限，仍然收不到取消信号; 量化也收不到，所以超过等待时间的量化照常做完。量化里发生的 panic 以前会把 worker 循环一起带掉，现在作为错误应答。取舍 M（没有改运行时的 worker 模型，用的是已有的 Legacy 一类处理函数）。回归测试: worker 的 `a_quantize_in_progress_does_not_hold_the_worker`、`a_quantize_that_panics_is_answered_with_an_error`（修改前都失败: 量化期间 worker 不应答; panic 之后应答通道被关掉），服务层的 `a_quantize_is_waited_for_up_to_thirty_minutes`（修改前 29 分钟的量化得到 `Timeout`）; 另有三条钉住不变的行为（没有引擎时拒绝、其余 unary 请求仍是 5 分钟）。红跑是用最终的测试代码在临时还原的行为上做的。为此给 `bin/slab-runtime` 加了 `tokio` 的 `test-util` dev-dependency。运行时验证（真实构建的 `slab-server`，Qwen2.5-0.5B，把 X 量化成 Q4，约 1.8 秒）: 修复前量化开始 307 毫秒后发起的聊天，首个分片要等 1752 毫秒、也就是量化结束之后; 修复后首个分片 69 毫秒，量化还在跑，输出文件（797,703,744 字节）与修复前一样大。字面实现带来的行为，留给用户确认: 量化任务在这期间仍然持有推理租约，同一后端的加载与卸载要等它，与修复前相同; 30 分钟与 app-core 给这个 RPC 的超时相同，到 30 分钟时两边谁先报超时不一定。顺带发现量化结果被判反了，见第 5 节第 43 项。
+
 - **严重度:** Medium
 - **置信度:** CONFIRMED
 - **位置:** unary 等待上限 [`bin/slab-runtime/src/domain/models/task.rs:57-59`](../../../bin/slab-runtime/src/domain/models/task.rs#L57-L59)、[`bin/slab-runtime/src/domain/runtime/orchestrator.rs:15`](../../../bin/slab-runtime/src/domain/runtime/orchestrator.rs#L15)；超时后的处理 [`orchestrator.rs:241-246`](../../../bin/slab-runtime/src/domain/runtime/orchestrator.rs#L241-L246)、[`orchestrator.rs:289-312`](../../../bin/slab-runtime/src/domain/runtime/orchestrator.rs#L289-L312)；流式启动的上限 [`orchestrator.rs:16`](../../../bin/slab-runtime/src/domain/runtime/orchestrator.rs#L16)；量化入口 [`bin/slab-runtime/src/domain/services/ggml_llama_service.rs:136-166`](../../../bin/slab-runtime/src/domain/services/ggml_llama_service.rs#L136-L166)；同步调用 [`bin/slab-runtime/src/infra/backends/ggml/llama/worker.rs:265-279`](../../../bin/slab-runtime/src/infra/backends/ggml/llama/worker.rs#L265-L279)、[`engine.rs:1797-1804`](../../../bin/slab-runtime/src/infra/backends/ggml/llama/engine.rs#L1797-L1804)；单个 worker [`worker.rs:343-350`](../../../bin/slab-runtime/src/infra/backends/ggml/llama/worker.rs#L343-L350)；app-core 侧 [`crates/slab-app-core/src/domain/services/model/quantize.rs:145-162`](../../../crates/slab-app-core/src/domain/services/model/quantize.rs#L145-L162)
@@ -992,6 +1001,8 @@ RUN-01、RUN-02 来自第二阶段对遗留线索的核实。第三阶段把这�
 <a id="run-05"></a>
 #### RUN-05 · 加载 / 切换模型会掐断正在进行的生成，这条流没有任何错误就结束，被当成正常完成
 
+- **修复（2026-12-06，`450c2bda`）:** 三道闸，取舍 A、B。① app-core 在后端忙（有在途推理请求）时拒绝显式加载，返回 `Conflict`，用的是手动卸载已有的那道检查，并在后端的加载锁下进行，排在加载后面的请求开始生成之后也会被它拦下; 自动重载不受它约束（触发它的请求自己持有引用）。② 运行时的转发任务在 worker 通道于生成结束前关闭时以错误结束这条流; 对没有 stop 原因就结束的生成（上下文或预算用尽）补一个终止事件，`finish_reason` 为 `length`。③ app-core 的本地流在没有终止事件就结束时以错误结束，不再估算 finish 原因。回归测试: `model_runtime_rejects_load_and_switch_while_inference_active`（修改前忙时加载照样返回 ready）、`local_stream_without_a_terminal_event_ends_with_an_error`（修改前这样的流正常结束），都留下了行为层面的失败; 运行时那一半的新测试在修改前只到编译失败（新的终止事件类型还不存在）。**修改前的运行时表现与本条原先写的不一样。** 在真实构建的 `slab-server` 上（Qwen2.5-0.5B，X 生成一个 900 个 token 的长回答时经 `POST /v1/models/switch` 切到它的 Q4 副本）: 修复前 4 次里切换都在 0.65–0.70 秒后返回 200，**X 的流没有被掐断**——900 个分片全部到达、`finish_reason: length`、没有错误。运行时日志显示: Y 的上下文在切换时就建好，X 的旧上下文继续解码，到流结束才释放（约 11 秒里两份并存），结束时记一条 `failed to end llama session during cleanup session_id=1 … Session 1 not found`。原因是转发任务持着旧引擎的 `Arc`，旧引擎的会话没有在加载时被丢弃，"通道关闭、流静默结束"这条路在这种请求上没有走到。也就是说修复前的实际问题是两个模型的上下文同时驻留、旧会话关不掉，而不是本条写的截断; "现象"里第二点（两次 LLM 调用之间得到 `ModelNotLoaded`）没有单独验证。修复后 4 次切换都被拒绝（409，"model backend 'ggml.llama' is busy with 1 active inference request(s)"），流完整跑完，X 仍在加载。助手路径（线程 A 的模型调用在途时线程 B 选了另一个模型并发送，就是"触发场景"里写的那一种）: 修复后 B 的加载被拒（`model/load/completed` 的 status 为 error，"conflict: … busy with 1 active inference request(s)"），B 这一轮不启动，A 不受影响; 修复前 B 的 `turn/start` 被加载占住 0.65 秒，另一个模型在 A 的调用期间加载进去，A 的回复在这几次里没有被截断的迹象。字面实现带来的行为变化，留给用户确认: 上下文用尽时 finish 原因从估算值变成 `length`; 有生成在途时加载与切换直接被拒（409），而不是排队等生成结束。没有验证到的: 运行时那一道闸（②）在真实模型上的触发——它兜的是"通道先关"的情况，这台机器上没有构造出来。
+
 - **严重度:** Medium
 - **置信度:** CONFIRMED
 - **位置:** 流式阶段拿到句柄就释放租约 [`bin/slab-runtime/src/domain/runtime/orchestrator.rs:180-211`](../../../bin/slab-runtime/src/domain/runtime/orchestrator.rs#L180-L211)；加载时整体替换引擎 [`engine.rs:458-466`](../../../bin/slab-runtime/src/infra/backends/ggml/llama/engine.rs#L458-L466)；转发任务在流被关闭后不发 `Done` 也不报错 [`engine.rs:1122-1125`](../../../bin/slab-runtime/src/infra/backends/ggml/llama/engine.rs#L1122-L1125)、[`engine.rs:1421-1427`](../../../bin/slab-runtime/src/infra/backends/ggml/llama/engine.rs#L1421-L1427)；应用层先取走旧服务再加载 [`bin/slab-runtime/src/application/services/ggml_llama_service.rs:23-41`](../../../bin/slab-runtime/src/application/services/ggml_llama_service.rs#L23-L41)；app-core 的加载路径不检查后端是否在用 [`crates/slab-app-core/src/model_auto_unload.rs:582-607`](../../../crates/slab-app-core/src/model_auto_unload.rs#L582-L607)、[`crates/slab-app-core/src/domain/services/model/runtime.rs:325-457`](../../../crates/slab-app-core/src/domain/services/model/runtime.rs#L325-L457)；`turn/start` 的加载入口 [`bin/slab-server/src/api/v1/agent/harness/body.rs:247-305`](../../../bin/slab-server/src/api/v1/agent/harness/body.rs#L247-L305)；流正常收尾时补发 finish [`crates/slab-app-core/src/domain/services/chat/local.rs:516-542`](../../../crates/slab-app-core/src/domain/services/chat/local.rs#L516-L542)
@@ -1004,6 +1015,8 @@ RUN-01、RUN-02 来自第二阶段对遗留线索的核实。第三阶段把这�
 
 <a id="run-06"></a>
 #### RUN-06 · 切换模型失败后，原先的模型已被卸载，app-core 却仍把它记为"已加载"
+
+- **修复（2026-12-06，`cb01f34b`）:** 显式加载或切换失败之后把后端复位成"未加载": 常驻标记与 `auto_unloaded` 一并清掉、回放计划作废、卸载钩子照常触发，下一次对话走正常的加载路径; 手动卸载时运行时答 `ModelNotLoaded` 按"本来就没加载"处理，状态照常更新，不再被 `?` 跳过。自动重载失败时的行为没有动。取舍 C。回归测试（`domain/services/model/tests/runtime.rs`）: `model_runtime_failed_switch_resets_backend_to_not_loaded`、`model_runtime_manual_unload_treats_model_not_loaded_as_already_unloaded`，修改前都失败（前者的断言是"切换失败后状态必须回到未加载"，修改前仍是已加载; 后者在卸载空槽位时直接以运行时错误失败）。随后的提交 `bb68ccd5` 把这一步复位挪进了后端加载锁的同一个临界区（[RUN-15](#run-15)）。运行时验证（真实构建的 `slab-server`，Qwen2.5-0.5B，经 harness 的 `turn/start`，就是上面"现象"里写的那条路径）: 修复前，X 已加载时加载一个截断到 60% 的 GGUF 失败之后，同一个线程的 3 轮都在约 40 毫秒内结束，错误是 "llm error: runtime failure: model is not loaded"，而模型的状态仍是 `loaded: true`; 修复后状态复位成未加载，下一轮 `turn/start` 立即应答，自动重新加载，这一轮 1.2 秒完成，之后两轮照常。经 `/v1/chat/completions` 修复前后都是 500: 这个接口本来就不加载模型（第 5 节第 44 项）。
 
 - **严重度:** Medium
 - **置信度:** CONFIRMED
@@ -1115,6 +1128,8 @@ RUN-01、RUN-02 来自第二阶段对遗留线索的核实。第三阶段把这�
 <a id="run-14"></a>
 #### RUN-14 · 空闲卸载在检查之后不再复核：卸载进行期间到达的请求以 `ModelNotLoaded` 失败
 
+- **修复（2026-12-06，`ff9e47de`）:** 后端增加"卸载中"状态。空闲计时器到点之后，在同一把锁里最后看一眼并进入这个状态（计时器检查期间到达的请求会在这里让卸载作废），运行时应答之后清除。这期间到达的请求先等卸载结束（上限 30 秒），再走正常的重载路径。取舍 E。回归测试: `request_arriving_during_idle_unload_waits_then_reloads`（`model_auto_unload.rs`，用测试基座把卸载卡在运行时里），修改前失败——请求没有等卸载，径直去了已经清空的槽位。运行时验证（真实构建的 `slab-server`，Qwen2.5-0.5B，空闲等待设为最短的 0 分钟）: 上一条回答一到就发下一条，背靠背 100 次，修复前 2 次得到 500（`runtime_model_not_loaded`，"model is not loaded"，5 毫秒内返回），其余 98 次约 1.1 秒（请求落在卸载完成之后，走的是自动重载）; 修复后 100 次全部成功。按 0、10、30、60、100、200、400 毫秒的固定偏移发的 10 次里修复前也没有失败: 这台机器上卸载本身只花 1–16 毫秒，固定偏移的请求都落在卸载结束之后，所以只有背靠背发送才打得中这个窗口。
+
 - **严重度:** Low
 - **置信度:** CONFIRMED（检查与调用之间的顺序）；窗口期内请求的实际报错形态没有在运行时复现
 - **位置:** [`crates/slab-app-core/src/model_auto_unload.rs:399-450`](../../../crates/slab-app-core/src/model_auto_unload.rs#L399-L450)（计时器: 406–411 行在锁内确认 `active_refs == 0` 且序号未变，随后还有配置读取、一个 hook 和卸载 RPC，状态到 445 行才翻转）；请求一侧 [`model_auto_unload.rs:146-164`](../../../crates/slab-app-core/src/model_auto_unload.rs#L146-L164)（`acquire_for_inference` 只在入口看一次 `auto_unloaded`）与 [`crates/slab-app-core/src/domain/services/llm/local.rs:53-63`](../../../crates/slab-app-core/src/domain/services/llm/local.rs#L53-L63)
@@ -1127,6 +1142,8 @@ RUN-01、RUN-02 来自第二阶段对遗留线索的核实。第三阶段把这�
 <a id="run-15"></a>
 #### RUN-15 · 自动重载没有单飞保护：两个请求同时到达时各加载一遍，第二次加载会把第一次加载好之后已在生成的请求掐断
 
+- **修复（2026-12-06，`bb68ccd5`）:** 每个后端一把加载锁，整个加载期间持有。第一个请求执行重载，其余请求排在这把锁上并沿用它的结果: 成功就继续，失败就带着同一个错误结束，不再各加载一遍。显式加载（模型页、`/v1/models/load` 与 `/switch`、`turn/start` 的预加载）排在同一把锁上; 等到的那次加载放进去的正是自己要的模型时，这次显式加载不再重复加载; 没等到任何加载的显式加载照常执行，所以改了设置之后重新加载仍然有效。取舍 D。回归测试（`model_auto_unload.rs` 的 `tests`）: `concurrent_requests_share_one_auto_reload`、`concurrent_requests_fail_together_when_the_shared_reload_fails`、`explicit_load_waits_for_an_in_flight_reload_and_reuses_it`，修改前都失败（运行时被加载了 2 次而不是 1 次; 等待的请求没有跟着失败; 排在重载后面的显式加载多加载了一次）。字面实现带来的一处行为，留给用户确认: 用户显式加载模型 X 时，如果恰好有一个自动重载 X 的加载在途，这次显式加载算作已完成——这次点击带来的设置变化（例如上下文长度）不会被应用，要等下一次加载。没有在真实模型上验证并发重载: 触发需要两个请求落在同一个自动重载窗口里，这一轮没有构造。
+
 - **严重度:** Low
 - **置信度:** CONFIRMED（重载路径的代码）；没有找到必然并发的调用方，触发靠时间上的巧合
 - **位置:** [`crates/slab-app-core/src/model_auto_unload.rs:796-834`](../../../crates/slab-app-core/src/model_auto_unload.rs#L796-L834)（在锁内读出 `auto_unloaded` 与回放计划后释放锁）、[`model_auto_unload.rs:860-880`](../../../crates/slab-app-core/src/model_auto_unload.rs#L860-L880)（之后直接加载，不再复核）；加载只串行不去重 [`model_auto_unload.rs:503-507`](../../../crates/slab-app-core/src/model_auto_unload.rs#L503-L507) 与 [`model_auto_unload.rs:542-543`](../../../crates/slab-app-core/src/model_auto_unload.rs#L542-L543)；运行时先卸旧再加载 [`bin/slab-runtime/src/application/services/ggml_llama_service.rs:23-33`](../../../bin/slab-runtime/src/application/services/ggml_llama_service.rs#L23-L33)
@@ -1138,6 +1155,8 @@ RUN-01、RUN-02 来自第二阶段对遗留线索的核实。第三阶段把这�
 
 <a id="run-16"></a>
 #### RUN-16 · 模型自带的 chat template 在请求路径里同步渲染，没有任何步数上限
+
+- **修复（2026-12-06，`44e2819d`）:** minijinja 启用 `fuel`，每次渲染的指令预算是 100 万条，用完即按"chat template 无效"返回 400。取舍 Q; 渲染仍然是同步调用，没有放进带超时的阻塞任务（预算用尽就会返回，不再无限占住线程）。预算的依据: 实测 Qwen3.5 的模板渲染纯文本历史每条约 74 条指令、带工具调用的历史每条约 98 条（502 条消息、60 个工具时 49,477），所以 100 万条够一万条消息; 有一条测试钉住几百条消息的历史用不到预算的十分之一。回归测试: `a_template_that_never_stops_rendering_is_refused`（模板是两层嵌套的 `range` 循环; 修改前 5 秒内不返回，测试自己的超时先到）。最初用单层的大 `range` 没有复现——minijinja 自己把单次 `range` 限制在 10 万个元素。字面实现带来的边界，留给用户确认: 预算是固定的，特别长的历史（万条以上）会被拒绝; fuel 只数指令条数、不数每条指令的开销，在有界循环里重复昂贵操作的模板不在覆盖范围内（这一种没有实测）。没有用真实的模型文件验证。
 
 - **严重度:** Low
 - **置信度:** CONFIRMED（渲染路径与依赖特性）；没有用真实模板实测挂起
@@ -1186,6 +1205,8 @@ UI-01 来自第二阶段。第三阶段在这一块读了 `packages/slab-core/sr
 <a id="run-17"></a>
 #### RUN-17 · 云模型的流在终止事件之前断开时被当成正常完成: 截断的回答入库，进行到一半的工具调用整个消失
 
+- **修复（2026-12-06，`36c852ff`，另有 `e9048dc2`）:** `cloud_chat_stream` 记录厂商的终止事件是否到过: 没到就结束的流以错误收尾。Responses 适配器上，不带 stop 原因的结束事件按这种情况处理（真正的结束事件一定写明结果）; Chat Completions 与 Anthropic 的结束事件照旧信任。错误的措辞避开 `classify_llm_error` 当作瞬时的那几个标记，所以截断的回答让这一轮失败，而不是被重试。流已经打开之后才到的错误（429、连接被重置）以前以普通的 `Llm` 错误进入回合循环、从不重试，现在与请求失败同样分类——本地流也在内。取舍 A。随后的 `e9048dc2` 修的是我自己引入的问题: genai 在流里报错之后还会继续读，原来的映射把后面的内容照常传下去（厂商报错之后再发 `[DONE]` 会得到一个"完成"的回答，不发则再多出一条误导性的"截断"错误）; 现在映射是一个小状态机，遇到第一个错误就停，厂商的响应体没有终止事件就结束时由它自己以那个错误关闭流。回归测试（`llm/cloud.rs` 的 `cut_off_streams`，对本地的假 OpenAI 兼容服务端跑; `infra/agent/adapter.rs` 的流内错误分类）: `a_stream_that_ends_before_done_is_an_error_not_a_finished_reply`、`a_responses_stream_that_never_completes_is_an_error`、`a_tool_call_cut_off_before_done_is_not_dropped_silently`、`a_cut_off_cloud_reply_ends_the_chat_stream_with_an_error`，修改前都失败（截断的流以 `Completed` 结束; 对话接口的流正常收尾）。为此给 `slab-app-core` 加了 `axum` 这个 dev-dependency（假服务端绑在 127.0.0.1 的系统分配端口上）。**没有对真实厂商验证**，只对本地的假服务端。字面实现带来的行为，留给用户确认: Gemini、Bedrock、Ollama 三个适配器由 genai 补发的结束事件不带 stop 原因时仍照常信任。
+
 - **严重度:** Medium
 - **置信度:** CONFIRMED（slab 与 genai 0.6.5 两侧的代码都读过）；对端提前结束响应体的频率没有实测
 - **位置:**
@@ -1204,6 +1225,8 @@ UI-01 来自第二阶段。第三阶段在这一块读了 `packages/slab-core/sr
 
 <a id="run-18"></a>
 #### RUN-18 · 云模型调用没有任何超时; 压缩摘要这条路径还不在取消的保护之内，连接卡住后这一轮无法结束
+
+- **修复（2026-12-06，`40cbe26a`）:** 每个云模型请求都有上限，写成常量: 建连 15 秒; 流式请求首个分片 300 秒、两个分片之间 120 秒，整条流不设总上限; 非流式请求整次 600 秒。建连与非流式的上限设在 genai 的 `WebConfig` 上; 流式的两个上限加在 genai 的事件上，因为 HTTP 客户端只有一个 `read_timeout`，它同时盖住等响应头的时间，分不出"首个分片"与"分片之间"。超时的流以带 "timeout" 的错误结束，`classify_llm_error` 把它当作瞬时错误; HTTP 客户端自己的超时也报成这样，不再是 "error sending request for url"。两处压缩摘要（回合开头的自动压缩、上下文溢出后的强制压缩）现在在 `select!` 里等取消信号: 按停止会丢掉摘要、这一轮以 interrupted 结束，客户端的"压缩中"标记随之清除。取舍 N、O。回归测试: `llm/cloud.rs` 的 `a_stream_that_goes_silent_fails_at_the_idle_timeout`、`a_request_that_is_never_answered_fails_at_the_first_chunk_timeout`、`a_non_streaming_request_that_is_never_answered_fails_at_the_request_timeout`（修改前都挂住，测试自己 5 秒的超时先到）; `slab-agent` 的 `interrupt_ends_an_auto_compaction_whose_summary_never_answers` 与 `interrupt_ends_a_forced_compaction_whose_summary_never_answers`（修改前线程 10 秒内到不了终态）。**没有对真实厂商验证。** 字面实现带来的行为，留给用户确认: 首个分片 300 秒、分片之间 120 秒会让长时间不吐字的推理模型失败; 首个分片的超时被归为瞬时错误，会按默认的重试次数（2 次）重试，最坏约 15 分钟才报错; `WebConfig` 上没有设 `read_timeout`，原因见上。
 
 - **严重度:** Medium
 - **置信度:** CONFIRMED（超时缺失与取消路径的代码）；对端"接下请求后不应答"的发生频率没有实测
@@ -1241,6 +1264,8 @@ UI-01 来自第二阶段。第三阶段在这一块读了 `packages/slab-core/sr
 
 <a id="run-20"></a>
 #### RUN-20 · `/responses` 能力探测的缓存只按厂商 id 记: 改了 `api_base` 之后一小时内沿用旧结论，且不自愈
+
+- **修复（2026-12-06，`8fcdfdb4`）:** 探测结论的缓存键改成"厂商 id 加上得出结论时的地址"，改了 `api_base` 就重新探测。`/responses` 的请求被端点以 404 或 405 回答时，丢掉它所依据的那条缓存，下一个请求重新探测——覆盖非流式调用，以及首个字节之前就被拒绝的流。设置保存的路径不清缓存。取舍 P。回归测试（`llm/cloud.rs` 的 `fake_provider`，对本地的假服务端跑）: `a_changed_api_base_is_probed_again`、`a_responses_request_answered_404_drops_the_probe_result`，修改前都失败（换了地址仍按旧结论走 Responses; 404 之后缓存的结论没有变）。缓存从静态改成了可注入的，测试才能各自从空缓存开始。**没有对真实厂商验证。** 没有覆盖的: 已经开始输出之后才失败的 `/responses` 流不会让缓存失效。
 
 - **严重度:** Low
 - **置信度:** CONFIRMED
@@ -1489,7 +1514,7 @@ UI-01 来自第二阶段。第三阶段在这一块读了 `packages/slab-core/sr
 
 ## 5. 待确认项
 
-以下几处读到了可疑代码，但有一环没有核实到底，未计入正式发现。编号 1–4 来自第一阶段，5–9 来自第二阶段，10–15 来自第三阶段，16–19 来自第五阶段（2026-11-28，列在本节末的"收尾复核的定论"之后），20–21 来自批次 0 的修复（2026-11-28），22–30 来自批次 1 的修复（2026-12-05），31–39 来自批次 2 的修复（2026-12-05），三组都列在最后; 第 22 项原本同时是需要用户在合入前定夺的事，已随批次 2 的 `014dee53` 处理。**每一条的最终去向见本节末的"收尾复核的定论"**，仍然待确认的几条在那里补了验证步骤：
+以下几处读到了可疑代码，但有一环没有核实到底，未计入正式发现。编号 1–4 来自第一阶段，5–9 来自第二阶段，10–15 来自第三阶段，16–19 来自第五阶段（2026-11-28，列在本节末的"收尾复核的定论"之后），20–21 来自批次 0 的修复（2026-11-28），22–30 来自批次 1 的修复（2026-12-05），31–39 来自批次 2 的修复（2026-12-05），40–46 来自批次 3 的修复（2026-12-06），四组都列在最后; 第 22 项原本同时是需要用户在合入前定夺的事，已随批次 2 的 `014dee53` 处理。**每一条的最终去向见本节末的"收尾复核的定论"**，仍然待确认的几条在那里补了验证步骤：
 
 1. **审批表只按 `call_id` 建键**（[`event_hub.rs:390-406`](../../../crates/slab-app-core/src/infra/agent/event_hub.rs#L390-L406)、[`event_hub.rs:643-645`](../../../crates/slab-app-core/src/infra/agent/event_hub.rs#L643-L645)）。这是进程级 Map；若两个并发线程（并行子代理）产生相同的工具调用 id，后注册的会覆盖先注册的，前者的审批横幅永远得不到决定。未核实: 本地模型解析出的工具调用 id 是否保证全局唯一。
 2. **`finalize_unresolved_tool_calls` 的"已应答"集合取自全部历史**（[`turn.rs:784-790`](../../../crates/slab-agent/src/turn.rs#L784-L790)）。若调用 id 跨轮重复，尾部未应答的调用会被误判为已应答，留下悬空的 `tool_calls`。依赖与上一条相同的未核实前提。
@@ -1605,6 +1630,16 @@ UI-01 来自第二阶段。第三阶段在这一块读了 `packages/slab-core/sr
 37. **Windows 提权路径在所有基线下断网，FullAccess 也在内（这一批按用户的决定没有动）。** 事实: 提权沙盒的网络由两层控制——子进程是没有 `internetClient` 能力的 AppContainer，加上守护进程全局安装、按包 SID 过滤的 WFP 过滤器（[`wfp.rs`](../../../crates/slab-windows-sandbox/src/wfp.rs)）; `SpawnRequest.network_blocked` 与 `PrepareContext.network_blocked` 一路传到守护进程，但守护进程不读。SBX-05 让 FullAccess 放行网络之后，其余路径跟着放行，只有这一条仍然离线（它的能力快照照实上报"网络由 OS 强制"）。用户的决定: 这一批不动，文档写明（`slab-windows-sandbox` 与 `slab-sandboxing` 的 README 已写）。要做的时候两层必须一起改: 按 `network_blocked` 决定装不装 WFP 过滤器，并给放行网络的子进程加上 `internetClient` 能力。验证（需要管理员终端）: FullAccess 加 `windows_setup_required`，在沙盒里 `curl` 一个地址。
 38. **界面与审批卡片不标注"未启用 OS 隔离"（取舍 J: 这一批不做）。** 事实: Windows 默认配置（Job-Only）与 macOS 关掉 `sandbox-exec` 时，命令只受词法门禁约束; 审计时全仓库没有代码读 `filesystem_isolation` / `network_isolation` 来提示用户，设置页也没有沙盒状态的文案（这一轮没有再核对界面）。SBX-02 的修复让词法门禁在这两条路径上严格了很多，但"这里没有 OS 隔离"仍然只有 README 在说。建议: 在审批卡片与设置页按能力快照显示一行状态。
 39. **沙盒 e2e 的等待条件在模型回空消息时等到超时。** 事实: `waitForToolExecution`（[`assistant-ui.ts`](../../../packages/slab-desktop/tests/e2e/support/assistant-ui.ts)）要求工具调用之后有一条非空的最终助手消息、线程状态为 `completed` 才返回。这一轮做基线时，第三个用例（curl 被门禁拒绝）的服务端行为符合预期，但本地模型（Qwen3.5-9B）在工具失败之后回了一条内容为空的消息，用例于是一直轮询; 这次运行在第三个用例的工具执行之后约 8 分钟被我停掉，证据是服务端日志与会话快照。第三个用例已按新行为改写成工具执行成功的命令（`3a524bd0`），改写后三个用例都过，所以眼下不再触发; 别的"工具失败之后"的用例仍可能遇到。没有核实: 模型回空消息是偶发，还是与工具失败的提示有关。建议: 工具调用之后只有空消息时由测试侧再发一句追问，或把"工具已执行"单独作为返回条件。
+
+**批次 3 修复过程中新增的待确认项（2026-12-06）:**
+
+40. **压力驱逐选出候选之后不再复核引用计数。** 事实: [`model_auto_unload.rs`](../../../crates/slab-app-core/src/model_auto_unload.rs) 的 `select_pressure_eviction_candidate` 在锁里按 `active_refs == 0` 等条件选出要驱逐的后端，随后 `unload_for_pressure` 直接下发卸载，中间既不复核 `active_refs`，也不进入 [RUN-14](#run-14) 修复时加的"卸载中"状态——批次 3 只给空闲卸载加了这道复核。一个恰好在这段时间里拿到引用的请求，会在模型被驱逐之后到达运行时。只读了代码，没有构造。建议: 与空闲卸载一样，进入卸载前在同一把锁里复核并进入"卸载中"。验证: 用测试基座把压力驱逐卡在选出候选之后，此时放一个请求进来，看它是否以 `ModelNotLoaded` 失败。
+41. **显式加载进行中，之前排下的空闲计时器到点可能会把刚加载的模型卸掉。** 事实: 自动卸载开着时，上一个模型释放引用时排下的空闲计时器带着当时的 `idle_seq`; 显式加载（`load_explicit`）期间后端的状态仍是旧模型的（常驻标记与回放计划要到加载成功后的 `notify_model_loaded` 才更新），也没有"正在加载"的标记。一个在这段时间里到点的旧计时器，在 `begin_unload` 里看到的是 `active_refs == 0` 且序号未变，于是进入"卸载中"并下发卸载; 卸载要等加载放掉管理写锁，之后卸掉的就是刚加载的模型。只读了代码，没有复现; 加载结束时会推进序号，所以只有恰好在一次显式加载进行中到点的计时器才会出事。建议: 显式加载期间同样标记后端（或让 `begin_unload` 检查加载锁是否被持有）。验证: 开着自动卸载，用测试基座让一次显式加载卡在运行时里，把旧的空闲计时器推到点，看加载结束后模型是否仍在。
+42. **fuel 只数指令条数，不数每条指令的开销（[RUN-16](#run-16) 的边界）。** 事实: minijinja 的 `fuel` 每执行一条指令扣 1，指令本身的代价不计。一个在有界循环里重复昂贵操作（例如反复拼接不断增长的字符串）的模板，指令数可以在预算之内而渲染仍然很慢。没有构造出来，也没有实测。建议: 需要的话把渲染放进带超时的阻塞任务（RUN-16 的"修复方向"里有这一句，这一轮按取舍 Q 只做了预算）。验证: 写一个循环一千次、每次都拼接整段历史的模板，量渲染时间。
+43. **量化结果被判反了: 成功报成失败，失败会被报成成功。** 事实: [`crates/slab-llama/src/quantize.rs`](../../../crates/slab-llama/src/quantize.rs) 的 `model_quantize` 把 `llama_model_quantize` 的返回值当作"处理了的层数"，0 当作失败（`LlamaError::QuantizeFailed`）; 而随附的 llama.cpp（b10159）里这个函数成功返回 0、失败返回 1（`vendor/llama/include/llama.h:654` 的注释写着 "Returns 0 on success"）。**实测**（真实构建的 `slab-server`，修复前后两个构建都一样）: 经 `POST /v1/models/quantize` 把 Qwen2.5-0.5B-Instruct-Q8_0 量化成 Q4_K_M，运行时日志里 290 个张量全部处理、输出文件完整写出（797,703,744 字节，能正常加载并对答），任务却是 `failed`，错误是 "Failed to quantize … -> …"。反过来的那一半是读代码得出的、没有构造: 真正失败时返回 1，会被当成 `layers_processed: 1` 的成功。另外任务错误里看不到 llama.cpp 自己的日志（例如磁盘空间不足的原因）。建议: 按头文件核对返回值的含义，成功判 0; 把 llama 的日志带进任务的错误信息。验证: 把输出路径指向一个没有写权限的目录，看任务是报失败还是报成功。
+44. **`/v1/chat/completions` 对本地模型既不加载请求的那个模型，也不核对后端上加载的是不是它。** 事实: 请求路径只按请求里的 `model` 渲染提示词，然后发给该后端上当前加载的模型; 什么都没加载时返回 500 `runtime_model_not_loaded`，加载着别的模型时照常返回 200，由那个模型作答。**实测**（真实构建的 `slab-server`，两个构建都一样）: X 已加载时请求从未加载过的 Y（"What is 2 + 2?"），219 毫秒后返回 200，应答来自 X，Y 的状态仍是未加载; [RUN-06](#run-06) 里加载失败之后用 X 发请求，修复后状态已经复位成未加载，但经这个接口仍然是 500——它不走自动重载。助手路径（harness 的 `turn/start`）没有这个问题: 那里有 `ensure_turn_model_loaded`。建议: 这个接口在模型未加载时走与助手相同的加载路径，或者在后端上加载的不是请求的模型时返回明确的错误。验证: 加载 X 后用 Y 的 id 发一个两个模型会答得不一样的问题。
+45. **harness WebSocket 接受不存在的会话 id: 第一轮能跑但不落库，之后每一轮都报 "agent thread not found"。** 事实: `/v1/agents/harness?session=<id>` 不校验会话是否存在; 线程表的 `session_id` 有外键，线程快照写入时失败（服务端日志里是 `slab_agent::thread: failed to persist thread snapshot … FOREIGN KEY constraint failed`，只有一条 ERROR），而回合照常在内存里跑完。**实测**（真实构建的 `slab-server`，两个构建都一样）: 用一个没建过的会话 id 连接，`thread/start` 与第一轮 `turn/start` 都成功、回答正常; 之后同一线程的 `turn/start` 都以 "not found: agent thread not found: <id>" 结束。官方客户端都先经 `POST /v1/sessions` 建会话，所以日常用不到; 写脚本或第三方客户端时容易踩，而且第一轮看起来完全正常。建议: 连接时校验会话存在（不存在就拒绝升级），或者在这条路径上自动建会话行。验证: 见上面的步骤。
+46. **上下文长度小于助手提示词时，第一轮以一条读不懂的错误失败。** 事实: 助手一轮的提示词（系统提示加工具定义）在这个 0.5B 模型的分词下约 8.1k token; `llama.context_length` 设成 4096 时提示词被照常处理，把整个上下文占满，生成一开始就失败。**实测**（真实构建的 `slab-server`，两个构建都一样）: 错误是 "llm error: runtime failure: result decode failed for 'ggml_llama': context capacity exceeded: needed 512 tokens, 4096 already in cache, context_length=4096"，`turn/completed` 的状态是 interrupted、`error` 为空，错误只在另一条 `error` 通知里。e2e 基座把上下文钉在 16384 就是为了绕开它（`e2e-runtime.ts` 里的注释）。这是配置问题而不是逻辑错误，记在这里是因为错误信息让人以为对话太长，而实际上一个字还没发。建议: 提示词本身放不下时给出明确的错误（上下文长度小于系统提示），或者在加载模型时按模型的分词核对。验证: `llama.context_length` 设 4096，加载一个本地模型后在助手里发一句话。
 
 修复批次 0 时顺带发现、已在对应条目里一并修掉的（不另编号）:
 
@@ -1769,7 +1804,7 @@ UI-01 来自第二阶段。第三阶段在这一块读了 `packages/slab-core/sr
 | 0 | 单点止血，改动都很小且互相独立（已修复，2026-11-28） | SEC-03、SEC-05、RUN-11、RUN-12、RUN-08、DB-01、DB-02、SBX-04、PLG-01、PLG-02、PLG-08、PLG-09、HOST-01、MB-01、CFG-01、EVT-01 |
 | 1 | 网关的信任边界与沙盒闸门 | SEC-02、SEC-01、SEC-06、SEC-07、SEC-08、HOST-02、SBX-01、POL-02 |
 | 2 | 沙盒在各平台落实 | SBX-02、SBX-03、SBX-05、SBX-06、SBX-07、SBX-08、POL-03 |
-| 3 | 模型生命周期状态机 | RUN-05、RUN-06、RUN-14、RUN-15、FE-01、RUN-04、RUN-02、RUN-16、RUN-17、RUN-18、RUN-20 |
+| 3 | 模型生命周期状态机（已修复，2026-12-06） | RUN-05、RUN-06、RUN-14、RUN-15、FE-01、RUN-04、RUN-02、RUN-16、RUN-17、RUN-18、RUN-20 |
 | 4 | 会话 KV 复用 | RUN-03、RUN-07、RUN-09、RUN-10 |
 | 5 | 工作区切换、审批规则与审批恢复 | POL-01、SVC-02、CFG-02、RUN-01、MB-02 |
 | 6 | 插件隔离模型 | PLG-03、PLG-04、PLG-05、PLG-06、PLG-07、HOST-03、HOST-04 |

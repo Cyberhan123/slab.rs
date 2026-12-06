@@ -36,7 +36,16 @@ use reasoning::{
 struct LocalStreamTerminalMetadata {
     finish_reason: Option<String>,
     usage: Option<TextGenerationUsage>,
+    /// Whether the runtime said the generation finished (`done` on a chunk).
+    /// A stream that ends without it was cut off.
+    finished: bool,
 }
+
+/// Error for a local stream that ended without the runtime saying the
+/// generation finished — a model load replaced the engine under it, or the
+/// session was dropped. The text that arrived is a truncated reply, so no
+/// finish reason is invented for it.
+const STREAM_WITHOUT_TERMINAL_EVENT: &str = "model stream ended without a terminal event";
 
 #[derive(Debug, Clone)]
 pub(crate) struct LocalChatRequestConfig {
@@ -371,6 +380,7 @@ pub(super) async fn create_chat_completion(
                                 let mut terminal = terminal_metadata
                                     .lock()
                                     .expect("local chat terminal metadata lock poisoned");
+                                terminal.finished = true;
                                 if decoded.finish_reason.is_some() {
                                     terminal.finish_reason = decoded.finish_reason;
                                 }
@@ -530,17 +540,18 @@ pub(super) async fn create_chat_completion(
             if finish_chunk_error_flag.load(Ordering::SeqCst) {
                 None
             } else {
-                let finish_reason = finish_chunk_terminal_metadata
+                let terminal = finish_chunk_terminal_metadata
                     .lock()
-                    .expect("local chat terminal metadata lock poisoned")
-                    .finish_reason
-                    .clone()
-                    .unwrap_or_else(|| {
-                        super::finish_reason_from_token_budget(
-                            finish_chunk_completion_tokens.load(Ordering::SeqCst),
-                            Some(config.max_tokens),
-                        )
-                    });
+                    .expect("local chat terminal metadata lock poisoned");
+                if !terminal.finished {
+                    return Some(super::build_error_chunk(STREAM_WITHOUT_TERMINAL_EVENT));
+                }
+                let finish_reason = terminal.finish_reason.clone().unwrap_or_else(|| {
+                    super::finish_reason_from_token_budget(
+                        finish_chunk_completion_tokens.load(Ordering::SeqCst),
+                        Some(config.max_tokens),
+                    )
+                });
                 Some(super::build_finish_chunk(
                     &completion_id_for_finish,
                     created_ts,
@@ -555,7 +566,11 @@ pub(super) async fn create_chat_completion(
         let usage_chunk_completion_tokens = Arc::clone(&completion_tokens);
         let usage_chunk_terminal_metadata = Arc::clone(&terminal_metadata);
         let usage_chunk = stream::once(async move {
-            if !config.include_usage || usage_chunk_error_flag.load(Ordering::SeqCst) {
+            let finished = usage_chunk_terminal_metadata
+                .lock()
+                .expect("local chat terminal metadata lock poisoned")
+                .finished;
+            if !config.include_usage || !finished || usage_chunk_error_flag.load(Ordering::SeqCst) {
                 None
             } else {
                 let usage = usage_chunk_terminal_metadata

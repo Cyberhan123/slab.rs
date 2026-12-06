@@ -8,7 +8,7 @@
 
 use chrono::Utc;
 use slab_agent::port::ThreadListFilter;
-use slab_agent::protocol::{Thread, Turn};
+use slab_agent::protocol::{Thread, Turn, TurnCompletedParams};
 use slab_app_core::domain::models::ModelLoadCommand;
 use slab_app_core::domain::services::ModelLoadProgress;
 use slab_cloud_provider::default_models_for_provider;
@@ -22,6 +22,7 @@ use slab_proto::harness::messages::{
     WorkspaceMigrateParams, WorkspaceMigrateResult,
 };
 use slab_proto::harness::method;
+use slab_proto::harness::notification::ErrorParams;
 use slab_proto::harness::{
     CommandInfo, CommandKind as ProtoCommandKind, CommandListParams, CommandListResult,
     CommandSource as ProtoCommandSource, ModelInfo, ModelListParams, ModelListResult,
@@ -30,7 +31,7 @@ use slab_proto::harness::{
 };
 use tokio::sync::mpsc;
 
-use super::session::HarnessSession;
+use super::session::{HarnessSession, TurnPreparationSkip};
 use super::transform::Established;
 use super::{
     build_user_message_from_input, chat_reasoning_effort_from_proto, messages_from_input,
@@ -73,15 +74,122 @@ pub(crate) async fn turn_start(
     session: HarnessSession,
     params: TurnStartParams,
 ) -> Result<TurnStartResult, String> {
-    // Server-driven model load: ensure the selected local model is downloaded
-    // and loaded into the runtime before the turn runs, streaming `model/load/*`
-    // notifications. Because these are pushed on the same notifier FIFO as the
-    // turn's fan-out (established below), the deltas are guaranteed to precede
-    // `turn/started` on the wire. Models selected implicitly (no `params.model`)
-    // skip this — the agent picks a default/cloud model itself. On load failure
-    // the turn does NOT start.
-    ensure_turn_model_loaded(&session, &params).await?;
+    // A model that still has to be downloaded or loaded must not hold this
+    // reply: clients time every harness request out long before a load ends.
+    // Answer first, prepare the model in the background (`model/load/*` as
+    // before), then start the turn — see `prepare_turn_model_then_start`.
+    if turn_model_needs_preparation(&session, &params).await? {
+        session.begin_turn_preparation(&params.thread_id).await;
+        tokio::spawn(prepare_turn_model_then_start(session.clone(), params.clone()));
+        return Ok(TurnStartResult {
+            turn: Turn {
+                id: "0".to_owned(),
+                items: vec![],
+                status: "queued".to_owned(),
+                error: None,
+            },
+            // Whether the thread is mid-run (steering) is only known once the
+            // turn starts.
+            queued: None,
+            // A fresh session's thread only gets its real id when the turn
+            // starts.
+            real_thread_id: session.existing_real(&params.thread_id),
+        });
+    }
 
+    // Server-driven model load: the selected local model is already resident
+    // here (announced through `model/load/completed`), so this returns at
+    // once. Models selected implicitly (no `params.model`) skip it — the agent
+    // picks a default/cloud model itself.
+    ensure_turn_model_loaded(&session, &params).await?;
+    start_turn(session, params).await
+}
+
+/// Whether the turn's model still has to be downloaded or loaded before the
+/// turn can run. False with no explicit model (the agent picks one itself)
+/// and in the scripted e2e stack, which never consults the runtime.
+async fn turn_model_needs_preparation(
+    session: &HarnessSession,
+    params: &TurnStartParams,
+) -> Result<bool, String> {
+    #[cfg(any(test, debug_assertions))]
+    {
+        if slab_app_core::infra::agent::adapter::e2e_mode_enabled() {
+            return Ok(false);
+        }
+    }
+
+    let Some(model_id) = params.model.as_deref().map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(false);
+    };
+    session
+        .state()
+        .services
+        .model
+        .model_needs_preparation(model_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Runs once `turn_start` has answered for a turn whose model was not ready.
+/// The model is prepared with the usual `model/load/*` notifications; a load
+/// failure ends here — no turn is created and nothing is persisted. Once the
+/// model is ready the turn starts, unless it was interrupted or the client
+/// went away in the meantime.
+async fn prepare_turn_model_then_start(session: HarnessSession, params: TurnStartParams) {
+    let harness_thread_id = params.thread_id.clone();
+    if ensure_turn_model_loaded(&session, &params).await.is_err() {
+        session.abandon_turn_preparation(&harness_thread_id).await;
+        return;
+    }
+
+    let started = session
+        .finish_turn_preparation(&harness_thread_id, || start_turn(session.clone(), params.clone()))
+        .await;
+    match started {
+        Ok(Ok(_)) => {}
+        Ok(Err(message)) => {
+            // The turn was announced to the client, so a failure this late is
+            // reported instead of returned.
+            session.notifier().notify(
+                method::ERROR,
+                &ErrorParams {
+                    thread_id: Some(harness_thread_id),
+                    turn_id: None,
+                    item_id: None,
+                    code: "turn_start_failed".to_owned(),
+                    message,
+                    data: None,
+                },
+            );
+        }
+        Err(TurnPreparationSkip::ClientGone) => {}
+        Err(TurnPreparationSkip::Interrupted) => {
+            // The turn never started, but the client was told it was queued:
+            // give it a terminal event so it does not wait on it forever.
+            session.notifier().notify(
+                method::TURN_COMPLETED,
+                &TurnCompletedParams {
+                    thread_id: harness_thread_id,
+                    turn: Turn {
+                        id: "0".to_owned(),
+                        items: vec![],
+                        status: "interrupted".to_owned(),
+                        error: None,
+                    },
+                    usage: None,
+                    reason: Some("interrupted".to_owned()),
+                },
+            );
+        }
+    }
+}
+
+/// Start the turn: everything `turn/start` does once its model is usable.
+async fn start_turn(
+    session: HarnessSession,
+    params: TurnStartParams,
+) -> Result<TurnStartResult, String> {
     // Resolve a built-in agent override (e.g. `plan`) for this turn. When set,
     // the turn runs as that agent — read-only tool denylist + agent system
     // prompt. Re-applied every turn below so the thread does not stick as a
@@ -341,12 +449,18 @@ async fn ensure_turn_model_loaded(
     }
 }
 
+/// `turn/interrupt`. A turn that answered before its model was ready has no
+/// thread to stop yet: the request is remembered for its follow-up task, which
+/// then does not start the turn.
 pub(crate) async fn turn_interrupt(
     session: HarnessSession,
-    real_id: String,
     params: TurnInterruptParams,
 ) -> Result<TurnInterruptResult, String> {
-    let _ = &params;
+    let preparing = session.request_turn_interrupt(&params.thread_id).await;
+    if preparing && session.existing_real(&params.thread_id).is_none() {
+        return Ok(TurnInterruptResult { status: Some("interrupting".to_owned()) });
+    }
+    let real_id = session.real_id_for(&params.thread_id);
     session.service().interrupt(&real_id).await.map_err(|e| e.to_string())?;
     Ok(TurnInterruptResult { status: Some("interrupting".to_owned()) })
 }

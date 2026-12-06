@@ -1423,6 +1423,41 @@ describe("ConversationController", () => {
     expect(FakeWebSocket.last!.sent.length).toBe(sentBefore)
   })
 
+  // FE-01: `thread/compact/start` answers once the LLM has summarized the
+  // thread. When the client's ten minutes run out first the compaction is
+  // still running server-side: the marker stays so the thread does not look
+  // idle, and it goes with the next successful resume of the thread.
+  it("keeps the compacting marker when thread/compact/start times out, until the thread resumes", async () => {
+    const { controller, socket } = await restoredController()
+
+    vi.useFakeTimers()
+    let compacting: Promise<void>
+    try {
+      compacting = controller.compactThread()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(() => findRequest(socket, "thread/compact/start")).not.toThrow()
+      await vi.advanceTimersByTimeAsync(10 * 60_000)
+    } finally {
+      vi.useRealTimers()
+    }
+    await compacting
+
+    const markers = controller.getState().compactionMarkers
+    expect(markers).toHaveLength(1)
+    expect(markers[0]).toMatchObject({ mode: "manual", phase: "compacting", awaitingResume: true })
+    expect(controller.getState().actionError?.kind).toBe("compact")
+    expect(controller.getState().actionError?.message).toContain("still running")
+    expect(controller.getState().isCompacting).toBe(false)
+
+    // The next resume of the same thread succeeds: the history is current.
+    void controller.reconnect()
+    await flush()
+    await answerLatestResume(socket, THREAD)
+    await flush()
+
+    expect(controller.getState().compactionMarkers).toEqual([])
+  })
+
   // ── settings-change markers ──────────────────────────────────────────────
 
   it("records a model switch as a settings marker and notifies subscribers", () => {

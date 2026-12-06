@@ -58,7 +58,7 @@ impl ModelService {
         let backend_id = resolve_unload_backend(&self.model_state, &command).await?;
         info!(backend = %backend_id, model_id = ?command.model_id, "unloading model");
 
-        self.model_state.auto_unload().ensure_idle_for_manual_unload(backend_id).await?;
+        self.model_state.auto_unload().ensure_backend_idle(backend_id).await?;
         self.model_state
             .gpu_scheduler()
             .hooks()
@@ -67,7 +67,20 @@ impl ModelService {
                 reason: slab_gpu_memory_scheduler::UnloadReason::Manual,
             })
             .await;
-        let response = self.model_state.runtime().unload_model(backend_id).await?;
+        let response = match self.model_state.runtime().unload_model(backend_id).await {
+            Ok(response) => response,
+            // The runtime's slot is already empty (a failed switch unloaded the
+            // previous model): nothing to unload, but the state update below
+            // still applies.
+            Err(error) if is_runtime_model_not_loaded(&error) => RuntimeBackendStatus {
+                backend: backend_id,
+                status: "unloaded".to_owned(),
+                context_length: None,
+                training_context_length: None,
+                chat_template: None,
+            },
+            Err(error) => return Err(error),
+        };
         self.model_state.auto_unload().notify_model_unloaded(backend_id).await;
 
         decode_model_status(response)
@@ -440,11 +453,11 @@ async fn load_model_candidate(
 
     // Full lifecycle load (shared with the replay path): before_load → load
     // under pressure control → fresh replay plan → after_load with the
-    // engine-resolved n_ctx into the ledger.
-    let response = state
-        .auto_unload()
-        .load_with_lifecycle(&load_spec, resolved_target.model_id.clone())
-        .await?;
+    // engine-resolved n_ctx into the ledger. One load at a time per backend;
+    // a failed load resets the backend to "not loaded" (both live in
+    // `load_explicit`).
+    let response =
+        state.auto_unload().load_explicit(&load_spec, resolved_target.model_id.clone()).await?;
     let status = decode_model_status(response)?;
 
     if resolved_target.persist_selected_engine_id
@@ -459,6 +472,14 @@ async fn load_model_candidate(
 fn is_retryable_engine_load_error(error: &AppCoreError) -> bool {
     matches!(error, AppCoreError::BackendNotReady(_) | AppCoreError::RuntimeMemoryPressure(_))
         || is_runtime_memory_pressure(error)
+}
+
+/// Whether a runtime error is the runtime's `ModelNotLoaded` (status
+/// `failed_precondition`, code `runtime_model_not_loaded`): the backend's slot
+/// is already empty.
+pub(crate) fn is_runtime_model_not_loaded(error: &AppCoreError) -> bool {
+    matches!(error, AppCoreError::RuntimeFailure { data, .. }
+        if data.runtime_code() == Some("runtime_model_not_loaded"))
 }
 
 fn runtime_engine_attempt_outcome(error: &AppCoreError) -> &'static str {

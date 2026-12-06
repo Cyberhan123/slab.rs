@@ -9,9 +9,9 @@ use chrono::Utc;
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use slab_config::{
-    LaunchProfile, PluginJsRuntimeTransport, PluginPythonRuntimeTransport, ProviderFamily,
-    ProviderRegistryEntry, ResolvedLaunchSpec, ResolvedRuntimeEndpoints, RuntimeTransportMode,
-    SettingsDocument,
+    ApiStyle, LaunchProfile, PluginJsRuntimeTransport, PluginPythonRuntimeTransport,
+    ProviderFamily, ProviderRegistryEntry, ResolvedLaunchSpec, ResolvedRuntimeEndpoints,
+    RuntimeTransportMode, SettingsDocument,
 };
 use slab_types::{Capability, RuntimeBackendId, RuntimeBackendLoadSpec, sqlite_url_for_path};
 use tempfile::TempDir;
@@ -88,9 +88,91 @@ pub(crate) struct RecordingRuntimeGateway {
     /// resolved context). Lets offline tests script the engine-resolved
     /// `n_ctx`/chat template the lifecycle path reports.
     scripted_load_status: Mutex<Option<RuntimeBackendStatus>>,
+    /// When set, `load_model` still records the spec but fails with the error
+    /// the function builds. Mirrors the runtime, which unloads the previous
+    /// model before loading the new one — a failed load leaves its slot empty.
+    scripted_load_error: Mutex<Option<fn() -> AppCoreError>>,
+    /// When set, `unload_model` still records the backend but fails with the
+    /// error the function builds (e.g. an empty runtime slot answering
+    /// `ModelNotLoaded`).
+    scripted_unload_error: Mutex<Option<fn() -> AppCoreError>>,
+    /// When set, `load_model` records the spec and then stays in flight until
+    /// the gate is opened — a load that is still running in the runtime.
+    load_gate: Mutex<Option<Arc<RuntimeGate>>>,
+    /// When set, `unload_model` records the backend and then stays in flight
+    /// until the gate is opened — an unload still running in the runtime.
+    unload_gate: Mutex<Option<Arc<RuntimeGate>>>,
+}
+
+/// Keeps the gateway's `load_model` / `unload_model` calls in flight until
+/// released, so tests can put a request in the middle of one and see what a
+/// second one does.
+#[derive(Debug)]
+pub(crate) struct RuntimeGate {
+    /// How many calls have reached the runtime and are waiting there.
+    arrived: tokio::sync::watch::Sender<usize>,
+    open: tokio::sync::watch::Sender<bool>,
+}
+
+impl RuntimeGate {
+    /// Resolves once `count` calls have reached the runtime. Fails after ten
+    /// seconds rather than hanging a test whose call never arrived.
+    pub(crate) async fn wait_for_calls(&self, count: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            self.arrived
+                .subscribe()
+                .wait_for(|arrived| *arrived >= count)
+                .await
+                .expect("runtime gate alive");
+        })
+        .await
+        .expect("the call reached the runtime");
+    }
+
+    /// Let every waiting call — and the ones arriving later — proceed.
+    pub(crate) fn release(&self) {
+        self.open.send_replace(true);
+    }
+
+    async fn wait_until_open(&self) {
+        self.open.subscribe().wait_for(|open| *open).await.expect("runtime gate alive");
+    }
+
+    fn record_arrival(&self) {
+        self.arrived.send_modify(|arrived| *arrived += 1);
+    }
 }
 
 impl RecordingRuntimeGateway {
+    /// Hold every subsequent `load_model` call until the returned gate is
+    /// released.
+    pub(crate) fn hold_loads(&self) -> Arc<RuntimeGate> {
+        self.hold(&self.load_gate)
+    }
+
+    /// Hold every subsequent `unload_model` call until the returned gate is
+    /// released.
+    pub(crate) fn hold_unloads(&self) -> Arc<RuntimeGate> {
+        self.hold(&self.unload_gate)
+    }
+
+    fn hold(&self, slot: &Mutex<Option<Arc<RuntimeGate>>>) -> Arc<RuntimeGate> {
+        let gate = Arc::new(RuntimeGate {
+            arrived: tokio::sync::watch::Sender::new(0),
+            open: tokio::sync::watch::Sender::new(false),
+        });
+        *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(Arc::clone(&gate));
+        gate
+    }
+
+    /// Records the call at `slot`'s gate and waits there if the gate is held.
+    async fn pass_through(&self, slot: &Mutex<Option<Arc<RuntimeGate>>>) {
+        let gate = slot.lock().unwrap_or_else(|error| error.into_inner()).clone();
+        if let Some(gate) = gate {
+            gate.record_arrival();
+            gate.wait_until_open().await;
+        }
+    }
     pub(crate) fn allow_backend(&self, backend_id: RuntimeBackendId) {
         self.available_backends
             .lock()
@@ -125,6 +207,12 @@ impl RecordingRuntimeGateway {
         self
     }
 
+    /// In-place variant of [`Self::with_scripted_stream`] for tests that get
+    /// the gateway already wrapped in an `Arc` (e.g. `TestAppCore::runtime`).
+    pub(crate) fn set_scripted_stream(&self, chunks: Vec<RuntimeTextGenerationChunk>) {
+        *self.scripted_stream.lock().unwrap_or_else(|error| error.into_inner()) = Some(chunks);
+    }
+
     /// Snapshot of every text-generation request observed via `chat` /
     /// `chat_stream` (arrival order).
     pub(crate) fn chat_requests(&self) -> Vec<RuntimeTextGenerationRequest> {
@@ -137,12 +225,50 @@ impl RecordingRuntimeGateway {
         *self.scripted_load_status.lock().unwrap_or_else(|error| error.into_inner()) = Some(status);
     }
 
+    /// Make every subsequent `load_model` call fail with the error `error`
+    /// builds (the spec is still recorded).
+    pub(crate) fn set_scripted_load_error(&self, error: fn() -> AppCoreError) {
+        *self.scripted_load_error.lock().unwrap_or_else(|error| error.into_inner()) = Some(error);
+    }
+
+    /// Make every subsequent `unload_model` call fail with the error `error`
+    /// builds (the backend is still recorded).
+    pub(crate) fn set_scripted_unload_error(&self, error: fn() -> AppCoreError) {
+        *self.scripted_unload_error.lock().unwrap_or_else(|error| error.into_inner()) = Some(error);
+    }
+
     fn record_chat_request(&self, request: RuntimeTextGenerationRequest) {
         self.chat_requests.lock().unwrap_or_else(|error| error.into_inner()).push(request);
     }
 
     fn unavailable() -> AppCoreError {
         AppCoreError::BackendNotReady("test runtime gateway is unavailable".to_owned())
+    }
+
+    /// The error the runtime answers when a backend's slot is already empty
+    /// (`ModelNotLoaded` → `failed_precondition`, code
+    /// `runtime_model_not_loaded`), in the shape the gRPC gateway hands to the
+    /// model services.
+    pub(crate) fn runtime_model_not_loaded() -> AppCoreError {
+        AppCoreError::RuntimeFailure {
+            message: "model is not loaded".to_owned(),
+            data: Box::new(crate::error::AppCoreErrorData::runtime_failure(
+                "runtime_model_not_loaded",
+                serde_json::json!({ "message": "model is not loaded" }),
+            )),
+        }
+    }
+
+    /// A load failure the runtime reports after taking the request (here: the
+    /// GGML engine rejecting the model file).
+    pub(crate) fn runtime_load_failed() -> AppCoreError {
+        AppCoreError::RuntimeFailure {
+            message: "failed to load model".to_owned(),
+            data: Box::new(crate::error::AppCoreErrorData::runtime_failure(
+                "runtime_ggml_engine",
+                serde_json::json!({ "message": "failed to load model" }),
+            )),
+        }
     }
 }
 
@@ -204,6 +330,12 @@ impl RuntimeInferenceGateway for RecordingRuntimeGateway {
         spec: &RuntimeBackendLoadSpec,
     ) -> Result<RuntimeBackendStatus, AppCoreError> {
         self.loads.lock().unwrap_or_else(|error| error.into_inner()).push(spec.clone());
+        self.pass_through(&self.load_gate).await;
+        if let Some(scripted_error) =
+            self.scripted_load_error.lock().unwrap_or_else(|error| error.into_inner()).take()
+        {
+            return Err((scripted_error)());
+        }
         if let Some(status) =
             self.scripted_load_status.lock().unwrap_or_else(|error| error.into_inner()).clone()
         {
@@ -223,6 +355,12 @@ impl RuntimeInferenceGateway for RecordingRuntimeGateway {
         backend_id: RuntimeBackendId,
     ) -> Result<RuntimeBackendStatus, AppCoreError> {
         self.unloads.lock().unwrap_or_else(|error| error.into_inner()).push(backend_id);
+        self.pass_through(&self.unload_gate).await;
+        if let Some(scripted_error) =
+            self.scripted_unload_error.lock().unwrap_or_else(|error| error.into_inner()).take()
+        {
+            return Err((scripted_error)());
+        }
         Ok(RuntimeBackendStatus {
             backend: backend_id,
             status: "unloaded".to_owned(),
@@ -297,7 +435,8 @@ impl TestAppCore {
     /// Test app whose config carries an explicit workspace root (or `None`
     /// for the workspace-less/global shape, the default).
     pub(crate) async fn new_with_workspace_root(workspace_root: Option<PathBuf>) -> Self {
-        Self::new_inner(Arc::new(slab_gpu_memory_scheduler::NoopGpuProbe), workspace_root).await
+        Self::new_inner(Arc::new(slab_gpu_memory_scheduler::NoopGpuProbe), workspace_root, None)
+            .await
     }
 
     /// Test app whose GPU scheduler probes a scripted backend instead of the
@@ -305,12 +444,25 @@ impl TestAppCore {
     pub(crate) async fn new_with_gpu_probe(
         probe: Arc<dyn slab_gpu_memory_scheduler::GpuProbe>,
     ) -> Self {
-        Self::new_inner(probe, None).await
+        Self::new_inner(probe, None, None).await
+    }
+
+    /// Test app whose test provider is a local fake cloud (see
+    /// `domain::services::llm/fake_openai.rs`), reached with an explicit wire
+    /// protocol so no capability probe is made.
+    pub(crate) async fn new_with_cloud_provider(api_base: &str, api_style: ApiStyle) -> Self {
+        Self::new_inner(
+            Arc::new(slab_gpu_memory_scheduler::NoopGpuProbe),
+            None,
+            Some((api_base, api_style)),
+        )
+        .await
     }
 
     async fn new_inner(
         probe: Arc<dyn slab_gpu_memory_scheduler::GpuProbe>,
         workspace_root: Option<PathBuf>,
+        cloud_provider: Option<(&str, ApiStyle)>,
     ) -> Self {
         let temp_dir = tempfile::tempdir().expect("test app-core temp dir");
         let root = temp_dir.path();
@@ -336,7 +488,13 @@ impl TestAppCore {
 
         let settings_path = settings_dir.join("settings.json");
         let database_url = sqlite_url_for_path(&root.join("slab.db"));
-        write_test_settings(&settings_path, &model_cache_dir, &model_config_dir, &plugins_dir);
+        write_test_settings(
+            &settings_path,
+            &model_cache_dir,
+            &model_config_dir,
+            &plugins_dir,
+            cloud_provider,
+        );
 
         let pmid = Arc::new(
             PmidService::load_from_path(settings_path.clone()).await.expect("load test settings"),
@@ -639,12 +797,13 @@ fn write_test_settings(
     model_cache_dir: &Path,
     model_config_dir: &Path,
     plugins_dir: &Path,
+    cloud_provider: Option<(&str, ApiStyle)>,
 ) {
     let mut document = SettingsDocument::default();
     document.models.cache_dir = Some(model_cache_dir.to_string_lossy().into_owned());
     document.models.config_dir = Some(model_config_dir.to_string_lossy().into_owned());
     document.plugin.install_dir = Some(plugins_dir.to_string_lossy().into_owned());
-    document.providers.registry.push(ProviderRegistryEntry {
+    let mut provider = ProviderRegistryEntry {
         id: TEST_PROVIDER_ID.to_owned(),
         family: ProviderFamily::OpenaiCompatible,
         display_name: "OpenAI Test".to_owned(),
@@ -653,7 +812,14 @@ fn write_test_settings(
         api_base: "http://127.0.0.1:9/v1".to_owned(),
         api_style: Default::default(),
         auth: Default::default(),
-    });
+    };
+    if let Some((api_base, api_style)) = cloud_provider {
+        // Still localhost: the fake cloud binds 127.0.0.1. The key is never checked.
+        provider.api_base = api_base.to_owned();
+        provider.api_style = api_style;
+        provider.auth.api_key = Some("test-key".to_owned());
+    }
+    document.providers.registry.push(provider);
 
     let raw = serde_json::to_string_pretty(&document).expect("serialize test settings");
     std::fs::write(settings_path, format!("{raw}\n")).expect("write test settings");

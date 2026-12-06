@@ -43,14 +43,30 @@ enum CompactionPhase { compacting, compacted }
 /// A session-scoped compaction divider rendered in the message stream.
 /// Survives reconnects (state lives in the controller, mirroring TS).
 class CompactionMarker {
-  const CompactionMarker({required this.id, required this.mode, required this.phase, required this.threadId});
+  const CompactionMarker({
+    required this.id,
+    required this.mode,
+    required this.phase,
+    required this.threadId,
+    this.awaitingResume = false,
+  });
   final String id;
   final CompactionMode mode;
   final CompactionPhase phase;
   final String threadId;
 
-  CompactionMarker copyWith({CompactionPhase? phase}) =>
-      CompactionMarker(id: id, mode: mode, phase: phase ?? this.phase, threadId: threadId);
+  /// `thread/compact/start` timed out, so the compaction is still running
+  /// server-side: the marker stays until the next resume of [threadId]
+  /// succeeds.
+  final bool awaitingResume;
+
+  CompactionMarker copyWith({CompactionPhase? phase, bool? awaitingResume}) => CompactionMarker(
+        id: id,
+        mode: mode,
+        phase: phase ?? this.phase,
+        threadId: threadId,
+        awaitingResume: awaitingResume ?? this.awaitingResume,
+      );
 }
 
 /// One-shot error from a stream action (compact/fork) surfaced as a toast;
@@ -363,6 +379,17 @@ class ConversationController implements Listenable {
     _history = projectItems(thread.turns.expand((turn) => turn.items), baseUrl);
     _userMessageTurnIndex = buildUserMessageTurnIndex(thread);
     _projector = null;
+    // The history read is current, so a compaction whose request timed out
+    // is settled: its marker goes.
+    final settled = state.compactionMarkers.any((m) => m.awaitingResume && m.threadId == thread.id);
+    if (settled) {
+      _emit(_state.copyWith(
+        compactionMarkers: [
+          for (final marker in state.compactionMarkers)
+            if (!(marker.awaitingResume && marker.threadId == thread.id)) marker,
+        ],
+      ));
+    }
   }
 
   /// Programmatically start a turn: ensures the socket is open, lazily binds a
@@ -420,6 +447,9 @@ class ConversationController implements Listenable {
         agentType: state.planMode ? 'plan' : null,
       );
     } catch (turnError) {
+      // No answer at all: the server may still be preparing the model for a
+      // turn it would start later — ask it not to.
+      if (turnError is TimeoutException) await interrupt();
       _emit(_state.copyWith(error: turnError.toString(), turnPhase: TurnPhase.idle));
     }
   }
@@ -525,6 +555,23 @@ class ConversationController implements Listenable {
         isCompacting: false,
       ));
     } catch (compactError) {
+      if (compactError is TimeoutException) {
+        // Only this client stopped waiting; the compaction itself runs on.
+        // Keep the marker so the thread does not look idle mid-compaction —
+        // it goes once the next resume of this thread succeeds.
+        _emit(_state.copyWith(
+          compactionMarkers: [
+            for (final marker in state.compactionMarkers)
+              if (marker.id == markerId) marker.copyWith(awaitingResume: true) else marker,
+          ],
+          isCompacting: false,
+          actionError: const ActionError(
+            kind: 'compact',
+            message: 'compaction is still running; the history catches up once it finishes',
+          ),
+        ));
+        return;
+      }
       _emit(_state.copyWith(
         compactionMarkers: [for (final marker in state.compactionMarkers) if (marker.id != markerId) marker],
         isCompacting: false,
@@ -633,6 +680,18 @@ class ConversationController implements Listenable {
         ));
         return;
       case HarnessNotification.modelLoadCompleted:
+        // A failed load means no turn was started for this send: say why and
+        // go back to idle instead of waiting for a turn that never comes.
+        if (_string(params['status']) == 'error') {
+          final detail = params['error'];
+          final message = detail is Map<String, Object?> ? _string(detail['message']) : '';
+          _emit(_state.copyWith(
+            clearModelLoad: true,
+            error: message.isEmpty ? 'model failed to load' : message,
+            turnPhase: TurnPhase.idle,
+          ));
+          return;
+        }
         _emit(_state.copyWith(clearModelLoad: true, turnPhase: TurnPhase.running));
         return;
       case HarnessNotification.contextCompacting:

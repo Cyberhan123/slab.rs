@@ -293,23 +293,31 @@ pub(crate) async fn execute_turn(
                         memory_pressure_hint: None,
                         progress: None,
                     };
-                    let compacted = match context.compact.compact(messages, &compact_ctx).await {
-                        Ok(CompactOutcome::Replaced { messages, .. }) => Some(messages),
-                        Ok(_) => {
-                            warn!(
-                                thread_id = context.thread_id,
-                                "forced compaction did not replace the message set; failing turn"
-                            );
-                            None
-                        }
-                        Err(compact_error) => {
-                            warn!(
-                                thread_id = context.thread_id,
-                                error = %compact_error,
-                                "forced compaction failed; failing turn"
-                            );
-                            None
-                        }
+                    // The summary is a model call that may never come back. An
+                    // interrupt ends the wait: the summary dies with its future
+                    // and the turn ends as interrupted, like a model call that
+                    // was cut off.
+                    let compacted = tokio::select! {
+                        biased;
+                        _ = context.cancellation.cancelled() => return Err(AgentError::Interrupted),
+                        compacted = context.compact.compact(messages, &compact_ctx) => match compacted {
+                            Ok(CompactOutcome::Replaced { messages, .. }) => Some(messages),
+                            Ok(_) => {
+                                warn!(
+                                    thread_id = context.thread_id,
+                                    "forced compaction did not replace the message set; failing turn"
+                                );
+                                None
+                            }
+                            Err(compact_error) => {
+                                warn!(
+                                    thread_id = context.thread_id,
+                                    error = %compact_error,
+                                    "forced compaction failed; failing turn"
+                                );
+                                None
+                            }
+                        },
                     };
                     let Some(compacted) = compacted else {
                         fail_turn_llm(&context, &error).await;

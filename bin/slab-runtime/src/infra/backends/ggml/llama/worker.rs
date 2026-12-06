@@ -12,6 +12,7 @@
 //! | `"model.unload"`     | `UnloadModel`    | Drop the model handle; call model.load to restore. |
 //! | `"inference"`        | `Inference`      | Unary text generation; input is UTF-8 prompt.  |
 //! | `"inference.stream"` | `InferenceStream`| Streaming text generation.                     |
+//! | `"quantize"`         | `Quantize`       | Quantize a GGUF file; does not hold the worker. |
 //!
 //! ### `model.load` input payload
 //! Uses a typed runtime-owned `GgmlLlamaLoadConfig` payload.
@@ -26,7 +27,7 @@
 
 use std::sync::Arc;
 
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 
 use super::engine::{GGMLLlamaEngine, LlamaDispatchOutput, LlamaDispatchRequest};
 use super::error::GGMLLlamaWorkerError;
@@ -34,10 +35,12 @@ use crate::domain::models::{
     GgmlLlamaLoadConfig, GgmlLlamaLoadMetadata, GgmlLlamaQuantizeInput, GgmlLlamaQuantizeOutput,
     TextGenerationOptions, TextGenerationResponse,
 };
+use slab_runtime_core::Payload;
 use slab_runtime_core::backend::{
-    CancelRx, ControlOpId, Input, Options, StreamHandle, Typed, WorkerCommand,
+    BackendReply, BackendRequest, CancelRx, ControlOpId, Input, Options, StreamHandle, Typed,
+    WorkerCommand,
 };
-use slab_runtime_core::backend::{SharedIngressRx, spawn_runtime_worker};
+use slab_runtime_core::backend::{SharedIngressRx, extract_event_input, spawn_runtime_worker};
 use slab_runtime_macros::backend_handler;
 
 // ── Configurations ────────────────────────────────────────────────────────────
@@ -88,18 +91,38 @@ impl InferenceOptions {
 
 // ── Worker ────────────────────────────────────────────────────────────────────
 
+/// The synchronous call behind a `quantize` request. It gives the text of the
+/// error reply when the quantize fails.
+type Quantize =
+    Arc<dyn Fn(GgmlLlamaQuantizeInput) -> Result<GgmlLlamaQuantizeOutput, String> + Send + Sync>;
+
 struct LlamaWorker {
     /// The engine: wraps both the library handle and inference workers.
     /// - `None` → library not loaded.
     /// - `Some(e)` where `e.inference_engine` is None → lib loaded, no model.
     /// - `Some(e)` where `e.inference_engine` is Some → lib + model loaded.
     engine: Option<Arc<GGMLLlamaEngine>>,
+    /// What a `quantize` request runs: the engine's call, or a failure while
+    /// there is no engine. Tests install one they can hold open, as they load
+    /// no llama library.
+    quantize: Quantize,
 }
 
 #[backend_handler]
 impl LlamaWorker {
     fn new(engine: Option<Arc<GGMLLlamaEngine>>) -> Self {
-        Self { engine }
+        let quantize: Quantize = match &engine {
+            Some(engine) => {
+                let engine = Arc::clone(engine);
+                Arc::new(move |input| {
+                    engine.quantize(input).map_err(|error| quantize_failed(&error))
+                })
+            }
+            None => Arc::new(|_| {
+                Err(GGMLLlamaWorkerError::internal("engine not initialized").to_string())
+            }),
+        };
+        Self { engine, quantize }
     }
 
     #[on_event(LoadModel)]
@@ -136,12 +159,21 @@ impl LlamaWorker {
         self.handle_inference_stream(prompt, options, cancel).await
     }
 
+    /// `quantize` is the one request the loop does not wait for. The engine's
+    /// call is synchronous and can run for many minutes, so it goes to a
+    /// blocking thread and the reply follows when it is done; chats and control
+    /// signals are served meanwhile.
     #[on_event(Quantize)]
-    async fn on_quantize(
-        &mut self,
-        input: Input<GgmlLlamaQuantizeInput>,
-    ) -> Result<Typed<GgmlLlamaQuantizeOutput>, GGMLLlamaWorkerError> {
-        self.handle_quantize(input.0).await
+    async fn on_quantize(&mut self, req: BackendRequest) {
+        let input = match extract_event_input::<GgmlLlamaQuantizeInput>(&req) {
+            Ok(Input(input)) => input,
+            Err(error) => {
+                let _ = req.reply_tx.send(BackendReply::error(error));
+                return;
+            }
+        };
+        let quantize = Arc::clone(&self.quantize);
+        answer_when_done(req.reply_tx, move || quantize(input));
     }
 
     fn cleanup_runtime_state(&mut self) {
@@ -260,24 +292,6 @@ impl LlamaWorker {
         Ok(Typed(TextGenerationResponse { text, finish_reason, usage, metadata }))
     }
 
-    // ── quantize ──────────────────────────────────────────────────────────────
-
-    async fn handle_quantize(
-        &mut self,
-        input: GgmlLlamaQuantizeInput,
-    ) -> Result<Typed<GgmlLlamaQuantizeOutput>, GGMLLlamaWorkerError> {
-        let engine = self
-            .engine
-            .as_ref()
-            .map(Arc::clone)
-            .ok_or_else(|| GGMLLlamaWorkerError::internal("engine not initialized"))?;
-        let output = engine
-            .quantize(input)
-            .await
-            .map_err(|error| GGMLLlamaWorkerError::internal(error.to_string()))?;
-        Ok(Typed(output))
-    }
-
     // ── inference.stream ──────────────────────────────────────────────────────
 
     async fn handle_inference_stream(
@@ -334,6 +348,34 @@ impl LlamaWorker {
     }
 }
 
+// ── quantize ──────────────────────────────────────────────────────────────────
+
+/// The error reply for a failed quantize, in the worker's own error format.
+fn quantize_failed(error: &crate::infra::backends::ggml::EngineError) -> String {
+    GGMLLlamaWorkerError::internal(error.to_string()).to_string()
+}
+
+/// Runs `quantize` on a blocking thread and answers the request with what it
+/// returns, once it is done. The caller gets control back at once, so the worker
+/// loop takes its next request meanwhile. A panic inside the quantize is answered
+/// as an error instead of taking the worker loop down with it.
+fn answer_when_done(
+    reply_tx: oneshot::Sender<BackendReply>,
+    quantize: impl FnOnce() -> Result<GgmlLlamaQuantizeOutput, String> + Send + 'static,
+) {
+    tokio::spawn(async move {
+        let reply = match tokio::task::spawn_blocking(quantize).await {
+            Ok(Ok(output)) => BackendReply::value(Payload::typed(output)),
+            Ok(Err(message)) => BackendReply::error(message),
+            Err(error) => BackendReply::error(
+                GGMLLlamaWorkerError::internal(format!("quantize did not finish: {error}"))
+                    .to_string(),
+            ),
+        };
+        let _ = reply_tx.send(reply);
+    });
+}
+
 // ── Public entry points ───────────────────────────────────────────────────────
 
 /// Spawn a llama backend worker with a pre-loaded engine handle.
@@ -351,9 +393,24 @@ pub fn spawn_backend_with_engine(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use tokio::sync::{Notify, broadcast, oneshot, watch};
+    use tokio::task::JoinHandle;
+
     use super::{InferenceOptions, LlamaWorker};
-    use crate::domain::models::TextGenerationOptions;
-    use slab_runtime_core::backend::ControlOpId;
+    use crate::domain::models::{
+        GgmlLlamaQuantizeInput, GgmlLlamaQuantizeOutput, TextGenerationOptions,
+    };
+    use slab_runtime_core::Payload;
+    use slab_runtime_core::backend::{
+        BackendOp, BackendReply, BackendRequest, ControlOpId, WorkerCommand,
+    };
+    use slab_runtime_core::backend::{shared_ingress, spawn_runtime_worker};
+
+    const WAIT: Duration = Duration::from_secs(5);
 
     // ── infer_add_assistant_prompt ────────────────────────────────────────────
 
@@ -390,5 +447,169 @@ mod tests {
         assert!(options.ignore_eos);
         assert_eq!(options.logit_bias, Some(serde_json::json!({ "42": false })));
         assert_eq!(options.thinking_budget, Some(1024));
+    }
+
+    // ── quantize on the worker loop ────────────────────────────────────────────
+
+    /// Runs `worker` on a real worker loop and gives its ingress, the control
+    /// bus that keeps the loop alive, and the loop's task.
+    fn start_worker(
+        worker: LlamaWorker,
+    ) -> (flume::Sender<BackendRequest>, broadcast::Sender<WorkerCommand>, JoinHandle<()>) {
+        let (ingress_tx, ingress_rx) = flume::bounded(8);
+        let (control_tx, control_rx) = broadcast::channel(8);
+        let loop_task = spawn_runtime_worker(shared_ingress(ingress_rx), control_rx, 0, worker);
+        (ingress_tx, control_tx, loop_task)
+    }
+
+    /// Sends `op` with `input` and `options` to the worker and returns its reply receiver.
+    fn send(
+        ingress_tx: &flume::Sender<BackendRequest>,
+        op: &str,
+        input: Payload,
+        options: Payload,
+    ) -> oneshot::Receiver<BackendReply> {
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        ingress_tx
+            .send(BackendRequest::inference(
+                BackendOp::new(op, options),
+                input,
+                cancel_rx,
+                reply_tx,
+            ))
+            .expect("the ingress is open");
+        reply_rx
+    }
+
+    /// An `inference` request the worker can decode, sent to a worker without a model.
+    fn inference_without_model(
+        ingress_tx: &flume::Sender<BackendRequest>,
+    ) -> oneshot::Receiver<BackendReply> {
+        send(
+            ingress_tx,
+            "inference",
+            Payload::from("hello"),
+            Payload::typed(TextGenerationOptions::default()),
+        )
+    }
+
+    fn quantize(ingress_tx: &flume::Sender<BackendRequest>) -> oneshot::Receiver<BackendReply> {
+        send(ingress_tx, "quantize", quantize_input(), Payload::default())
+    }
+
+    fn quantize_input() -> Payload {
+        Payload::typed(GgmlLlamaQuantizeInput {
+            input_path: "in.gguf".to_owned(),
+            output_path: "out.gguf".to_owned(),
+            ftype: 15,
+            ..Default::default()
+        })
+    }
+
+    async fn receive(reply: oneshot::Receiver<BackendReply>, what: &str) -> BackendReply {
+        tokio::time::timeout(WAIT, reply)
+            .await
+            .expect(what)
+            .expect("the reply channel must stay open")
+    }
+
+    async fn stop_loop(
+        ingress_tx: flume::Sender<BackendRequest>,
+        control_tx: broadcast::Sender<WorkerCommand>,
+        loop_task: JoinHandle<()>,
+    ) {
+        drop(control_tx);
+        drop(ingress_tx);
+        tokio::time::timeout(WAIT, loop_task)
+            .await
+            .expect("the loop must end once its channels are closed")
+            .expect("the worker loop must not panic");
+    }
+
+    // More than one thread: a worker that runs the quantize inside its own loop
+    // blocks the thread of that loop, and the test still has to be able to fail.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_quantize_in_progress_does_not_hold_the_worker() {
+        let started = Arc::new(Notify::new());
+        let (release, released) = mpsc::channel::<()>();
+        // The closure has to be `Sync`; only the quantize ever touches the receiver.
+        let released = std::sync::Mutex::new(released);
+        let taken = Arc::clone(&started);
+        let worker = LlamaWorker {
+            engine: None,
+            quantize: Arc::new(move |input: GgmlLlamaQuantizeInput| {
+                taken.notify_one();
+                // Returns once the test releases the quantize, or gives up and drops the sender.
+                let _ = released.lock().expect("the receiver is not held elsewhere").recv();
+                Ok(GgmlLlamaQuantizeOutput { layers_processed: 3, output_path: input.output_path })
+            }),
+        };
+        let (ingress_tx, control_tx, loop_task) = start_worker(worker);
+
+        let quantize_reply = quantize(&ingress_tx);
+        tokio::time::timeout(WAIT, started.notified()).await.expect("the quantize must start");
+
+        // No model sits behind this worker, so inference is refused. What matters
+        // is that it is answered while the quantize is still running.
+        let inference_reply = inference_without_model(&ingress_tx);
+        match receive(inference_reply, "the worker must keep answering while a quantize runs").await
+        {
+            BackendReply::Error(message) => {
+                assert!(message.contains("model not loaded"), "{message}");
+            }
+            other => panic!("inference without a model must be refused, got {other:?}"),
+        }
+
+        drop(release);
+        let reply =
+            receive(quantize_reply, "the quantize must be answered once its work is done").await;
+        let BackendReply::Value(payload) = reply else {
+            panic!("the quantize must return its output, got {reply:?}");
+        };
+        assert_eq!(
+            payload.to_typed::<GgmlLlamaQuantizeOutput>(),
+            Ok(GgmlLlamaQuantizeOutput { layers_processed: 3, output_path: "out.gguf".to_owned() })
+        );
+
+        stop_loop(ingress_tx, control_tx, loop_task).await;
+    }
+
+    #[tokio::test]
+    async fn a_quantize_without_an_engine_is_refused() {
+        let (ingress_tx, control_tx, loop_task) = start_worker(LlamaWorker::new(None));
+
+        let reply = receive(quantize(&ingress_tx), "the quantize must be answered").await;
+
+        let BackendReply::Error(message) = reply else {
+            panic!("a quantize without an engine must be refused, got {reply:?}");
+        };
+        assert_eq!(message, "internal error: engine not initialized");
+
+        stop_loop(ingress_tx, control_tx, loop_task).await;
+    }
+
+    #[tokio::test]
+    async fn a_quantize_that_panics_is_answered_with_an_error() {
+        let worker =
+            LlamaWorker { engine: None, quantize: Arc::new(|_| panic!("quantize exploded")) };
+        let (ingress_tx, control_tx, loop_task) = start_worker(worker);
+
+        let reply = receive(quantize(&ingress_tx), "the quantize must be answered").await;
+
+        let BackendReply::Error(message) = reply else {
+            panic!("a failed quantize must be answered with an error, got {reply:?}");
+        };
+        assert!(message.contains("quantize exploded"), "{message}");
+
+        // The worker must still be there afterwards.
+        let reply = receive(
+            inference_without_model(&ingress_tx),
+            "the worker must outlive a failed quantize",
+        )
+        .await;
+        assert!(matches!(reply, BackendReply::Error(_)), "{reply:?}");
+
+        stop_loop(ingress_tx, control_tx, loop_task).await;
     }
 }

@@ -24,15 +24,18 @@ import {
 
 import type {
   JsonRpcNotification,
+  ModelLoadCompletedParams,
   PermissionMode,
   ReasoningEffort,
   TurnStartParams,
+  TurnStartResult,
   UserInput,
 } from "@slab/api/harness"
+import { HARNESS_METHOD, HARNESS_NOTIFICATION } from "@slab/api/harness"
 
 import { getNotifier } from "../platform/notifications"
 
-import type { HarnessClient } from "./harness-client"
+import { type HarnessClient, isRequestTimeout } from "./harness-client"
 import { MAX_RESTORE_ATTEMPTS, RESTORE_BACKOFF_MS } from "./conversation-controller"
 import {
   coerceServerNotification,
@@ -41,6 +44,17 @@ import {
   isTerminalNotification,
 } from "./stream"
 import { buildTurnInput } from "./turn-input"
+
+/**
+ * Whether a `turn/start` result only queued the turn behind its model: the
+ * server answers at once when the model still has to be downloaded or loaded
+ * and starts the turn afterwards. Told apart from a steering queue (`queued:
+ * true`) by the missing `queued` flag — whether the thread is mid-run is only
+ * known once the turn starts.
+ */
+export function isAwaitingModelPreparation(result: TurnStartResult | undefined): boolean {
+  return result?.turn?.status === "queued" && result.queued !== true
+}
 
 export interface HarnessChatTransportOptions {
   /** The shared, long-lived harness client (owns the WS + bound thread). */
@@ -58,7 +72,8 @@ export interface HarnessChatTransportOptions {
    *   resolved). Advances `turnStartSeq` — the pane's failed-send re-stage
    *   decision keys off it. Carries the result's `realThreadId` when the
    *   server exposes it (rollout/trace view binding). Never fires for a
-   *   rejected `turn/start`.
+   *   rejected `turn/start` — nor before the model a queued turn was
+   *   waiting for is ready.
    * - `onLocalStreamEnd`: the stream finished (any outcome), un-sticking the
    *   suppression flag on failed sends.
    */
@@ -197,6 +212,12 @@ export class HarnessChatTransport<UI_MESSAGE extends UIMessage> implements ChatT
             state.onItemTextDivergence = this.onItemTextDivergence
           }
           let finished = false
+          // The turn is queued behind its model (`isAwaitingModelPreparation`)
+          // until `model/load/completed` says the model is ready. Only then is
+          // it accepted: a failed load must still read as a turn that never
+          // started, so the pane can put the draft back.
+          let awaitingModel = false
+          let queuedRealThreadId: string | undefined
 
           await new Promise<void>((resolve) => {
             const done = () => {
@@ -206,12 +227,40 @@ export class HarnessChatTransport<UI_MESSAGE extends UIMessage> implements ChatT
               resolve()
             }
 
+            // A rejected `turn/start` or a failed model load, surfaced
+            // visibly instead of a silent empty bubble — the part stream has
+            // no error slot.
+            const fail = (message: string) => {
+              if (finished) return
+              getNotifier().error(message)
+              writer.write({ errorText: message, type: "error" })
+              writer.write({ finishReason: "error", type: "finish" })
+              done()
+            }
+
             const unsubscribe = this.client.onNotification(
               (notification: JsonRpcNotification) => {
                 if (finished) return
                 const params = (notification.params ?? {}) as { threadId?: string; turnId?: string }
                 // Ignore notifications for a different thread on the shared socket.
                 if (params.threadId !== undefined && params.threadId !== threadId) return
+
+                // The model this turn was waiting for.
+                if (
+                  awaitingModel &&
+                  notification.method === HARNESS_NOTIFICATION.MODEL_LOAD_COMPLETED
+                ) {
+                  const load = (notification.params ?? {}) as ModelLoadCompletedParams
+                  awaitingModel = false
+                  if (load.status === "ready") {
+                    // The server starts the turn now; the result could not
+                    // carry the acknowledgement yet.
+                    this.onLocalTurnStarted?.(threadId, queuedRealThreadId)
+                  } else {
+                    fail(load.error?.message ?? "model failed to load")
+                  }
+                  return
+                }
 
                 const serverNotif = coerceServerNotification(notification)
                 if (!serverNotif) return
@@ -259,17 +308,24 @@ export class HarnessChatTransport<UI_MESSAGE extends UIMessage> implements ChatT
               // catch below and never acks — the pane then knows the turn
               // never started server-side and may re-stage the draft.
               .then((result) => {
+                if (isAwaitingModelPreparation(result)) {
+                  awaitingModel = true
+                  queuedRealThreadId = result?.realThreadId
+                  return
+                }
                 this.onLocalTurnStarted?.(threadId, result?.realThreadId)
               })
               .catch((error) => {
                 if (finished) return
                 const message = error instanceof Error ? error.message : "turn failed"
-                // Surface a failed turn (e.g. model-load failure) visibly instead
-                // of a silent empty bubble — the part stream has no error slot.
-                getNotifier().error(message)
-                writer.write({ errorText: message, type: "error" })
-                writer.write({ finishReason: "error", type: "finish" })
-                done()
+                // No answer at all: the server may still be preparing the
+                // model for a turn it will start later. Ask it not to.
+                if (isRequestTimeout(error, HARNESS_METHOD.TURN_START)) {
+                  this.client
+                    .turnInterrupt({ threadId, turnId: "0" })
+                    .catch(() => {})
+                }
+                fail(message)
               })
 
             options.abortSignal?.addEventListener(

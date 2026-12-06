@@ -95,10 +95,18 @@ impl ResourceManager {
     }
 
     /// Register a backend using runtime-owned channels and bootstrap callback.
-    pub fn register_backend<F>(&mut self, backend_id: impl Into<String>, spawn_backend: F)
+    /// The workers are only spawned once the backend map is known to be usable,
+    /// so a failure never leaves them running unregistered.
+    pub fn register_backend<F>(
+        &mut self,
+        backend_id: impl Into<String>,
+        spawn_backend: F,
+    ) -> Result<(), CoreError>
     where
         F: FnOnce(SharedIngressRx, broadcast::Sender<WorkerCommand>),
     {
+        let mut backends = self.backends.write().map_err(|_| poisoned_backend_map())?;
+
         let (ingress_tx, ingress_rx) =
             flume::bounded::<BackendRequest>(self.config.ingress_channel_capacity);
         let (control_tx, _) =
@@ -106,32 +114,17 @@ impl ResourceManager {
         let shared_ingress_rx = shared_ingress(ingress_rx);
         spawn_backend(shared_ingress_rx, control_tx.clone());
 
-        let key = backend_id.into();
-        match self.backends.write() {
-            Ok(mut backends) => {
-                backends.insert(
-                    key,
-                    BackendHandle::new(
-                        self.config.backend_capacity,
-                        Some(ingress_tx),
-                        Some(control_tx),
-                    ),
-                );
-            }
-            Err(_) => {
-                tracing::error!("backend map poisoned during registration");
-                // If the map is poisoned, the runtime is in an unrecoverable state.
-                // We panic here to surface the issue immediately rather than continuing
-                // with a broken state.
-                panic!("backend map poisoned");
-            }
-        }
+        backends.insert(
+            backend_id.into(),
+            BackendHandle::new(self.config.backend_capacity, Some(ingress_tx), Some(control_tx)),
+        );
+        Ok(())
     }
 
     fn handle(&self, backend_id: &str) -> Result<BackendHandle, CoreError> {
         self.backends
             .read()
-            .map_err(|_| CoreError::InternalPoisoned { lock_name: "backends".to_string() })?
+            .map_err(|_| poisoned_backend_map())?
             .get(backend_id)
             .cloned()
             .ok_or_else(|| CoreError::DriverNotRegistered { driver_id: backend_id.to_owned() })
@@ -139,18 +132,11 @@ impl ResourceManager {
 
     /// List registered backends in deterministic order.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn backend_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = match self.backends.read() {
-            Ok(backends) => backends.keys().cloned().collect(),
-            Err(_) => {
-                tracing::error!("backend map poisoned while listing backends");
-                // Return empty list rather than crashing - the runtime may still be
-                // able to recover if the poison is from a non-critical operation
-                return Vec::new();
-            }
-        };
+    pub fn backend_ids(&self) -> Result<Vec<String>, CoreError> {
+        let mut ids: Vec<String> =
+            self.backends.read().map_err(|_| poisoned_backend_map())?.keys().cloned().collect();
         ids.sort();
-        ids
+        Ok(ids)
     }
 
     /// Clone backend ingress sender.
@@ -175,32 +161,41 @@ impl ResourceManager {
         Ok(handle.next_seq.fetch_add(1, Ordering::Relaxed))
     }
 
+    /// Wait for one of the backend's compute slots until `deadline`.
     async fn acquire_compute_permit(
         &self,
         handle: &BackendHandle,
         backend_id: &str,
-        timeout: Duration,
+        deadline: tokio::time::Instant,
     ) -> Result<OwnedSemaphorePermit, CoreError> {
-        tokio::time::timeout(timeout, Arc::clone(&handle.semaphore).acquire_owned())
+        tokio::time::timeout_at(deadline, Arc::clone(&handle.semaphore).acquire_owned())
             .await
             .map_err(|_| CoreError::Timeout)?
             .map_err(|_| CoreError::Busy { backend_id: backend_id.to_owned() })
     }
 
-    /// Acquire inference lease: read management lock + compute quota.
+    /// Acquire inference lease: read management lock + compute quota. One
+    /// timeout covers both waits, in this order: a request that got a slot but
+    /// cannot get the read lock in time — a load or unload holds the write lock
+    /// for as long as it takes — gives the slot back with the error.
     pub async fn acquire_inference_lease(
         &self,
         backend_id: &str,
         timeout: Duration,
     ) -> Result<InferenceLease, CoreError> {
         let handle = self.handle(backend_id)?;
-        let compute_permit = self.acquire_compute_permit(&handle, backend_id, timeout).await?;
-        let mgmt_guard = Arc::clone(&handle.management_lock).read_owned().await;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let compute_permit = self.acquire_compute_permit(&handle, backend_id, deadline).await?;
+        let mgmt_guard =
+            tokio::time::timeout_at(deadline, Arc::clone(&handle.management_lock).read_owned())
+                .await
+                .map_err(|_| CoreError::Timeout)?;
 
         Ok(InferenceLease { mgmt_guard, compute_permit })
     }
 
     /// Acquire exclusive management lease for initialize/load/unload operations.
+    /// Unlike the inference lease, the wait for the lock here has no timeout.
     pub async fn acquire_management_lease(
         &self,
         backend_id: &str,
@@ -209,6 +204,13 @@ impl ResourceManager {
         let mgmt_guard = Arc::clone(&handle.management_lock).write_owned().await;
         Ok(ManagementLease { mgmt_guard })
     }
+}
+
+/// The backend map is poisoned. Every entry point reports it the same way;
+/// none of them panics or pretends nothing is registered.
+fn poisoned_backend_map() -> CoreError {
+    tracing::error!("backend map poisoned");
+    CoreError::InternalPoisoned { lock_name: "backends".to_string() }
 }
 
 impl Default for ResourceManager {
@@ -228,7 +230,7 @@ mod tests {
             backend_capacity: 1,
             ..ResourceManagerConfig::default()
         });
-        manager.register_backend("serial-backend", |_shared_rx, _control_tx| {});
+        manager.register_backend("serial-backend", |_shared_rx, _control_tx| {}).expect("register");
 
         let lease = manager
             .acquire_inference_lease("serial-backend", std::time::Duration::from_secs(1))
@@ -267,7 +269,7 @@ mod tests {
             backend_capacity: 1,
             ..ResourceManagerConfig::default()
         });
-        manager.register_backend("serial-backend", |_shared_rx, _control_tx| {});
+        manager.register_backend("serial-backend", |_shared_rx, _control_tx| {}).expect("register");
 
         let lease = manager
             .acquire_inference_lease("serial-backend", std::time::Duration::from_secs(1))
@@ -285,7 +287,9 @@ mod tests {
     #[tokio::test]
     async fn management_lease_blocks_inference_until_released() {
         let mut manager = ResourceManager::new();
-        manager.register_backend("managed-backend", |_shared_rx, _control_tx| {});
+        manager
+            .register_backend("managed-backend", |_shared_rx, _control_tx| {})
+            .expect("register");
 
         let lease = manager
             .acquire_management_lease("managed-backend")
@@ -313,7 +317,9 @@ mod tests {
     #[tokio::test]
     async fn inference_lease_blocks_management_until_released() {
         let mut manager = ResourceManager::new();
-        manager.register_backend("managed-backend", |_shared_rx, _control_tx| {});
+        manager
+            .register_backend("managed-backend", |_shared_rx, _control_tx| {})
+            .expect("register");
 
         let lease = manager
             .acquire_inference_lease("managed-backend", std::time::Duration::from_secs(1))
@@ -338,12 +344,128 @@ mod tests {
     #[test]
     fn next_seq_is_monotonic_per_backend() {
         let mut manager = ResourceManager::new();
-        manager.register_backend("backend-a", |_shared_rx, _control_tx| {});
-        manager.register_backend("backend-b", |_shared_rx, _control_tx| {});
+        manager.register_backend("backend-a", |_shared_rx, _control_tx| {}).expect("register");
+        manager.register_backend("backend-b", |_shared_rx, _control_tx| {}).expect("register");
 
         assert_eq!(manager.next_seq("backend-a").expect("seq"), 1);
         assert_eq!(manager.next_seq("backend-a").expect("seq"), 2);
         assert_eq!(manager.next_seq("backend-b").expect("seq"), 1);
         assert_eq!(manager.next_seq("backend-a").expect("seq"), 3);
+    }
+
+    /// A load holds the management lock for as long as it takes. A request that
+    /// already has the only slot must not sit on it behind that lock: the wait
+    /// for the read lock is bounded by the same timeout, and the slot is given
+    /// back when it runs out.
+    #[tokio::test]
+    async fn inference_lease_waiting_for_the_management_lock_times_out() {
+        let mut manager = ResourceManager::with_config(ResourceManagerConfig {
+            backend_capacity: 1,
+            ..ResourceManagerConfig::default()
+        });
+        manager.register_backend("serial-backend", |_shared_rx, _control_tx| {}).expect("register");
+        let management =
+            manager.acquire_management_lease("serial-backend").await.expect("management lease");
+
+        let stuck = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            manager.acquire_inference_lease("serial-backend", std::time::Duration::from_millis(50)),
+        )
+        .await
+        .expect("the wait for the read lock must be bounded");
+        assert!(matches!(stuck, Err(CoreError::Timeout)), "{stuck:?}");
+
+        drop(management);
+        manager
+            .acquire_inference_lease("serial-backend", std::time::Duration::from_millis(50))
+            .await
+            .expect("the slot was given back when the request gave up");
+    }
+
+    /// One timeout covers both waits. A request that spent part of it waiting
+    /// for a slot does not get a fresh one for the lock behind a queued load.
+    #[tokio::test]
+    async fn inference_lease_times_out_once_for_the_slot_and_the_lock() {
+        let mut manager = ResourceManager::with_config(ResourceManagerConfig {
+            backend_capacity: 2,
+            ..ResourceManagerConfig::default()
+        });
+        manager.register_backend("serial-backend", |_shared_rx, _control_tx| {}).expect("register");
+        let budget = std::time::Duration::from_millis(100);
+        let first =
+            manager.acquire_inference_lease("serial-backend", budget).await.expect("slot 1");
+        let second =
+            manager.acquire_inference_lease("serial-backend", budget).await.expect("slot 2");
+
+        // Both slots are taken, so the next request waits for one.
+        let timeout = std::time::Duration::from_millis(400);
+        let started = std::time::Instant::now();
+        let waiter_manager = manager.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_manager.acquire_inference_lease("serial-backend", timeout).await
+        });
+        tokio::task::yield_now().await;
+
+        // A load queues up behind the two leases. Tokio's lock lets a waiting
+        // writer ahead of readers that come after it.
+        let load_manager = manager.clone();
+        let load =
+            tokio::spawn(
+                async move { load_manager.acquire_management_lease("serial-backend").await },
+            );
+        tokio::task::yield_now().await;
+
+        // Halfway through the request's budget a slot opens up. The request
+        // takes it, and then waits for the read lock the load is ahead of.
+        tokio::time::sleep(timeout / 2).await;
+        drop(first);
+
+        let result = tokio::time::timeout(timeout * 3, waiter)
+            .await
+            .expect("the waiter must come back")
+            .expect("the waiter task must not panic");
+        assert!(matches!(result, Err(CoreError::Timeout)), "{result:?}");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= timeout && elapsed < timeout * 2,
+            "the second wait shares the first one's budget: {elapsed:?}"
+        );
+
+        drop(second);
+        tokio::time::timeout(budget * 10, load)
+            .await
+            .expect("the load gets the lock once the leases are gone")
+            .expect("the load task must not panic")
+            .expect("the management lease");
+    }
+
+    /// A poisoned backend map used to be three different failures: a panic on
+    /// registration, an error on lookup, and an empty list as if nothing were
+    /// registered. Every entry point now returns the same error.
+    #[test]
+    fn a_poisoned_backend_map_is_an_error_everywhere() {
+        let mut manager = ResourceManager::new();
+        manager.register_backend("backend", |_shared_rx, _control_tx| {}).expect("register");
+        let poisoner = manager.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.backends.write().expect("lock");
+            panic!("poison the backend map");
+        })
+        .join();
+
+        fn assert_poisoned<T: std::fmt::Debug>(result: Result<T, CoreError>) {
+            assert!(matches!(result, Err(CoreError::InternalPoisoned { .. })), "{result:?}");
+        }
+        assert_poisoned(manager.backend_ids());
+        assert_poisoned(manager.register_backend("later", |_shared_rx, _control_tx| {}));
+        assert_poisoned(manager.next_seq("backend"));
+        assert_poisoned(manager.ingress_tx("backend"));
+        assert_poisoned(manager.control_tx("backend"));
+
+        let runtime = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+        assert_poisoned(runtime.block_on(
+            manager.acquire_inference_lease("backend", std::time::Duration::from_millis(10)),
+        ));
+        assert_poisoned(runtime.block_on(manager.acquire_management_lease("backend")));
     }
 }

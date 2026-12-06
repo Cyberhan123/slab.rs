@@ -9,7 +9,7 @@ use crate::domain::models::{
     GgmlLlamaLoadConfig, GgmlLlamaLoadMetadata, GgmlLlamaQuantizeInput, GgmlLlamaQuantizeOutput,
     TextGenerationImagePart, TextGenerationOptions,
 };
-use crate::domain::runtime::CoreError;
+use crate::domain::runtime::{CoreError, QUANTIZE_WAIT_TIMEOUT};
 
 use super::ExecutionHub;
 use super::driver_runtime::DriverRuntime;
@@ -153,10 +153,11 @@ impl GgmlLlamaService {
         };
         let output = self
             .runtime
-            .invoke_without_options::<GgmlLlamaQuantizeInput, GgmlLlamaQuantizeOutput>(
+            .invoke_without_options_within::<GgmlLlamaQuantizeInput, GgmlLlamaQuantizeOutput>(
                 RequestRoute::Quantize,
                 input,
                 Vec::new(),
+                QUANTIZE_WAIT_TIMEOUT,
             )
             .await?;
         Ok(dto::GgmlLlamaQuantizeResult {
@@ -208,8 +209,24 @@ fn build_inference_params(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use slab_runtime_core::backend::ResourceManager;
+    use slab_runtime_core::backend::{Input, Typed, spawn_runtime_worker};
+    use slab_runtime_macros::backend_handler;
+    use tokio::sync::{Notify, watch};
+
+    use super::GgmlLlamaService;
     use super::build_inference_params;
-    use crate::application::dtos::GgmlLlamaChatRequest;
+    use crate::application::dtos as dto;
+    use crate::application::dtos::{GgmlLlamaChatRequest, GgmlLlamaLoadRequest};
+    use crate::domain::models::{
+        GgmlLlamaLoadConfig, GgmlLlamaLoadMetadata, GgmlLlamaQuantizeInput,
+        GgmlLlamaQuantizeOutput, RuntimeEnabledBackends, TextGenerationResponse,
+    };
+    use crate::domain::runtime::{CoreError, Orchestrator};
+    use crate::domain::services::ExecutionHub;
 
     #[test]
     fn build_inference_params_preserves_logit_bias_and_stop_sequences() {
@@ -229,5 +246,192 @@ mod tests {
         assert_eq!(options.stop_sequences, vec!["</think>".to_owned(), "###".to_owned()]);
         assert_eq!(options.logit_bias, Some(serde_json::json!({ "42": false, "hello": 1.5 })));
         assert_eq!(options.thinking_budget, Some(1024));
+    }
+
+    // ── how long a request is waited for ───────────────────────────────────────
+
+    /// Lets a test hold requests open inside the fake backend: the backend
+    /// reports that it has taken a request and does not return until released.
+    /// Each release lets the requests taken before it through.
+    struct Hold {
+        taken: Notify,
+        releases: watch::Sender<u64>,
+    }
+
+    impl Hold {
+        fn new() -> Self {
+            Self { taken: Notify::new(), releases: watch::channel(0).0 }
+        }
+
+        async fn taken(&self) {
+            self.taken.notified().await;
+        }
+
+        fn release(&self) {
+            self.releases.send_modify(|releases| *releases += 1);
+        }
+
+        async fn sit(&self) {
+            let taken_at = *self.releases.borrow();
+            let mut releases = self.releases.subscribe();
+            self.taken.notify_one();
+            releases
+                .wait_for(|releases| *releases > taken_at)
+                .await
+                .expect("the sender lives as long as the test");
+        }
+    }
+
+    /// A `ggml.llama` stand-in: it loads at once and holds every quantize and
+    /// unary inference until the test releases it.
+    struct FakeLlama {
+        hold: Arc<Hold>,
+    }
+
+    #[backend_handler]
+    impl FakeLlama {
+        fn new(hold: Arc<Hold>) -> Self {
+            Self { hold }
+        }
+
+        #[on_event(LoadModel)]
+        async fn load(
+            &mut self,
+            _config: Input<GgmlLlamaLoadConfig>,
+        ) -> Result<Typed<GgmlLlamaLoadMetadata>, String> {
+            Ok(Typed(GgmlLlamaLoadMetadata::default()))
+        }
+
+        #[on_event(Quantize)]
+        async fn quantize(
+            &mut self,
+            input: Input<GgmlLlamaQuantizeInput>,
+        ) -> Result<Typed<GgmlLlamaQuantizeOutput>, String> {
+            self.hold.sit().await;
+            Ok(Typed(GgmlLlamaQuantizeOutput {
+                layers_processed: 7,
+                output_path: input.0.output_path,
+            }))
+        }
+
+        #[on_event(Inference)]
+        async fn inference(
+            &mut self,
+            _prompt: String,
+        ) -> Result<Typed<TextGenerationResponse>, String> {
+            self.hold.sit().await;
+            Ok(Typed(TextGenerationResponse::default()))
+        }
+    }
+
+    /// A `GgmlLlamaService` on an orchestrator of its own, backed by [`FakeLlama`].
+    fn service_with_fake_llama() -> (GgmlLlamaService, Arc<Hold>) {
+        let hold = Arc::new(Hold::new());
+        let mut resources = ResourceManager::new();
+        resources
+            .register_backend("ggml.llama", |ingress_rx, control_tx| {
+                spawn_runtime_worker(
+                    ingress_rx,
+                    control_tx.subscribe(),
+                    0,
+                    FakeLlama::new(Arc::clone(&hold)),
+                );
+            })
+            .expect("register the fake backend");
+        let orchestrator = Orchestrator::start(resources, 8);
+        let execution =
+            ExecutionHub::new(orchestrator, RuntimeEnabledBackends::new(["ggml.llama"]));
+        let service = GgmlLlamaService::new(
+            execution,
+            GgmlLlamaLoadRequest {
+                model_path: Some("fake.gguf".into()),
+                num_workers: Some(1),
+                flash_attn: Some(false),
+                ..Default::default()
+            },
+        )
+        .expect("the load request is valid");
+        (service, hold)
+    }
+
+    fn quantize_request() -> dto::GgmlLlamaQuantizeRequest {
+        dto::GgmlLlamaQuantizeRequest {
+            input_path: "in.gguf".to_owned(),
+            output_path: "out.gguf".to_owned(),
+            ftype: 15,
+            nthread: None,
+            allow_requantize: None,
+            quantize_output_tensor: None,
+            only_copy: None,
+            pure: None,
+            keep_split: None,
+            dry_run: None,
+        }
+    }
+
+    // Paused time: the waits below are minutes long and the orchestrator polls
+    // the task status on a timer, so the clock only moves when nothing else can.
+    #[tokio::test(start_paused = true)]
+    async fn a_quantize_is_waited_for_up_to_thirty_minutes() {
+        let (service, hold) = service_with_fake_llama();
+        let quantize = tokio::spawn(async move { service.quantize(quantize_request()).await });
+        hold.taken().await;
+
+        tokio::time::advance(Duration::from_secs(29 * 60)).await;
+        hold.release();
+
+        let result = quantize
+            .await
+            .expect("the quantize call must not panic")
+            .expect("a quantize of twenty-nine minutes must succeed");
+        assert_eq!(result.layers_processed, 7);
+        assert_eq!(result.output_path, "out.gguf");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quantize_longer_than_thirty_minutes_is_given_up() {
+        let (service, hold) = service_with_fake_llama();
+        let quantize = tokio::spawn(async move { service.quantize(quantize_request()).await });
+        hold.taken().await;
+
+        tokio::time::advance(Duration::from_secs(31 * 60)).await;
+
+        let result = quantize.await.expect("the quantize call must not panic");
+        assert!(matches!(result, Err(CoreError::Timeout)), "{result:?}");
+        hold.release();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_unary_requests_keep_the_five_minute_wait() {
+        let (service, hold) = service_with_fake_llama();
+        let chat = |service: GgmlLlamaService| {
+            tokio::spawn(async move {
+                service
+                    .chat(GgmlLlamaChatRequest {
+                        prompt: Some("hello".to_owned()),
+                        ..Default::default()
+                    })
+                    .await
+            })
+        };
+
+        let answered = chat(service.clone());
+        hold.taken().await;
+        tokio::time::advance(Duration::from_secs(4 * 60)).await;
+        hold.release();
+
+        let response = answered
+            .await
+            .expect("the chat call must not panic")
+            .expect("a completion of four minutes must succeed");
+        assert_eq!(response.text.as_deref(), Some(""));
+
+        let unanswered = chat(service);
+        hold.taken().await;
+        tokio::time::advance(Duration::from_secs(6 * 60)).await;
+
+        let result = unanswered.await.expect("the chat call must not panic");
+        assert!(matches!(result, Err(CoreError::Timeout)), "{result:?}");
+        hold.release();
     }
 }

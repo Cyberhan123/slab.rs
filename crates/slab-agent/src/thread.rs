@@ -527,8 +527,15 @@ impl AgentThread {
                 &notify,
                 &lifecycle,
                 turn_index,
+                &cancellation,
             )
             .await;
+            // A compaction cut short by an interrupt ends the run here, before
+            // the model is asked for anything.
+            if cancellation.is_cancelled() {
+                interrupted = true;
+                break 'turns;
+            }
             prompt_token_estimate = Some(
                 u32::try_from(compact.as_ref().estimate_tokens(&messages)).unwrap_or(u32::MAX),
             );
@@ -1135,6 +1142,7 @@ impl AgentThread {
         notify: &Arc<dyn AgentNotifyPort>,
         lifecycle: &TurnLifecycle,
         turn_index: u32,
+        cancellation: &CancellationToken,
     ) {
         let input_tokens = compact.estimate_tokens(messages);
         let threshold_tokens = compact.threshold_tokens();
@@ -1172,7 +1180,18 @@ impl AgentThread {
                 turn_index,
             })),
         };
-        match compact.compact(messages, &ctx).await {
+        // The summary is a model call that may never come back (a provider that
+        // accepted the request and stopped answering). An interrupt ends the
+        // wait: the summary dies with its future and nothing is replaced. The
+        // caller reads the token and ends the run as interrupted.
+        let outcome = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                Ok(CompactOutcome::Skipped { reason: "interrupted".to_owned() })
+            }
+            outcome = compact.compact(messages, &ctx) => outcome,
+        };
+        match outcome {
             Ok(CompactOutcome::Replaced {
                 messages: compacted,
                 output_tokens,

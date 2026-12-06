@@ -73,19 +73,19 @@ pub fn register(
     if config.enable_llama {
         resource_manager.register_backend("candle.llama", move |shared_rx, control_tx| {
             llama::spawn_backend_with_engine(shared_rx, control_tx, None);
-        });
+        })?;
     }
 
     if config.enable_whisper {
         resource_manager.register_backend("candle.whisper", move |shared_rx, control_tx| {
             whisper::spawn_backend(shared_rx, control_tx, worker_count);
-        });
+        })?;
     }
 
     if config.enable_diffusion {
         resource_manager.register_backend("candle.diffusion", move |shared_rx, control_tx| {
             diffusion::spawn_backend(shared_rx, control_tx, worker_count);
-        });
+        })?;
     }
 
     Ok(())

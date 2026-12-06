@@ -155,7 +155,7 @@ dunce = "1.0.5"
 # Cross-process advisory file locks for vendored artifact installs (flock on
 # Unix, LockFileEx on Windows); already present as a transitive dependency.
 fd-lock = "4"
-minijinja = { version = "2", features = ["json"] }
+minijinja = { version = "2", features = ["json", "fuel"] }
 tar = "0.4.46"
 assert_cmd = "2.2.2"
 assert_matches = "1.5.0"

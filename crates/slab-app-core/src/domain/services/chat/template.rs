@@ -27,10 +27,20 @@ pub(super) fn build_prompt(
             reasoning_effort.map(|value| !matches!(value, ChatReasoningEffort::None)),
             effort_str,
             tools,
+            TEMPLATE_FUEL,
         ),
         None => Ok(render_raw_chat(messages, tools)),
     }
 }
+
+/// The most template instructions one render may run.
+///
+/// The template comes from the model file, and one that cannot finish would
+/// hold the request's thread for good. The Qwen3.5 template takes about 75
+/// instructions per plain message and about 100 per message of a tool-using
+/// history, so this leaves room for ten thousand messages; a test pins that a
+/// history of several hundred stays below a tenth of it.
+const TEMPLATE_FUEL: u64 = 1_000_000;
 
 pub(super) fn default_stop_sequences(chat_template_source: Option<&str>) -> Vec<String> {
     let Some(source) = chat_template_source.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -81,15 +91,19 @@ pub(crate) fn template_supports_thinking(chat_template_source: Option<&str>) -> 
         .is_some_and(|source| source.contains("enable_thinking"))
 }
 
+/// Renders `source` for `messages`, letting the template run at most `fuel`
+/// instructions. A template that runs out of them is reported as invalid.
 fn render_minijinja_template(
     source: &str,
     messages: &[DomainConversationMessage],
     enable_thinking: Option<bool>,
     reasoning_effort: Option<&str>,
     tools: &[slab_proto::openai::FunctionTool],
+    fuel: u64,
 ) -> Result<String, AppCoreError> {
     let mut env = Environment::new();
     env.set_undefined_behavior(UndefinedBehavior::Strict);
+    env.set_fuel(Some(fuel));
     env.set_unknown_method_callback(|_, value, method, args| {
         if value.kind() != ValueKind::String {
             return Err(Error::from(ErrorKind::UnknownMethod));
@@ -165,6 +179,11 @@ fn render_minijinja_template(
     }
 
     template.render(render_context).map_err(|error| {
+        if error.kind() == ErrorKind::OutOfFuel {
+            return AppCoreError::BadRequest(format!(
+                "configured chat_template is invalid: it ran past its {fuel}-instruction budget"
+            ));
+        }
         AppCoreError::BadRequest(format!("configured chat_template failed to render: {error}"))
     })
 }
@@ -391,6 +410,7 @@ mod tests {
         ChatReasoningEffort, ConversationMessage as DomainConversationMessage,
         ConversationMessageContent,
     };
+    use crate::error::AppCoreError;
     use serde_json::Value;
     use slab_proto::openai::FunctionTool;
 
@@ -715,5 +735,91 @@ mod tests {
         assert!(stop.contains(&"\nAssistant:".to_owned()));
         assert!(stop.contains(&"\nSystem:".to_owned()));
         assert!(stop.contains(&"\nTool:".to_owned()));
+    }
+
+    #[test]
+    fn a_template_that_never_stops_rendering_is_refused() {
+        // A template from a broken or hostile model file. A single `range` is
+        // capped by minijinja itself; nesting two is not. The render runs on a
+        // thread of its own so that, should it never return, the test fails
+        // instead of hanging.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = build_prompt(
+                &[message("user", "hello")],
+                Some(
+                    "{% for i in range(100000) %}{% for j in range(100000) %}{% endfor %}{% endfor %}",
+                ),
+                None,
+                &[],
+            );
+            let _ = done_tx.send(outcome.map(|_| ()));
+        });
+
+        let outcome = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the template must stop rendering");
+        let error = outcome.expect_err("a template that cannot finish must be refused");
+        let AppCoreError::BadRequest(message) = error else {
+            panic!("a template that cannot finish must be refused as a bad request, got {error:?}");
+        };
+        assert!(message.contains("budget"), "{message}");
+    }
+
+    #[test]
+    fn the_real_qwen_template_with_a_long_history_stays_far_below_the_budget() {
+        use slab_types::chat::{ConversationToolCall, ConversationToolFunction};
+
+        // `TEMPLATE_FUEL` is a fixed number, so this pins what it was sized
+        // for: several hundred messages on a real model's template, using tools
+        // and with tools declared, which cost more per message than plain text.
+        let text = |seed: usize| {
+            format!("Message {seed}: the quick brown fox jumps over the lazy dog. ")
+                .repeat(4)
+                .trim()
+                .to_owned()
+        };
+        let mut messages = vec![message("system", "You are Slab.")];
+        for index in 0..125 {
+            messages.push(message("user", &text(index)));
+            messages.push(DomainConversationMessage {
+                role: "assistant".to_owned(),
+                content: ConversationMessageContent::Text(String::new()),
+                name: None,
+                tool_call_id: None,
+                tool_calls: vec![ConversationToolCall {
+                    id: Some(format!("call_{index}")),
+                    r#type: "function".to_owned(),
+                    function: ConversationToolFunction {
+                        name: "echo".to_owned(),
+                        arguments: r#"{"message":"hello"}"#.to_owned(),
+                    },
+                }],
+            });
+            messages.push(DomainConversationMessage {
+                role: "tool".to_owned(),
+                content: ConversationMessageContent::Text(format!("echo: {}", text(index))),
+                name: None,
+                tool_call_id: Some(format!("call_{index}")),
+                tool_calls: Vec::new(),
+            });
+            messages.push(message("assistant", &text(index + 1000)));
+        }
+        messages.push(message("user", "and now?"));
+        let tools: Vec<FunctionTool> = (0..60).map(|_| echo_tool()).collect();
+        assert_eq!(messages.len(), 502);
+
+        let rendered = super::render_minijinja_template(
+            QWEN35_TEMPLATE,
+            &messages,
+            Some(false),
+            None,
+            &tools,
+            super::TEMPLATE_FUEL / 10,
+        )
+        .expect("a history of several hundred messages must stay far below the budget");
+
+        assert!(rendered.contains("<|im_start|>user\nand now?<|im_end|>"));
+        assert!(rendered.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
     }
 }

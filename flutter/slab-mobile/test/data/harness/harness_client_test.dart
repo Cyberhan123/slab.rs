@@ -191,6 +191,39 @@ void main() {
     await client.close();
   });
 
+  // FE-01: `thread/compact/start` only answers once the LLM has summarized
+  // the thread, so the cap every other request shares used to cut it off.
+  test('thread/compact/start waits for a cap of its own', () async {
+    // Answers the handshake and nothing else.
+    final socket = FakeSlabSocket();
+    final client = HarnessClient(
+      baseUrl: Uri.parse(baseUrl),
+      sessionId: 's1',
+      socketFactory: FakeSocketFactory([socket]).call,
+      requestTimeout: const Duration(milliseconds: 50),
+      compactStartTimeout: const Duration(milliseconds: 400),
+    );
+    await client.open();
+
+    var compactSettled = false;
+    final compact = client.threadCompactStart(threadId: 't1');
+    compact.then((_) => null, onError: (Object _) {
+      compactSettled = true;
+      return null;
+    });
+
+    await expectLater(client.sendRequest('model/list'), throwsA(isA<TimeoutException>()));
+    expect(compactSettled, isFalse, reason: 'the default cap must not cut compaction short');
+
+    await expectLater(
+      compact,
+      throwsA(
+        isA<TimeoutException>().having((e) => e.message, 'message', 'harness request timed out: thread/compact/start'),
+      ),
+    );
+    await client.close();
+  });
+
   test('a socket abandoned by a failed handshake cannot tear down its replacement', () async {
     // The first socket never answers, so the `initialize` handshake times out
     // on it while it stays open and listened to.

@@ -106,3 +106,5 @@ axum = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Tests only: a local stand-in for a cloud provider (`domain/services/llm/fake_openai.rs`).
+axum = { workspace = true }

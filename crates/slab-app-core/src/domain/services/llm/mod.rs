@@ -11,6 +11,8 @@
 //! (not yet migrated).
 
 pub(crate) mod cloud;
+#[cfg(test)]
+pub(crate) mod fake_openai;
 pub(crate) mod local;
 
 use crate::context::ModelState;

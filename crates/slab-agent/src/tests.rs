@@ -6031,6 +6031,165 @@ async fn context_overflow_recovers_via_forced_compaction_once() {
     assert_eq!(*llm.calls.lock().unwrap(), 2);
 }
 
+/// Compact port whose summary never comes back — the way a cloud provider that
+/// accepted the request and stopped answering looks from the turn loop.
+struct HangingCompactPort {
+    /// Set once the port has been asked to summarize.
+    started: Arc<AtomicBool>,
+    /// Hang only for a forced (context-overflow) compaction, and skip the
+    /// automatic one at the top of a turn — that one gets its own test.
+    only_when_forced: bool,
+}
+
+#[async_trait]
+impl CompactPort for HangingCompactPort {
+    async fn compact(
+        &self,
+        _messages: &[ConversationMessage],
+        ctx: &CompactContext<'_>,
+    ) -> Result<CompactOutcome, AgentError> {
+        if self.only_when_forced && !ctx.force {
+            return Ok(CompactOutcome::Skipped { reason: "not needed".to_owned() });
+        }
+        if let Some(progress) = ctx.progress.as_ref() {
+            progress.on_compacting().await;
+        }
+        self.started.store(true, Ordering::SeqCst);
+        std::future::pending().await
+    }
+
+    fn estimate_tokens(&self, messages: &[ConversationMessage]) -> usize {
+        messages.len().saturating_mul(10)
+    }
+
+    fn threshold_tokens(&self) -> usize {
+        usize::MAX
+    }
+
+    fn policy_name(&self) -> &'static str {
+        "test-hanging"
+    }
+}
+
+async fn wait_for_compaction(started: &AtomicBool) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !started.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the compaction never started");
+}
+
+/// The summary call of the forced (context-overflow) compaction was awaited
+/// directly, so an interrupt could not end the turn while it hung.
+#[tokio::test]
+async fn interrupt_ends_a_forced_compaction_whose_summary_never_answers() {
+    let llm = Arc::new(ContextOverflowOnceLlm { calls: Mutex::new(0) });
+    let store = Arc::new(PersistingStore::default());
+    let store_port: Arc<dyn AgentStorePort> = store.clone();
+    let notify = Arc::new(NoopNotify);
+    let router = ToolRouter::new();
+    let started = Arc::new(AtomicBool::new(false));
+
+    let approval = Arc::clone(&notify);
+    let control = AgentControl::new_with_ports(
+        llm.clone(),
+        store_port,
+        notify,
+        approval,
+        Arc::new(router),
+        AgentControlLimits { max_threads: 8, max_depth: 4 },
+        Arc::new(HangingCompactPort { started: Arc::clone(&started), only_when_forced: true }),
+        Arc::new(crate::risk::BasicToolRiskAnalyzer::default()),
+    );
+
+    let thread_id = control
+        .spawn(
+            "session-overflow-hang".into(),
+            fast_retry_config(),
+            vec![ConversationMessage {
+                role: "user".into(),
+                content: ConversationMessageContent::Text("hello".into()),
+                name: None,
+                tool_call_id: None,
+                tool_calls: vec![],
+            }],
+        )
+        .await
+        .expect("spawn");
+    wait_for_compaction(&started).await;
+    control.interrupt(&thread_id).await.expect("interrupt");
+
+    let status = run_to_terminal(&control, &store, &thread_id).await;
+    assert_eq!(status, ThreadStatus::Interrupted);
+    assert_eq!(*llm.calls.lock().unwrap(), 1, "an interrupted run must not retry the model");
+}
+
+/// The same for the auto-compaction at the top of a turn: the thread stayed
+/// "running" behind a hung summary, pressing stop did nothing, and the
+/// client's "compacting" indicator never cleared.
+#[tokio::test]
+async fn interrupt_ends_an_auto_compaction_whose_summary_never_answers() {
+    let llm = Arc::new(TransientThenOkLlm::new(0));
+    let store = Arc::new(PersistingStore::default());
+    let store_port: Arc<dyn AgentStorePort> = store.clone();
+    let notify = Arc::new(RecordingNotify::default());
+    let router = ToolRouter::new();
+    let started = Arc::new(AtomicBool::new(false));
+
+    let approval = Arc::clone(&notify) as Arc<dyn ApprovalPort>;
+    let control = AgentControl::new_with_ports(
+        llm.clone(),
+        store_port,
+        notify.clone(),
+        approval,
+        Arc::new(router),
+        AgentControlLimits { max_threads: 8, max_depth: 4 },
+        Arc::new(HangingCompactPort { started: Arc::clone(&started), only_when_forced: false }),
+        Arc::new(crate::risk::BasicToolRiskAnalyzer::default()),
+    );
+
+    let thread_id = control
+        .spawn(
+            "session-auto-compact-hang".into(),
+            fast_retry_config(),
+            vec![ConversationMessage {
+                role: "user".into(),
+                content: ConversationMessageContent::Text("hello".into()),
+                name: None,
+                tool_call_id: None,
+                tool_calls: vec![],
+            }],
+        )
+        .await
+        .expect("spawn");
+    wait_for_compaction(&started).await;
+    control.interrupt(&thread_id).await.expect("interrupt");
+
+    let status = run_to_terminal(&control, &store, &thread_id).await;
+    assert_eq!(status, ThreadStatus::Interrupted);
+    assert_eq!(*llm.calls.lock().unwrap(), 0, "no model call happens behind a hung summary");
+
+    let compacted: Vec<crate::protocol::ContextCompactedParams> = notify
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            EventMsg::ContextCompacted(params) => Some(params.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        compacted
+            .iter()
+            .any(|params| params.thread_id == thread_id
+                && params.status.as_deref() == Some("skipped")),
+        "the interrupted compaction must clear its indicator: {compacted:?}"
+    );
+}
+
 // ── S3: queued steering ─────────────────────────────────────────────────────
 
 /// Requests a slow echo tool call on the first turn, a final answer after;

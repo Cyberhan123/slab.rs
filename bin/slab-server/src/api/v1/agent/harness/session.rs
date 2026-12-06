@@ -13,6 +13,7 @@
 //! isolation boundary.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -23,7 +24,7 @@ use slab_app_core::domain::services::HarnessService;
 use slab_jsonrpc::notifier::Notifier;
 use slab_proto::harness::method;
 use slab_proto::harness::notification::ErrorParams;
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex as AsyncMutex, broadcast};
 use tokio::task::JoinHandle;
 
 /// harness-visible thread id → real slab thread id, set once the first turn
@@ -31,6 +32,24 @@ use tokio::task::JoinHandle;
 #[derive(Default)]
 struct ThreadBinding {
     real_id: Option<String>,
+}
+
+/// A `turn/start` that answered before its model was ready (see
+/// `body::turn_start`): the turn itself starts once the model is prepared.
+#[derive(Debug, Default)]
+struct TurnPreparation {
+    /// `turn/interrupt` arrived while the model was being prepared. The turn
+    /// must not start.
+    interrupt_requested: bool,
+}
+
+/// Why a prepared turn was not started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnPreparationSkip {
+    /// `turn/interrupt` arrived while the model was being prepared.
+    Interrupted,
+    /// The client's socket is gone; there is nobody left to run the turn for.
+    ClientGone,
 }
 
 /// Connection-level harness state. Cheap to clone (`Arc` inside).
@@ -49,6 +68,10 @@ struct SessionInner {
     /// same connection (e.g. after `/compact` or rollback) doesn't spawn a second
     /// subscriber that would double-deliver every event. See `spawn_event_fanout`.
     fanout_tasks: StdMutex<HashMap<String, JoinHandle<()>>>,
+    /// Turns that answered before their model was ready, keyed by harness
+    /// thread id. Async-guarded: starting the prepared turn runs under the
+    /// lock (see `finish_turn_preparation`).
+    turn_preparations: AsyncMutex<HashMap<String, TurnPreparation>>,
     initialized: AtomicBool,
     next_thread_id: AtomicU64,
 }
@@ -68,6 +91,7 @@ impl HarnessSession {
                 notifier,
                 bindings: StdMutex::new(HashMap::new()),
                 fanout_tasks: StdMutex::new(HashMap::new()),
+                turn_preparations: AsyncMutex::new(HashMap::new()),
                 initialized: AtomicBool::new(false),
                 next_thread_id: AtomicU64::new(1),
             }),
@@ -140,6 +164,61 @@ impl HarnessSession {
     /// real thread exists).
     pub(crate) fn bind_empty(&self, harness_id: &str) {
         self.bindings().insert(harness_id.to_owned(), ThreadBinding::default());
+    }
+
+    /// Record that the `turn/start` on `harness_thread_id` answered before
+    /// its model was ready. A stale record from an earlier turn on the same
+    /// thread (one whose follow-up never got here) is replaced.
+    pub(crate) async fn begin_turn_preparation(&self, harness_thread_id: &str) {
+        self.inner
+            .turn_preparations
+            .lock()
+            .await
+            .insert(harness_thread_id.to_owned(), TurnPreparation::default());
+    }
+
+    /// Remember an interrupt for a turn that is still waiting for its model —
+    /// there is nothing for `service.interrupt` to stop yet. Returns whether
+    /// such a turn existed.
+    pub(crate) async fn request_turn_interrupt(&self, harness_thread_id: &str) -> bool {
+        let mut preparations = self.inner.turn_preparations.lock().await;
+        let Some(preparation) = preparations.get_mut(harness_thread_id) else {
+            return false;
+        };
+        preparation.interrupt_requested = true;
+        true
+    }
+
+    /// Drop the preparation record without starting the turn: the model could
+    /// not be prepared.
+    pub(crate) async fn abandon_turn_preparation(&self, harness_thread_id: &str) {
+        self.inner.turn_preparations.lock().await.remove(harness_thread_id);
+    }
+
+    /// Start the turn whose model was prepared, unless it was interrupted or
+    /// the client left in the meantime. The lock is held until `start` has
+    /// registered the turn, so an interrupt arriving meanwhile waits for it
+    /// and then finds a running turn to stop — it cannot land between the
+    /// check and the registration.
+    pub(crate) async fn finish_turn_preparation<F, Fut, R>(
+        &self,
+        harness_thread_id: &str,
+        start: F,
+    ) -> Result<R, TurnPreparationSkip>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = R>,
+    {
+        if self.inner.notifier.is_closed() {
+            self.abandon_turn_preparation(harness_thread_id).await;
+            return Err(TurnPreparationSkip::ClientGone);
+        }
+        let mut preparations = self.inner.turn_preparations.lock().await;
+        let preparation = preparations.remove(harness_thread_id);
+        if preparation.is_some_and(|preparation| preparation.interrupt_requested) {
+            return Err(TurnPreparationSkip::Interrupted);
+        }
+        Ok(start().await)
     }
 
     pub(crate) fn mint_thread_id(&self) -> String {
@@ -350,6 +429,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::api::test_support::TestServer;
 
     /// A repeated no-arg `thread/resume` must resolve to the SAME harness id
     /// this connection already bound (clients misread a fresh id as a thread
@@ -501,5 +581,119 @@ mod tests {
 
         // Unblock so the parked task can finish before the runtime shuts down.
         let _ = block_tx.send(()).await;
+    }
+
+    /// A harness session whose outbound notifications arrive on the returned
+    /// channel. The server keeps the database alive.
+    async fn session() -> (HarnessSession, mpsc::UnboundedReceiver<JSONRPCMessage>, TestServer) {
+        let server = TestServer::new().await;
+        let (outbound, notifications) = mpsc::unbounded_channel();
+        let session = HarnessSession::new(
+            "turn-preparation-tests".to_owned(),
+            server.state.clone(),
+            server.state.services.harness.clone(),
+            Notifier::new(outbound),
+        );
+        (session, notifications, server)
+    }
+
+    /// FE-01: the interrupt arrives while the model is still being prepared.
+    /// There is no turn to stop yet, so it is remembered — and the turn never
+    /// starts.
+    #[tokio::test]
+    async fn an_interrupt_during_preparation_skips_the_turn() {
+        let (session, _notifications, _server) = session().await;
+        session.begin_turn_preparation("hthread-1").await;
+        assert!(session.request_turn_interrupt("hthread-1").await);
+
+        let started = session.finish_turn_preparation("hthread-1", || async { "started" }).await;
+
+        assert_eq!(started, Err(TurnPreparationSkip::Interrupted));
+        // Nothing is left to remember once the preparation is over.
+        assert!(!session.request_turn_interrupt("hthread-1").await);
+    }
+
+    #[tokio::test]
+    async fn a_prepared_turn_starts_unless_it_was_interrupted() {
+        let (session, _notifications, _server) = session().await;
+        session.begin_turn_preparation("hthread-1").await;
+
+        let started = session.finish_turn_preparation("hthread-1", || async { "started" }).await;
+
+        assert_eq!(started, Ok("started"));
+    }
+
+    /// A later turn on the same thread does not inherit the interrupt aimed
+    /// at the one before it.
+    #[tokio::test]
+    async fn a_new_preparation_does_not_inherit_an_earlier_interrupt() {
+        let (session, _notifications, _server) = session().await;
+        session.begin_turn_preparation("hthread-1").await;
+        assert!(session.request_turn_interrupt("hthread-1").await);
+        session.begin_turn_preparation("hthread-1").await;
+
+        let started = session.finish_turn_preparation("hthread-1", || async { "started" }).await;
+
+        assert_eq!(started, Ok("started"));
+    }
+
+    /// The lock is held while the turn is being registered: an interrupt
+    /// arriving meanwhile waits for it and then finds nothing left to
+    /// remember — at which point the registered turn is what the caller's
+    /// `service.interrupt` stops.
+    #[tokio::test]
+    async fn an_interrupt_during_turn_registration_waits_for_it() {
+        let (session, _notifications, _server) = session().await;
+        session.begin_turn_preparation("hthread-1").await;
+        let (registered, wait_for_registration) = tokio::sync::oneshot::channel::<()>();
+        let starting = tokio::spawn({
+            let session = session.clone();
+            async move {
+                session
+                    .finish_turn_preparation("hthread-1", || async {
+                        let _ = wait_for_registration.await;
+                        "started"
+                    })
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+
+        let interrupting = tokio::spawn({
+            let session = session.clone();
+            async move { session.request_turn_interrupt("hthread-1").await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !interrupting.is_finished(),
+            "the interrupt waits while the turn is being registered"
+        );
+
+        let _ = registered.send(());
+        assert_eq!(starting.await.expect("starting task joins").unwrap(), "started");
+        assert!(!interrupting.await.expect("interrupting task joins"));
+    }
+
+    /// Nobody is left to run the turn for when the client's socket is gone.
+    #[tokio::test]
+    async fn a_prepared_turn_is_not_started_for_a_closed_socket() {
+        let (session, notifications, _server) = session().await;
+        drop(notifications);
+        session.begin_turn_preparation("hthread-1").await;
+
+        let started = session.finish_turn_preparation("hthread-1", || async { "started" }).await;
+
+        assert_eq!(started, Err(TurnPreparationSkip::ClientGone));
+    }
+
+    /// A preparation whose model could not be made ready leaves no record
+    /// behind for a later interrupt to hit.
+    #[tokio::test]
+    async fn an_abandoned_preparation_is_forgotten() {
+        let (session, _notifications, _server) = session().await;
+        session.begin_turn_preparation("hthread-1").await;
+        session.abandon_turn_preparation("hthread-1").await;
+
+        assert!(!session.request_turn_interrupt("hthread-1").await);
     }
 }

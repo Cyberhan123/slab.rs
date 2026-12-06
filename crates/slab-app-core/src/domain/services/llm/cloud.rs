@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use futures::StreamExt;
+use futures::{StreamExt, stream};
 use genai::adapter::AdapterKind;
 use genai::chat::{
     ChatMessage as GenaiChatMessage, ChatOptions as GenaiChatOptions,
@@ -29,6 +29,7 @@ use genai::chat::{
 use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use genai::{
     Client as GenaiClient, ModelIden as GenaiModelIden, ServiceTarget as GenaiServiceTarget,
+    WebConfig,
 };
 use serde_json::{Value, json};
 use tracing::{debug, error, info, warn};
@@ -83,14 +84,29 @@ const RESPONSES_PROBE_FAILURE_BACKOFF: Duration = Duration::from_secs(5 * 60);
 /// Bound for a single probe: an unresponsive endpoint must not stall the chat request.
 const RESPONSES_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Process-wide probe results: provider_id -> (supports, recorded_at), plus a probe lock
-/// serializing first-time probes (they are idempotent minimal POSTs, so one global lock is
-/// the cheap dedup; TTL hits never take it).
+/// Process-wide probe results, plus a probe lock serializing first-time probes
+/// (they are idempotent minimal POSTs, so one global lock is the cheap dedup;
+/// TTL hits never take it).
 static RESPONSES_PROBE_STATE: OnceLock<ResponsesProbeState> = OnceLock::new();
 
 struct ResponsesProbeState {
-    cache: Mutex<HashMap<String, (bool, std::time::Instant)>>,
+    cache: Mutex<HashMap<ResponsesProbeKey, (bool, std::time::Instant)>>,
     probe_lock: tokio::sync::Mutex<()>,
+}
+
+/// What a probe result was taken on. The provider alone is not enough: the
+/// answer at one address says nothing about the next one the provider is
+/// moved to, and nothing clears the cache when the address is edited.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ResponsesProbeKey {
+    provider_id: String,
+    api_base: String,
+}
+
+impl ResponsesProbeKey {
+    fn of(provider_id: &str, api_base: &str) -> Self {
+        Self { provider_id: provider_id.to_owned(), api_base: api_base.to_owned() }
+    }
 }
 
 fn responses_probe_state() -> &'static ResponsesProbeState {
@@ -98,6 +114,14 @@ fn responses_probe_state() -> &'static ResponsesProbeState {
         cache: Mutex::new(HashMap::new()),
         probe_lock: tokio::sync::Mutex::new(()),
     })
+}
+
+fn with_responses_probe_cache<T>(
+    read: impl FnOnce(&mut HashMap<ResponsesProbeKey, (bool, std::time::Instant)>) -> T,
+) -> T {
+    let state = responses_probe_state();
+    let mut cache = state.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    read(&mut cache)
 }
 
 /// Whether a cached probe result is still usable. Successful probes are trusted far longer
@@ -108,18 +132,41 @@ fn responses_probe_fresh(supports: bool, age: Duration) -> bool {
     age < ttl
 }
 
-fn responses_probe_cache_get(provider_id: &str) -> Option<bool> {
-    let state = responses_probe_state();
-    let cache = state.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.get(provider_id).and_then(|&(supports, recorded_at)| {
-        responses_probe_fresh(supports, recorded_at.elapsed()).then_some(supports)
+fn responses_probe_cache_get(key: &ResponsesProbeKey) -> Option<bool> {
+    with_responses_probe_cache(|cache| {
+        cache.get(key).and_then(|&(supports, recorded_at)| {
+            responses_probe_fresh(supports, recorded_at.elapsed()).then_some(supports)
+        })
     })
 }
 
-fn responses_probe_cache_put(provider_id: &str, supports: bool) {
-    let state = responses_probe_state();
-    let mut cache = state.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.insert(provider_id.to_owned(), (supports, std::time::Instant::now()));
+fn responses_probe_cache_put(key: ResponsesProbeKey, supports: bool) {
+    with_responses_probe_cache(|cache| {
+        cache.insert(key, (supports, std::time::Instant::now()));
+    });
+}
+
+/// A `/responses` request the endpoint answered with 404 or 405 contradicts the
+/// probe result it was routed by — the provider's address changed without the
+/// cache hearing of it. The entry is dropped, so the next request probes again
+/// instead of failing against the missing route for an hour.
+fn forget_refuted_responses_probe(target: &ResolvedCloudModel, error: &genai::Error) {
+    if target.adapter_kind != AdapterKind::OpenAIResp {
+        return;
+    }
+    let route_is_missing = matches!(genai_error_status(error), Some(404 | 405));
+    if !route_is_missing {
+        return;
+    }
+    let key = ResponsesProbeKey::of(&target.provider_id, &target.api_base);
+    with_responses_probe_cache(|cache| {
+        cache.remove(&key);
+    });
+    warn!(
+        provider_id = %target.provider_id,
+        api_base = %target.api_base,
+        "endpoint has no /responses route; forgetting the probe result so the next request probes again"
+    );
 }
 
 /// Map a routing resolution plus probe outcome to the concrete chat adapter.
@@ -151,13 +198,14 @@ async fn resolve_chat_adapter_kind(
     if let slab_cloud_provider::AdapterKindResolution::Kind(kind) = resolution {
         return kind;
     }
-    if let Some(supports) = responses_probe_cache_get(&provider.id) {
+    let key = ResponsesProbeKey::of(&provider.id, &provider.api_base);
+    if let Some(supports) = responses_probe_cache_get(&key) {
         return adapter_kind_from_probe_result(resolution, supports);
     }
     // Serialize first-time probes (double-checked after acquiring): concurrent first
     // requests for the same provider share one probe instead of firing N.
     let _guard = responses_probe_state().probe_lock.lock().await;
-    if let Some(supports) = responses_probe_cache_get(&provider.id) {
+    if let Some(supports) = responses_probe_cache_get(&key) {
         return adapter_kind_from_probe_result(resolution, supports);
     }
     let supports = tokio::time::timeout(
@@ -170,7 +218,7 @@ async fn resolve_chat_adapter_kind(
     )
     .await
     .unwrap_or(false);
-    responses_probe_cache_put(&provider.id, supports);
+    responses_probe_cache_put(key, supports);
     if supports {
         info!(
             provider_id = %provider.id,
@@ -318,6 +366,9 @@ pub(crate) struct CloudChatRequestConfig {
 }
 
 /// Cloud streaming delta (content, reasoning, or the terminal completion).
+///
+/// A stream that ends without the provider's terminal event yields no
+/// `Completed`: it ends with an error instead, because the reply was cut off.
 #[derive(Debug)]
 pub(crate) enum CloudDelta {
     Content(String),
@@ -347,12 +398,60 @@ struct CloudHttpTraceContext {
 
 // ============ genai invocation ============
 
+// Cloud request timeouts. No layer had one before, so a provider that accepted
+// a request and then stopped answering held the await for good. Reasoning
+// models think before they emit anything, hence the long first-chunk budget.
+/// Connecting to the provider.
+const CLOUD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Streaming: until the first chunk of the reply arrives.
+const CLOUD_FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(300);
+/// Streaming: the gap allowed between two chunks.
+const CLOUD_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Non-streaming: the whole request.
+const CLOUD_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+
+const STREAM_TIMEOUTS: StreamTimeouts = StreamTimeouts {
+    connect: CLOUD_CONNECT_TIMEOUT,
+    first_chunk: CLOUD_FIRST_CHUNK_TIMEOUT,
+    idle: CLOUD_CHUNK_IDLE_TIMEOUT,
+};
+const REQUEST_TIMEOUTS: RequestTimeouts =
+    RequestTimeouts { connect: CLOUD_CONNECT_TIMEOUT, total: CLOUD_REQUEST_TIMEOUT };
+
+/// Timeouts of a streaming cloud request. The stream as a whole is not capped,
+/// only its connect, its first chunk and the gaps between chunks are.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StreamTimeouts {
+    pub(crate) connect: Duration,
+    pub(crate) first_chunk: Duration,
+    pub(crate) idle: Duration,
+}
+
+/// Timeouts of a non-streaming cloud request.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RequestTimeouts {
+    pub(crate) connect: Duration,
+    /// The whole request, from connecting to the last byte.
+    pub(crate) total: Duration,
+}
+
 /// Non-streaming cloud chat completion; returns a neutral [`TextGenerationResponse`].
 pub(crate) async fn cloud_chat_completion(
     target: &ResolvedCloudModel,
     messages: &[DomainConversationMessage],
     config: CloudChatRequestConfig,
     trace_http: bool,
+) -> Result<TextGenerationResponse, AppCoreError> {
+    cloud_chat_completion_with_timeouts(target, messages, config, trace_http, REQUEST_TIMEOUTS)
+        .await
+}
+
+async fn cloud_chat_completion_with_timeouts(
+    target: &ResolvedCloudModel,
+    messages: &[DomainConversationMessage],
+    config: CloudChatRequestConfig,
+    trace_http: bool,
+    timeouts: RequestTimeouts,
 ) -> Result<TextGenerationResponse, AppCoreError> {
     debug!(
         provider_id = %target.provider_id,
@@ -371,7 +470,11 @@ pub(crate) async fn cloud_chat_completion(
         log_cloud_http_request(target, trace, false);
     }
 
-    let client = build_genai_client_for_target(target)?;
+    // The whole request is capped, connecting included.
+    let client = build_genai_client_for_target(
+        target,
+        genai_web_config(timeouts.connect, Some(timeouts.total)),
+    )?;
     let request = build_genai_chat_request(messages, &config.tools);
     let options = build_genai_chat_options(&config, trace_http);
 
@@ -380,6 +483,7 @@ pub(crate) async fn cloud_chat_completion(
             if let Some(trace) = trace.as_ref() {
                 log_cloud_http_response_error(target, trace, &error);
             }
+            forget_refuted_responses_probe(target, &error);
             map_genai_error("chat", error)
         })?;
 
@@ -430,6 +534,16 @@ pub(crate) async fn cloud_chat_stream(
     config: CloudChatRequestConfig,
     trace_http: bool,
 ) -> Result<CloudTokenStream, AppCoreError> {
+    cloud_chat_stream_with_timeouts(target, messages, config, trace_http, STREAM_TIMEOUTS).await
+}
+
+async fn cloud_chat_stream_with_timeouts(
+    target: &ResolvedCloudModel,
+    messages: &[DomainConversationMessage],
+    config: CloudChatRequestConfig,
+    trace_http: bool,
+    timeouts: StreamTimeouts,
+) -> Result<CloudTokenStream, AppCoreError> {
     info!(
         provider_id = %target.provider_id,
         provider_name = %target.provider_name,
@@ -447,7 +561,10 @@ pub(crate) async fn cloud_chat_stream(
         log_cloud_http_request(target, trace, true);
     }
 
-    let client = build_genai_client_for_target(target)?;
+    // A stream is not capped as a whole; only the connect is the HTTP client's
+    // here. The first chunk and the gaps between chunks are enforced on the
+    // events (`cloud_deltas`).
+    let client = build_genai_client_for_target(target, genai_web_config(timeouts.connect, None))?;
     let request = build_genai_chat_request(messages, &config.tools);
     let options = build_genai_chat_options(&config, false);
     let response = client
@@ -457,47 +574,212 @@ pub(crate) async fn cloud_chat_stream(
             if let Some(trace) = trace.as_ref() {
                 log_cloud_http_response_error(target, trace, &error);
             }
+            forget_refuted_responses_probe(target, &error);
             map_genai_error("chat_stream", error)
         })?;
 
-    let trace_target = target.clone();
-    let stream = response.stream.filter_map(move |item| {
-        let mapped = match item {
-            Ok(GenaiChatStreamEvent::Chunk(chunk)) => {
-                let token = chunk.content;
-                if token.is_empty() { None } else { Some(Ok(CloudDelta::Content(token))) }
-            }
-            Ok(GenaiChatStreamEvent::ReasoningChunk(chunk)) => {
-                let token = chunk.content;
-                if token.is_empty() { None } else { Some(Ok(CloudDelta::Reasoning(token))) }
-            }
-            Ok(GenaiChatStreamEvent::End(end)) => {
-                let stop_reason =
-                    end.captured_stop_reason.as_ref().map(|reason| reason.raw().to_owned());
-                // Read before `captured_into_tool_calls` consumes `end`.
-                let usage = end.captured_usage.as_ref().and_then(genai_usage_to_text_usage);
-                let captured = end.captured_into_tool_calls().unwrap_or_default();
-                let tool_calls =
-                    captured.iter().map(genai_tool_call_to_conversation).collect::<Vec<_>>();
-                Some(Ok(CloudDelta::Completed { tool_calls, stop_reason, usage }))
-            }
-            Ok(GenaiChatStreamEvent::ToolCallChunk(_))
-            | Ok(GenaiChatStreamEvent::ThoughtSignatureChunk(_))
-            | Ok(GenaiChatStreamEvent::Start) => None,
-            Err(error) => {
-                if let Some(trace) = trace.as_ref() {
-                    log_cloud_http_response_error(&trace_target, trace, &error);
-                }
-                Some(Err(map_genai_error("chat_stream", error)))
-            }
-        };
-        futures::future::ready(mapped)
-    });
-
-    Ok(Box::pin(stream))
+    Ok(Box::pin(cloud_deltas(
+        Box::pin(response.stream),
+        CloudStreamRules {
+            // genai ends a stream whose response body closed early exactly like a
+            // finished one. The Chat Completions and Anthropic streamers emit their
+            // end event only for the provider's terminal event, so a stream without
+            // it was cut off; the Responses streamer adds an end event without a
+            // stop reason instead.
+            synthesized_end_means_cut_off: matches!(target.adapter_kind, AdapterKind::OpenAIResp),
+            trace,
+            target: target.clone(),
+            timeouts,
+        },
+    )))
 }
 
-fn build_genai_client_for_target(target: &ResolvedCloudModel) -> Result<GenaiClient, AppCoreError> {
+type GenaiEventStream = std::pin::Pin<
+    Box<dyn futures::Stream<Item = Result<GenaiChatStreamEvent, genai::Error>> + Send>,
+>;
+
+/// What one cloud stream has to obey beyond what genai enforces.
+struct CloudStreamRules {
+    /// Whether an end event without a stop reason is genai's substitute for a
+    /// terminal event that never came (true for the Responses adapter only).
+    synthesized_end_means_cut_off: bool,
+    trace: Option<CloudHttpTraceContext>,
+    target: ResolvedCloudModel,
+    timeouts: StreamTimeouts,
+}
+
+/// genai's events as [`CloudDelta`]s, ended the way a reply must end:
+///
+/// - on time: the first chunk within `timeouts.first_chunk`, every later one
+///   within `timeouts.idle` of the previous — a provider that stops answering
+///   fails the request instead of holding it;
+/// - at the first error — genai keeps reading a provider's stream after it
+///   reported an error, so whatever follows is never looked at;
+/// - with an error when the provider's body ends without its terminal event:
+///   the text that arrived may be half an answer, and a tool call in flight is
+///   lost, since native calls only finalize in the terminal event.
+fn cloud_deltas(
+    events: GenaiEventStream,
+    rules: CloudStreamRules,
+) -> impl futures::Stream<Item = Result<CloudDelta, AppCoreError>> {
+    stream::unfold(
+        CloudStreamState {
+            events,
+            rules,
+            first_chunk_by: None,
+            saw_chunk: false,
+            saw_terminal_event: false,
+            done: false,
+        },
+        |mut state| async move {
+            loop {
+                if state.done {
+                    return None;
+                }
+                // The clock for the first chunk starts with the first poll, not
+                // when the stream was built.
+                let first_chunk_by = *state.first_chunk_by.get_or_insert_with(|| {
+                    tokio::time::Instant::now() + state.rules.timeouts.first_chunk
+                });
+                let waiting_for_first_chunk = !state.saw_chunk;
+                let limit = if waiting_for_first_chunk {
+                    first_chunk_by
+                } else {
+                    tokio::time::Instant::now() + state.rules.timeouts.idle
+                };
+                let event = match tokio::time::timeout_at(limit, state.events.next()).await {
+                    Ok(event) => event,
+                    Err(_) => {
+                        state.done = true;
+                        let limit = if waiting_for_first_chunk {
+                            state.rules.timeouts.first_chunk
+                        } else {
+                            state.rules.timeouts.idle
+                        };
+                        let message = if waiting_for_first_chunk {
+                            format!(
+                                "cloud chat_stream timeout: the first chunk did not arrive within \
+                                 {} seconds",
+                                limit.as_secs()
+                            )
+                        } else {
+                            format!(
+                                "cloud chat_stream timeout: no chunk arrived for {} seconds",
+                                limit.as_secs()
+                            )
+                        };
+                        return Some((Err(cloud_timeout(&message)), state));
+                    }
+                };
+                match event {
+                    Some(Ok(GenaiChatStreamEvent::Chunk(chunk))) => {
+                        state.saw_chunk = true;
+                        if !chunk.content.is_empty() {
+                            return Some((Ok(CloudDelta::Content(chunk.content)), state));
+                        }
+                    }
+                    Some(Ok(GenaiChatStreamEvent::ReasoningChunk(chunk))) => {
+                        state.saw_chunk = true;
+                        if !chunk.content.is_empty() {
+                            return Some((Ok(CloudDelta::Reasoning(chunk.content)), state));
+                        }
+                    }
+                    Some(Ok(GenaiChatStreamEvent::End(end))) => {
+                        state.saw_chunk = true;
+                        state.saw_terminal_event = true;
+                        let stop_reason =
+                            end.captured_stop_reason.as_ref().map(|reason| reason.raw().to_owned());
+                        if stop_reason.is_none() && state.rules.synthesized_end_means_cut_off {
+                            return Some((Err(cut_off_stream(RESPONSES_STREAM_INCOMPLETE)), state));
+                        }
+                        // Read before `captured_into_tool_calls` consumes `end`.
+                        let usage = end.captured_usage.as_ref().and_then(genai_usage_to_text_usage);
+                        let captured = end.captured_into_tool_calls().unwrap_or_default();
+                        let tool_calls = captured
+                            .iter()
+                            .map(genai_tool_call_to_conversation)
+                            .collect::<Vec<_>>();
+                        let completed = CloudDelta::Completed { tool_calls, stop_reason, usage };
+                        return Some((Ok(completed), state));
+                    }
+                    // A tool-call or thought-signature fragment is provider
+                    // activity, not a delta; `Start` goes out before any network
+                    // I/O and carries nothing.
+                    Some(Ok(
+                        GenaiChatStreamEvent::ToolCallChunk(_)
+                        | GenaiChatStreamEvent::ThoughtSignatureChunk(_),
+                    )) => state.saw_chunk = true,
+                    Some(Ok(GenaiChatStreamEvent::Start)) => {}
+                    Some(Err(error)) => {
+                        state.done = true;
+                        if let Some(trace) = state.rules.trace.as_ref() {
+                            log_cloud_http_response_error(&state.rules.target, trace, &error);
+                        }
+                        forget_refuted_responses_probe(&state.rules.target, &error);
+                        return Some((Err(map_genai_error("chat_stream", error)), state));
+                    }
+                    None => {
+                        state.done = true;
+                        let error = (!state.saw_terminal_event)
+                            .then(|| cut_off_stream(STREAM_WITHOUT_TERMINAL_EVENT));
+                        return error.map(|error| (Err(error), state));
+                    }
+                }
+            }
+        },
+    )
+}
+
+struct CloudStreamState {
+    events: GenaiEventStream,
+    rules: CloudStreamRules,
+    first_chunk_by: Option<tokio::time::Instant>,
+    /// Any provider chunk arrived, so the first-chunk limit no longer applies.
+    saw_chunk: bool,
+    saw_terminal_event: bool,
+    /// An error ended the stream; the next poll yields nothing without waiting.
+    done: bool,
+}
+
+// Wording matters: `classify_llm_error` must not read either as transient — a
+// cut-off reply fails the turn and is not retried on its own.
+/// The body of a cloud stream ended without the provider's terminal event.
+const STREAM_WITHOUT_TERMINAL_EVENT: &str =
+    "cloud chat_stream failed: the model stream ended before a terminal event";
+/// The Responses adapter closed a stream that ended without `response.completed`.
+const RESPONSES_STREAM_INCOMPLETE: &str =
+    "cloud chat_stream failed: the response ended before it was completed";
+
+fn cut_off_stream(message: &'static str) -> AppCoreError {
+    warn!(message, "cloud model stream was cut off");
+    AppCoreError::BackendNotReady(message.to_owned())
+}
+
+/// Wording matters the other way round here: `classify_llm_error` reads
+/// "timeout" as transient, so a stream that times out before anything reached
+/// the client is retried like any other transient failure.
+fn cloud_timeout(message: &str) -> AppCoreError {
+    warn!(message, "cloud model stream timed out");
+    AppCoreError::BackendNotReady(message.to_owned())
+}
+
+/// genai's `WebConfig` for one request: the connect limit, and for a
+/// non-streaming request the cap on the whole of it. A stream's limits are
+/// enforced on its events instead (`cloud_deltas`): the HTTP client's
+/// `read_timeout` is a single value that also covers the wait for the response
+/// head, so it cannot tell the first chunk from the gap between two.
+fn genai_web_config(connect: Duration, total: Option<Duration>) -> WebConfig {
+    let config = WebConfig::default().with_connect_timeout(connect);
+    match total {
+        Some(total) => config.with_timeout(total),
+        None => config,
+    }
+}
+
+fn build_genai_client_for_target(
+    target: &ResolvedCloudModel,
+    web_config: WebConfig,
+) -> Result<GenaiClient, AppCoreError> {
     let endpoint = ensure_genai_endpoint_base(&target.api_base)?;
     let api_key = target.api_key.clone();
     let remote_model = target.remote_model.clone();
@@ -513,7 +795,10 @@ fn build_genai_client_for_target(target: &ResolvedCloudModel) -> Result<GenaiCli
         },
     );
 
-    Ok(GenaiClient::builder().with_service_target_resolver(resolver).build())
+    Ok(GenaiClient::builder()
+        .with_service_target_resolver(resolver)
+        .with_web_config(web_config)
+        .build())
 }
 
 fn build_genai_chat_request(
@@ -717,6 +1002,14 @@ fn map_genai_error(action: &str, err: genai::Error) -> AppCoreError {
     log_genai_error(action, &err);
 
     let detail = err.to_string();
+    // The HTTP client gave up on time. reqwest's own wording ("error sending
+    // request for url …") does not say so, and `classify_llm_error` has to see
+    // "timeout" to treat the failure as transient.
+    if genai_error_is_timeout(&err) {
+        return AppCoreError::BackendNotReady(format!(
+            "cloud {action} timeout: the provider did not answer in time ({detail})"
+        ));
+    }
     let lower = detail.to_ascii_lowercase();
     if lower.contains("400")
         || lower.contains("bad request")
@@ -726,6 +1019,40 @@ fn map_genai_error(action: &str, err: genai::Error) -> AppCoreError {
         return AppCoreError::BadRequest(format!("cloud {action} failed: {detail}"));
     }
     AppCoreError::BackendNotReady(format!("cloud {action} failed: {detail}"))
+}
+
+/// Whether genai failed because the HTTP client ran out of time — the connect
+/// limit, or the cap on a non-streaming request.
+fn genai_error_is_timeout(error: &genai::Error) -> bool {
+    let reqwest_error = match error {
+        genai::Error::WebModelCall { webc_error, .. }
+        | genai::Error::WebAdapterCall { webc_error, .. } => match webc_error {
+            genai::webc::Error::Reqwest(error) => Some(error),
+            _ => None,
+        },
+        genai::Error::WebStream { error, .. } => error.downcast_ref::<reqwest::Error>(),
+        _ => None,
+    };
+    reqwest_error.is_some_and(reqwest::Error::is_timeout)
+}
+
+/// The HTTP status the provider refused a request with. genai reports it
+/// directly for a non-streaming request, and inside the boxed error of a
+/// stream that was refused before its first byte.
+fn genai_error_status(error: &genai::Error) -> Option<u16> {
+    match error {
+        genai::Error::HttpError { status, .. } => Some(status.as_u16()),
+        genai::Error::WebModelCall { webc_error, .. }
+        | genai::Error::WebAdapterCall { webc_error, .. } => match webc_error {
+            genai::webc::Error::ResponseFailedStatus { status, .. } => Some(status.as_u16()),
+            _ => None,
+        },
+        genai::Error::WebStream { error, .. } => match error.downcast_ref::<genai::Error>() {
+            Some(genai::Error::HttpError { status, .. }) => Some(status.as_u16()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn ensure_genai_endpoint_base(api_base: &str) -> Result<String, AppCoreError> {
@@ -1698,5 +2025,546 @@ mod test {
         );
         tool.description = Some(Some("Search the web".to_owned()));
         tool
+    }
+
+    /// The cloud path against a local fake provider: streams that end early,
+    /// requests that are never answered, and the `/responses` capability probe.
+    mod fake_provider {
+        use super::{
+            CloudChatRequestConfig, ResolvedCloudModel, make_function_tool, make_message,
+            make_target,
+        };
+        use crate::domain::models::{
+            ChatCompletionCommand, ChatCompletionOutput, ChatStreamOptions, CloudChatParams,
+            CommonChatParams, LocalChatParams,
+        };
+        use crate::domain::services::ChatService;
+        use crate::domain::services::llm::cloud::{
+            CloudDelta, CloudProviderConfig, RequestTimeouts, StreamTimeouts,
+            cloud_chat_completion_with_timeouts, cloud_chat_stream_with_timeouts,
+            resolve_chat_adapter_kind,
+        };
+        use crate::domain::services::llm::fake_openai::{FakeCloud, Reply, spawn_fake_cloud};
+        use crate::error::AppCoreError;
+        use crate::test_support::{TEST_PROVIDER_ID, TestAppCore, cloud_chat_model_command};
+        use futures::StreamExt;
+        use genai::adapter::AdapterKind;
+        use serde_json::{Value, json};
+        use slab_config::{ApiStyle, ProviderFamily};
+        use slab_types::{ConversationMessage, ConversationMessageContent};
+        use std::time::Duration;
+
+        type Events = Vec<Result<CloudDelta, AppCoreError>>;
+
+        /// Timeouts short enough for a test; everything runs on localhost.
+        const STREAM_TIMEOUTS: StreamTimeouts = StreamTimeouts {
+            connect: Duration::from_secs(5),
+            first_chunk: Duration::from_millis(300),
+            idle: Duration::from_millis(200),
+        };
+        const REQUEST_TIMEOUTS: RequestTimeouts =
+            RequestTimeouts { connect: Duration::from_secs(5), total: Duration::from_millis(400) };
+        /// A test fails when a stream is still pending here instead of hanging.
+        const NEVER: Duration = Duration::from_secs(5);
+
+        /// One Chat Completions chunk. `finish_reason` is the provider's stop
+        /// reason on the last chunk of the choice and `None` before it.
+        fn chat_chunk(delta: Value, finish_reason: Option<&str>) -> String {
+            json!({
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-4.1-mini",
+                "choices": [{ "index": 0, "delta": delta, "finish_reason": finish_reason }],
+            })
+            .to_string()
+        }
+
+        fn tool_call() -> Value {
+            json!({
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_1",
+                    "function": { "name": "web_search", "arguments": "{\"q\":\"slab\"}" },
+                }],
+            })
+        }
+
+        /// A complete reply: two text chunks, the finish chunk, `[DONE]`.
+        fn complete_text_frames() -> Vec<String> {
+            vec![
+                chat_chunk(json!({ "content": "Hel" }), None),
+                chat_chunk(json!({ "content": "lo" }), None),
+                chat_chunk(json!({}), Some("stop")),
+                "[DONE]".to_owned(),
+            ]
+        }
+
+        fn responses_delta(text: &str) -> String {
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": text,
+            })
+            .to_string()
+        }
+
+        async fn stream_from_fake(
+            fake: &FakeCloud,
+            adapter_kind: AdapterKind,
+            with_tools: bool,
+        ) -> Events {
+            let target = ResolvedCloudModel {
+                adapter_kind,
+                api_base: fake.api_base.clone(),
+                ..make_target()
+            };
+            let config = CloudChatRequestConfig {
+                max_tokens: None,
+                temperature: 0.7,
+                top_p: None,
+                structured_output: None,
+                reasoning_effort: None,
+                verbosity: None,
+                tools: if with_tools { vec![make_function_tool()] } else { Vec::new() },
+                stream: true,
+                include_usage: true,
+            };
+            let stream = cloud_chat_stream_with_timeouts(
+                &target,
+                &[make_message("user", "hello")],
+                config,
+                false,
+                STREAM_TIMEOUTS,
+            )
+            .await
+            .expect("the stream opens");
+            let mut events = Events::new();
+            let mut stream = stream;
+            while let Some(event) =
+                tokio::time::timeout(NEVER, stream.next()).await.expect("the stream stalled")
+            {
+                events.push(event);
+            }
+            events
+        }
+
+        fn text_of(events: &Events) -> String {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    Ok(CloudDelta::Content(text)) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn ends_with_a_cut_off_error(events: &Events, expected: &str) {
+            assert!(
+                !events.iter().any(|event| matches!(event, Ok(CloudDelta::Completed { .. }))),
+                "a cut-off reply must not pass for a finished one: {events:?}"
+            );
+            match events.last() {
+                Some(Err(AppCoreError::BackendNotReady(message))) => {
+                    assert!(message.contains(expected), "unexpected error: {message}");
+                }
+                other => panic!("the stream must end with an error, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_stream_that_ends_before_done_is_an_error_not_a_finished_reply() {
+            let fake = spawn_fake_cloud(
+                Reply::Sse(vec![
+                    chat_chunk(json!({ "content": "Hel" }), None),
+                    chat_chunk(json!({ "content": "lo" }), None),
+                ]),
+                Reply::Status(404, "no responses route"),
+            )
+            .await;
+
+            let events = stream_from_fake(&fake, AdapterKind::OpenAI, false).await;
+
+            assert_eq!(text_of(&events), "Hello", "the text that did arrive is kept");
+            ends_with_a_cut_off_error(&events, "ended before a terminal event");
+        }
+
+        #[tokio::test]
+        async fn a_complete_stream_ends_with_the_stop_reason() {
+            let fake = spawn_fake_cloud(
+                Reply::Sse(complete_text_frames()),
+                Reply::Status(404, "no responses route"),
+            )
+            .await;
+
+            let events = stream_from_fake(&fake, AdapterKind::OpenAI, false).await;
+
+            assert_eq!(text_of(&events), "Hello");
+            match events.last() {
+                Some(Ok(CloudDelta::Completed { stop_reason, tool_calls, usage })) => {
+                    assert_eq!(stop_reason.as_deref(), Some("stop"));
+                    assert!(tool_calls.is_empty());
+                    assert!(usage.is_none(), "the fake reports no usage");
+                }
+                other => panic!("the stream must end with the completion, got {other:?}"),
+            }
+        }
+
+        /// The native tool calls only finalize in the terminal event: a stream that
+        /// ends before it used to turn a tool call into a finished plain reply.
+        #[tokio::test]
+        async fn a_tool_call_cut_off_before_done_is_not_dropped_silently() {
+            let fake = spawn_fake_cloud(
+                Reply::Sse(vec![
+                    chat_chunk(json!({ "content": "Let me look." }), None),
+                    chat_chunk(tool_call(), None),
+                ]),
+                Reply::Status(404, "no responses route"),
+            )
+            .await;
+
+            let events = stream_from_fake(&fake, AdapterKind::OpenAI, true).await;
+
+            assert_eq!(text_of(&events), "Let me look.");
+            ends_with_a_cut_off_error(&events, "ended before a terminal event");
+        }
+
+        /// The Responses adapter closes a body that ended early with an end event
+        /// that carries no stop reason; a real one always names the outcome.
+        #[tokio::test]
+        async fn a_responses_stream_that_never_completes_is_an_error() {
+            let fake = spawn_fake_cloud(
+                Reply::Status(404, "no chat completions route"),
+                Reply::Sse(vec![responses_delta("Hel"), responses_delta("lo")]),
+            )
+            .await;
+
+            let events = stream_from_fake(&fake, AdapterKind::OpenAIResp, false).await;
+
+            assert_eq!(text_of(&events), "Hello");
+            ends_with_a_cut_off_error(&events, "ended before it was completed");
+        }
+
+        #[tokio::test]
+        async fn a_completed_responses_stream_ends_normally() {
+            let completed = json!({
+                "type": "response.completed",
+                "response": { "id": "resp_1", "status": "completed", "model": "gpt-4.1-mini", "output": [] },
+            })
+            .to_string();
+            let fake = spawn_fake_cloud(
+                Reply::Status(404, "no chat completions route"),
+                Reply::Sse(vec![responses_delta("Hel"), responses_delta("lo"), completed]),
+            )
+            .await;
+
+            let events = stream_from_fake(&fake, AdapterKind::OpenAIResp, false).await;
+
+            assert_eq!(text_of(&events), "Hello");
+            match events.last() {
+                Some(Ok(CloudDelta::Completed { stop_reason, tool_calls, .. })) => {
+                    assert_eq!(stop_reason.as_deref(), Some("completed"));
+                    assert!(tool_calls.is_empty());
+                }
+                other => panic!("the stream must end with the completion, got {other:?}"),
+            }
+        }
+
+        /// A provider that reports an error mid-stream may still close with
+        /// `[DONE]`. genai keeps reading past the error; the first one ends the
+        /// stream for slab, so nothing after it reaches a consumer.
+        #[tokio::test]
+        async fn a_stream_ends_at_its_first_error() {
+            let in_stream_error =
+                json!({ "error": { "message": "upstream failed", "type": "server_error", "code": null } })
+                    .to_string();
+            let fake = spawn_fake_cloud(
+                Reply::Sse(vec![
+                    chat_chunk(json!({ "content": "Hel" }), None),
+                    in_stream_error,
+                    chat_chunk(json!({ "content": "lo" }), None),
+                    "[DONE]".to_owned(),
+                ]),
+                Reply::Status(404, "no responses route"),
+            )
+            .await;
+
+            let events = stream_from_fake(&fake, AdapterKind::OpenAI, false).await;
+
+            match events.as_slice() {
+                [Ok(CloudDelta::Content(text)), Err(_)] if text == "Hel" => {}
+                other => panic!("the stream must end at the error, got {other:?}"),
+            }
+        }
+
+        // ── timeouts ──
+
+        /// A provider that accepted the request and stopped answering used to
+        /// hold the stream for good: no layer put a limit on it.
+        #[tokio::test]
+        async fn a_request_that_is_never_answered_fails_at_the_first_chunk_timeout() {
+            let fake =
+                spawn_fake_cloud(Reply::NoAnswer, Reply::Status(404, "no responses route")).await;
+
+            let events = stream_from_fake(&fake, AdapterKind::OpenAI, false).await;
+
+            match events.as_slice() {
+                [Err(AppCoreError::BackendNotReady(message))]
+                    if message.contains("timeout") && message.contains("first chunk") => {}
+                other => panic!("expected the first-chunk timeout, got {other:?}"),
+            }
+        }
+
+        /// A stream that goes silent after it started is cut at the idle limit.
+        /// The wording keeps `classify_llm_error` seeing a timeout.
+        #[tokio::test]
+        async fn a_stream_that_goes_silent_fails_at_the_idle_timeout() {
+            let fake = spawn_fake_cloud(
+                Reply::Stall(vec![chat_chunk(json!({ "content": "Hel" }), None)]),
+                Reply::Status(404, "no responses route"),
+            )
+            .await;
+
+            let events = stream_from_fake(&fake, AdapterKind::OpenAI, false).await;
+
+            match events.as_slice() {
+                [Ok(CloudDelta::Content(text)), Err(AppCoreError::BackendNotReady(message))]
+                    if text == "Hel"
+                        && message.contains("timeout")
+                        && message.contains("no chunk arrived") => {}
+                other => panic!("expected the idle timeout, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_non_streaming_request_that_is_never_answered_fails_at_the_request_timeout() {
+            let fake =
+                spawn_fake_cloud(Reply::NoAnswer, Reply::Status(404, "no responses route")).await;
+            let target = ResolvedCloudModel {
+                adapter_kind: AdapterKind::OpenAI,
+                api_base: fake.api_base.clone(),
+                ..make_target()
+            };
+            let config = CloudChatRequestConfig {
+                max_tokens: None,
+                temperature: 0.7,
+                top_p: None,
+                structured_output: None,
+                reasoning_effort: None,
+                verbosity: None,
+                tools: Vec::new(),
+                stream: false,
+                include_usage: false,
+            };
+
+            let result = tokio::time::timeout(
+                NEVER,
+                cloud_chat_completion_with_timeouts(
+                    &target,
+                    &[make_message("user", "hello")],
+                    config,
+                    false,
+                    REQUEST_TIMEOUTS,
+                ),
+            )
+            .await
+            .expect("the request never came back");
+
+            // The cap comes from the HTTP client; its wording does not say it
+            // was a timeout, so the mapping has to.
+            match result {
+                Err(AppCoreError::BackendNotReady(message)) if message.contains("timeout") => {}
+                other => panic!("expected the request timeout, got {other:?}"),
+            }
+        }
+
+        /// Through the chat route: the reply a client receives for a cut-off
+        /// stream ends with an error chunk and carries no finish chunk.
+        #[tokio::test]
+        async fn a_cut_off_cloud_reply_ends_the_chat_stream_with_an_error() {
+            let fake = spawn_fake_cloud(
+                Reply::Sse(vec![
+                    chat_chunk(json!({ "content": "Hel" }), None),
+                    chat_chunk(json!({ "content": "lo" }), None),
+                ]),
+                Reply::Status(404, "no responses route"),
+            )
+            .await;
+            let app =
+                TestAppCore::new_with_cloud_provider(&fake.api_base, ApiStyle::ChatCompletions)
+                    .await;
+            app.model
+                .create_model(cloud_chat_model_command("cloud-cut-off", TEST_PROVIDER_ID))
+                .await
+                .expect("create the cloud model");
+
+            let output = ChatService::new(app.model_state.clone())
+                .create_chat_completion(streaming_command("cloud-cut-off"))
+                .await
+                .expect("the stream opens");
+            let ChatCompletionOutput::Stream(mut stream) = output else {
+                panic!("expected a stream");
+            };
+            let mut chunks = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                chunks.push(chunk);
+            }
+
+            let wire = chunks.join("\n");
+            assert!(wire.contains("Hel") && wire.contains("lo"), "{wire}");
+            assert!(wire.contains("ended before a terminal event"), "{wire}");
+            assert!(!wire.contains(r#""finish_reason":"stop""#), "{wire}");
+        }
+
+        fn streaming_command(model: &str) -> ChatCompletionCommand {
+            ChatCompletionCommand {
+                id: None,
+                model: model.to_owned(),
+                messages: vec![ConversationMessage {
+                    role: "user".to_owned(),
+                    content: ConversationMessageContent::Text("hello".to_owned()),
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                }],
+                tools: Vec::new(),
+                agent_trace: None,
+                continue_generation: false,
+                common: CommonChatParams {
+                    max_tokens: None,
+                    temperature: None,
+                    top_p: None,
+                    top_k: None,
+                    min_p: None,
+                    presence_penalty: None,
+                    repetition_penalty: None,
+                    n: 1,
+                    stream: true,
+                    stop: vec![],
+                    stream_options: ChatStreamOptions::default(),
+                },
+                local: LocalChatParams::default(),
+                cloud: CloudChatParams::default(),
+            }
+        }
+
+        // ── the `/responses` capability probe ──
+
+        const NO_ROUTE: Reply = Reply::Status(404, "no responses route");
+
+        /// The probe counts every status but 404/405 as "the route exists".
+        fn route_exists() -> Reply {
+            Reply::Status(400, "unknown model")
+        }
+
+        /// A provider on `auto`, whose address decides whether it is probed.
+        fn probed_provider(id: &str, api_base: &str) -> CloudProviderConfig {
+            CloudProviderConfig {
+                id: id.to_owned(),
+                family: ProviderFamily::OpenaiCompatible,
+                name: "Fake cloud".to_owned(),
+                api_base: api_base.to_owned(),
+                api_style: ApiStyle::Auto,
+                api_key: Some("test-key".to_owned()),
+                api_key_env: None,
+            }
+        }
+
+        /// The probe result is remembered per provider AND address: one taken
+        /// at the old address says nothing about the new one.
+        #[tokio::test]
+        async fn a_changed_api_base_is_probed_again() {
+            let old = spawn_fake_cloud(NO_ROUTE, route_exists()).await;
+            let new = spawn_fake_cloud(route_exists(), NO_ROUTE).await;
+            let at_old = probed_provider("probe-cache-address", &old.api_base);
+            let at_new = probed_provider("probe-cache-address", &new.api_base);
+
+            assert_eq!(
+                resolve_chat_adapter_kind(&at_old, "gpt-4.1-mini").await,
+                AdapterKind::OpenAIResp
+            );
+            assert_eq!(
+                resolve_chat_adapter_kind(&at_new, "gpt-4.1-mini").await,
+                AdapterKind::OpenAI,
+                "a changed address must be probed, not taken from the old one's result"
+            );
+        }
+
+        /// A real `/responses` request answered with 404 means the remembered
+        /// probe result is stale; it is dropped so the next request probes again
+        /// instead of failing against the missing route for an hour. Covered for
+        /// both ways of asking: a non-streaming request fails when it is made, a
+        /// stream when it is first polled.
+        #[tokio::test]
+        async fn a_responses_request_answered_404_drops_the_probe_result() {
+            let fake = spawn_fake_cloud(route_exists(), route_exists()).await;
+            let messages = [make_message("user", "hello")];
+
+            for (id, stream) in
+                [("probe-cache-invalidate", false), ("probe-cache-invalidate-stream", true)]
+            {
+                let provider = probed_provider(id, &fake.api_base);
+                fake.answer_responses_with(route_exists());
+                assert_eq!(
+                    resolve_chat_adapter_kind(&provider, "gpt-4.1-mini").await,
+                    AdapterKind::OpenAIResp
+                );
+
+                // The address behind the provider loses the route.
+                fake.answer_responses_with(NO_ROUTE);
+                let target = ResolvedCloudModel {
+                    provider_id: id.to_owned(),
+                    adapter_kind: AdapterKind::OpenAIResp,
+                    api_base: fake.api_base.clone(),
+                    ..make_target()
+                };
+                let config = CloudChatRequestConfig {
+                    max_tokens: None,
+                    temperature: 0.7,
+                    top_p: None,
+                    structured_output: None,
+                    reasoning_effort: None,
+                    verbosity: None,
+                    tools: Vec::new(),
+                    stream,
+                    include_usage: false,
+                };
+                let failed = if stream {
+                    let mut stream = cloud_chat_stream_with_timeouts(
+                        &target,
+                        &messages,
+                        config,
+                        false,
+                        STREAM_TIMEOUTS,
+                    )
+                    .await
+                    .expect("the stream opens");
+                    matches!(
+                        tokio::time::timeout(NEVER, stream.next())
+                            .await
+                            .expect("the stream stalled"),
+                        Some(Err(_))
+                    )
+                } else {
+                    cloud_chat_completion_with_timeouts(
+                        &target,
+                        &messages,
+                        config,
+                        false,
+                        REQUEST_TIMEOUTS,
+                    )
+                    .await
+                    .is_err()
+                };
+                assert!(failed, "the route is gone");
+
+                assert_eq!(
+                    resolve_chat_adapter_kind(&provider, "gpt-4.1-mini").await,
+                    AdapterKind::OpenAI,
+                    "a probe result the endpoint contradicted must not be trusted"
+                );
+            }
+        }
     }
 }

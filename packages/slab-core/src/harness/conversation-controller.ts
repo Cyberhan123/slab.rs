@@ -26,7 +26,7 @@
 
 import type { UIMessage } from "ai"
 
-import { HARNESS_NOTIFICATION } from "@slab/api/harness"
+import { HARNESS_METHOD, HARNESS_NOTIFICATION } from "@slab/api/harness"
 import type {
   AgentMessageDeltaParams,
   AgentThreadStatus,
@@ -57,7 +57,7 @@ import type {
   UserInput,
 } from "@slab/api/harness"
 
-import { HarnessClient } from "./harness-client"
+import { HarnessClient, isRequestTimeout } from "./harness-client"
 import { turnItemsToMessages } from "./turn-items"
 import { buildTurnInput } from "./turn-input"
 
@@ -189,6 +189,12 @@ export interface CompactionMarker {
   mode: CompactionMode
   phase: CompactionPhase
   threadId: string
+  /**
+   * `thread/compact/start` timed out — it only answers once the LLM has
+   * summarized the thread, so the compaction runs on server-side. The marker
+   * stays until the next resume of this thread succeeds.
+   */
+  awaitingResume?: boolean
 }
 
 /**
@@ -823,6 +829,7 @@ export class ConversationController {
         const messages = turnItemsToMessages(thread.turns.flatMap((turn) => turn.items))
         this.client.currentThreadId = thread.id
         this.client.lastTurnIndex = computeLastTurnIndex(thread)
+        this.dropSettledCompactionMarkers(thread.id)
         // The binding's real id travels with the resume result; keep the
         // projection aligned so the rollout viewer targets the right rollout.
         this.restoredRealThreadId = realThreadId ?? null
@@ -1344,21 +1351,47 @@ export class ConversationController {
       this.compactionMarkers = this.compactionMarkers.map((m) =>
         m.id === markerId ? { ...m, phase: "compacted" } : m,
       )
+      this.dropSettledCompactionMarkers(tid)
       this.restoreVersion += 1
       this.commit()
     } catch (compactError) {
-      // Drop the marker — no compaction happened. Surface as an action error
-      // (separate from restore errors) so the user sees why nothing changed.
-      this.compactionMarkers = this.compactionMarkers.filter((m) => m.id !== markerId)
-      this.actionError = {
-        kind: "compact",
-        message: compactError instanceof Error ? compactError.message : "compact failed",
+      if (isRequestTimeout(compactError, HARNESS_METHOD.THREAD_COMPACT_START)) {
+        // Only this client stopped waiting; the compaction itself runs on.
+        // Keep the marker so the thread does not look idle mid-compaction —
+        // it goes once the next resume of this thread succeeds.
+        this.compactionMarkers = this.compactionMarkers.map((m) =>
+          m.id === markerId ? { ...m, awaitingResume: true } : m,
+        )
+        this.actionError = {
+          kind: "compact",
+          message: "compaction is still running; the history catches up once it finishes",
+        }
+      } else {
+        // Drop the marker — no compaction happened. Surface as an action
+        // error (separate from restore errors) so the user sees why nothing
+        // changed.
+        this.compactionMarkers = this.compactionMarkers.filter((m) => m.id !== markerId)
+        this.actionError = {
+          kind: "compact",
+          message: compactError instanceof Error ? compactError.message : "compact failed",
+        }
       }
       this.commit()
     } finally {
       this.isCompacting = false
       this.commit()
     }
+  }
+
+  /**
+   * A resume of `threadId` succeeded, so the history read is current: a
+   * compaction whose request timed out is settled and its marker goes.
+   */
+  private dropSettledCompactionMarkers(threadId: string): void {
+    if (!this.compactionMarkers.some((m) => m.awaitingResume && m.threadId === threadId)) return
+    this.compactionMarkers = this.compactionMarkers.filter(
+      (m) => !(m.awaitingResume && m.threadId === threadId),
+    )
   }
 
   /** Fork the current (or given) thread via `thread/fork`, then switch to the child. */
@@ -1421,6 +1454,7 @@ export class ConversationController {
       const { thread, realThreadId } = await this.client.threadResume({ threadId: tid })
       const messages = turnItemsToMessages(thread.turns.flatMap((turn) => turn.items))
       this.client.lastTurnIndex = computeLastTurnIndex(thread)
+      this.dropSettledCompactionMarkers(tid)
       this.restoredMessages = messages
       this.userMessageTurnIndex = buildUserMessageTurnIndex(thread)
       // Rollback truncates the SAME thread; refresh the projection only.

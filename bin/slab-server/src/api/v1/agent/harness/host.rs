@@ -8,12 +8,16 @@
 //!
 //! Registration maps each method to a transformer that absorbs cross-cutting
 //! concerns (see [`super::transform`]):
-//! - **default** typed handler: `thread/start`, `turn/start`, `thread/list`,
-//!   `model/list`, `workspace/migrate`.
-//! - **thread_op** (resolves binding, injects real_id): `turn/interrupt`,
-//!   `approval/resolve`, `shutdown`, `thread/archive`, `thread/rollback`.
+//! - **default** typed handler: `thread/start`, `turn/start`, `turn/interrupt`,
+//!   `thread/list`, `model/list`, `workspace/migrate`.
+//! - **thread_op** (resolves binding, injects real_id): `approval/resolve`,
+//!   `shutdown`, `thread/archive`, `thread/rollback`.
 //! - **establish_op** (binds + fans out centrally): `thread/fork`,
 //!   `thread/resume`.
+//!
+//! `turn/interrupt` is a default handler rather than a `thread_op`: a turn that
+//! answered before its model was ready has no real thread id yet, and the
+//! interrupt has to reach its preparation record first.
 
 use std::sync::Arc;
 
@@ -48,13 +52,13 @@ impl HarnessHost {
         // default typed handlers
         router.on(method::THREAD_START, body::thread_start);
         router.on(method::TURN_START, body::turn_start);
+        router.on(method::TURN_INTERRUPT, body::turn_interrupt);
         router.on(method::THREAD_LIST, body::thread_list);
         router.on(method::MODEL_LIST, body::model_list);
         router.on(method::SKILLS_LIST, body::skills_list);
         router.on(method::COMMAND_LIST, body::command_list);
         router.on(method::WORKSPACE_MIGRATE, body::workspace_migrate);
         // thread_op: resolve binding, inject real_id
-        router.on(method::TURN_INTERRUPT, transform::thread_op(body::turn_interrupt));
         router.on(method::APPROVAL_RESOLVE, transform::thread_op(body::approval_resolve));
         router.on(method::QUESTIONNAIRE_RESOLVE, transform::thread_op(body::questionnaire_resolve));
         router.on(method::SHUTDOWN, transform::thread_op(body::shutdown));
