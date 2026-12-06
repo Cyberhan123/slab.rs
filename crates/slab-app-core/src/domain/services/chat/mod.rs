@@ -971,4 +971,109 @@ mod test {
             assert_eq!(finish.as_deref(), Some(expected), "reason {reason:?}");
         }
     }
+
+    fn load_command(model_id: &str) -> crate::domain::models::ModelLoadCommand {
+        crate::domain::models::ModelLoadCommand {
+            model_id: Some(model_id.to_owned()),
+            backend_id: None,
+            model_path: None,
+            num_workers: None,
+        }
+    }
+
+    /// The model files the runtime was asked to load, in order.
+    fn loaded_paths(app: &crate::test_support::TestAppCore) -> Vec<std::path::PathBuf> {
+        use slab_types::RuntimeBackendLoadSpec;
+
+        app.runtime
+            .loads()
+            .into_iter()
+            .map(|spec| match spec {
+                RuntimeBackendLoadSpec::GgmlLlama(config) => config.model_path,
+                other => panic!("unexpected load spec: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// A streaming completion that names `model_id`.
+    async fn streaming_command(model_id: &str) -> ChatCompletionCommand {
+        let mut command = make_command("user", "hello");
+        command.model = model_id.to_owned();
+        command.common.stream = true;
+        command
+    }
+
+    /// The runtime generates with whatever model the backend holds, so a
+    /// request has to make the backend hold the model it names: one that was
+    /// never loaded, or one other than the model that is.
+    #[tokio::test]
+    async fn local_chat_loads_the_model_it_names_before_generating() {
+        let app = crate::test_support::TestAppCore::new().await;
+        let never_loaded = streaming_model(&app, "never-loaded.gguf").await;
+        let other = streaming_model(&app, "other-than-loaded.gguf").await;
+
+        stream_frames(&app, &never_loaded).await;
+        let paths = loaded_paths(&app);
+        assert!(
+            paths.iter().any(|path| path.ends_with("never-loaded.gguf")),
+            "a model that was never loaded is loaded by the request that names it: {paths:?}"
+        );
+
+        stream_frames(&app, &other).await;
+        let paths = loaded_paths(&app);
+        assert!(
+            paths.last().is_some_and(|path| path.ends_with("other-than-loaded.gguf")),
+            "a request for another model loads that one over the resident model: {paths:?}"
+        );
+    }
+
+    /// The weights have to be local: an inference request does not start a
+    /// download.
+    #[tokio::test]
+    async fn local_chat_refuses_a_model_that_is_not_downloaded() {
+        let app = crate::test_support::TestAppCore::new().await;
+        app.runtime.allow_backend(slab_types::RuntimeBackendId::GgmlLlama);
+        let model = app
+            .model
+            .create_model(crate::test_support::local_llama_command("not-downloaded"))
+            .await
+            .expect("create model");
+
+        let error = ChatService::new(app.model_state.clone())
+            .create_chat_completion(streaming_command(&model.id).await)
+            .await
+            .err()
+            .expect("a model without weights cannot answer");
+
+        assert!(
+            matches!(&error, AppCoreError::BadRequest(message) if message.contains("download")),
+            "the error says what is missing: {error}"
+        );
+        assert!(app.runtime.loads().is_empty(), "nothing is loaded for it");
+    }
+
+    /// The load is the explicit one, so a request for another model does not
+    /// switch the backend over the requests generating on it.
+    #[tokio::test]
+    async fn local_chat_does_not_switch_models_over_a_running_request() {
+        use slab_types::RuntimeBackendId;
+
+        let app = crate::test_support::TestAppCore::new().await;
+        let resident = streaming_model(&app, "busy-backend-x.gguf").await;
+        let requested = streaming_model(&app, "busy-backend-y.gguf").await;
+        app.model.load_model(load_command(&resident)).await.expect("load x");
+        let _generating = app.auto_unload.acquire(RuntimeBackendId::GgmlLlama).await;
+
+        let error = ChatService::new(app.model_state.clone())
+            .create_chat_completion(streaming_command(&requested).await)
+            .await
+            .err()
+            .expect("the backend is generating");
+
+        assert!(
+            matches!(&error, AppCoreError::Conflict(message) if message.contains("active inference")),
+            "unexpected error: {error}"
+        );
+        assert_eq!(loaded_paths(&app).len(), 1, "y was not loaded over the running request");
+    }
 }

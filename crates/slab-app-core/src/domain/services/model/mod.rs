@@ -12,7 +12,8 @@ pub(crate) use catalog::list_chat_models_from_state;
 pub(crate) use download::MODEL_DOWNLOAD_TASK_TYPE;
 pub use load_progress::ModelLoadProgress;
 pub(crate) use runtime::{
-    resolve_local_chat_prompt_profile, resolve_worker_model_backend_or_default, runtime_presets_for,
+    ensure_local_chat_model_loaded, resolve_local_chat_prompt_profile,
+    resolve_worker_model_backend_or_default, runtime_presets_for,
 };
 
 use std::sync::Arc;
