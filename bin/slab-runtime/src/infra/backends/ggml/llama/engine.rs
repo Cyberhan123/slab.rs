@@ -74,6 +74,12 @@ pub(crate) struct LlamaDispatchOutput {
 
 const SESSION_BINDING_BUSY_TTL: Duration = Duration::from_secs(10 * 60);
 
+/// Ceiling for the snapshot bytes the session bindings keep in memory. A
+/// Qwen2.5-0.5B snapshot is about 12 KB per token, so this keeps some eight
+/// threads of 10k tokens resident; an evicted session loads from disk when
+/// its next turn asks for it.
+const MAX_RESIDENT_SNAPSHOT_BYTES: usize = 1024 * 1024 * 1024;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ThinkingDelta {
     content: String,
@@ -211,8 +217,19 @@ fn resolve_logit_bias_value(value: &serde_json::Value) -> Option<f32> {
 
 #[derive(Debug, Clone)]
 enum SessionBinding {
-    Ready { snapshot: LlamaSessionSnapshot, cached_prompt: String, grammar: Option<String> },
-    Busy { request_id: String, started_at: Instant },
+    /// The snapshot of a session waiting for its next turn. `last_used` is
+    /// when it was committed; the resident snapshots go from the oldest when
+    /// the table holds more than [`MAX_RESIDENT_SNAPSHOT_BYTES`].
+    Ready {
+        snapshot: LlamaSessionSnapshot,
+        cached_prompt: String,
+        grammar: Option<String>,
+        last_used: Instant,
+    },
+    Busy {
+        request_id: String,
+        started_at: Instant,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -264,7 +281,9 @@ fn plan_session_reuse(
                 cached_tokens: 0,
             })
         }
-        Some(SessionBinding::Ready { snapshot, cached_prompt, grammar: cached_grammar }) => {
+        Some(SessionBinding::Ready {
+            snapshot, cached_prompt, grammar: cached_grammar, ..
+        }) => {
             if cached_grammar.as_deref() != gbnf {
                 return Ok(SessionReusePlan::CreateFresh {
                     delta_prompt: full_prompt.to_owned(),
@@ -344,6 +363,44 @@ fn images_to_prefill<'a>(
         Some(first_new) => &image_parts[first_new..],
         None => image_parts,
     }
+}
+
+/// Brings the snapshot bytes held by the table's `Ready` bindings under
+/// `budget` by removing the least recently committed ones. A `Busy` binding
+/// holds no snapshot and is never touched. The newest binding stays even when
+/// its snapshot alone is over the budget. Returns the keys removed.
+fn evict_oldest_snapshots_over_budget(
+    bindings: &mut HashMap<String, SessionBinding>,
+    budget: usize,
+) -> Vec<String> {
+    let mut resident: Vec<(Instant, String, usize)> = bindings
+        .iter()
+        .filter_map(|(key, binding)| match binding {
+            SessionBinding::Ready { snapshot, last_used, .. } => {
+                Some((*last_used, key.clone(), snapshot.state.len()))
+            }
+            SessionBinding::Busy { .. } => None,
+        })
+        .collect();
+    let total: usize = resident.iter().map(|(_, _, bytes)| bytes).sum();
+    if total <= budget {
+        return Vec::new();
+    }
+
+    // Oldest first; the key breaks a tie between two commits in one instant.
+    resident.sort();
+    let mut over = total - budget;
+    let mut evicted = Vec::new();
+    // The last one is the session committed last: it stays whatever its size.
+    for (_, key, bytes) in resident.iter().take(resident.len() - 1) {
+        if over == 0 {
+            break;
+        }
+        bindings.remove(key);
+        evicted.push(key.clone());
+        over = over.saturating_sub(*bytes);
+    }
+    evicted
 }
 
 #[derive(Debug)]
@@ -848,6 +905,7 @@ impl GGMLLlamaEngine {
                         snapshot: cached.snapshot,
                         cached_prompt: cached.cached_prompt,
                         grammar: cached.grammar,
+                        last_used: Instant::now(),
                     },
                 );
             }
@@ -983,8 +1041,26 @@ impl GGMLLlamaEngine {
         // Best-effort disk mirror before the snapshot is moved.
         self.persist_disk_session(&key, &snapshot, cached_prompt.clone(), gbnf.as_deref());
 
-        self.lock_session_bindings()?
-            .insert(key, SessionBinding::Ready { snapshot, cached_prompt, grammar: gbnf });
+        {
+            let mut bindings = self.lock_session_bindings()?;
+            bindings.insert(
+                key,
+                SessionBinding::Ready {
+                    snapshot,
+                    cached_prompt,
+                    grammar: gbnf,
+                    last_used: Instant::now(),
+                },
+            );
+            let evicted =
+                evict_oldest_snapshots_over_budget(&mut bindings, MAX_RESIDENT_SNAPSHOT_BYTES);
+            if !evicted.is_empty() {
+                debug!(
+                    sessions = ?evicted,
+                    "evicted resident llama session snapshots over the byte budget; they load from disk when a turn needs them"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -2048,6 +2124,7 @@ fn keeps_session_snapshot(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -2059,8 +2136,9 @@ mod tests {
     use super::{
         GGMLLlamaEngineError, LlamaDispatchRequest, MTMD_MEDIA_SENTINEL, SESSION_BINDING_BUSY_TTL,
         SessionBinding, SessionReusePlan, SnapshotStart, TextGenerationImagePart, ThinkingDelta,
-        ThinkingStreamState, images_to_prefill, llama_request_payload,
-        parse_generated_thinking_output, plan_session_reuse, restore_or_create_session,
+        ThinkingStreamState, evict_oldest_snapshots_over_budget, images_to_prefill,
+        llama_request_payload, parse_generated_thinking_output, plan_session_reuse,
+        restore_or_create_session,
     };
     use crate::infra::backends::ggml;
 
@@ -2221,6 +2299,66 @@ mod tests {
         );
     }
 
+    /// A `Ready` binding whose snapshot is `bytes` long, committed `age_ms` ago.
+    fn ready_binding(bytes: usize, age_ms: u64) -> SessionBinding {
+        SessionBinding::Ready {
+            snapshot: LlamaSessionSnapshot {
+                worker_id: 0,
+                n_past: 1,
+                state: Arc::from(vec![0_u8; bytes]),
+            },
+            cached_prompt: String::new(),
+            grammar: None,
+            last_used: Instant::now() - Duration::from_millis(age_ms),
+        }
+    }
+
+    /// The keys of the `Ready` bindings, sorted.
+    fn resident_keys(bindings: &HashMap<String, SessionBinding>) -> Vec<String> {
+        let mut keys: Vec<String> = bindings
+            .iter()
+            .filter(|(_, binding)| matches!(binding, SessionBinding::Ready { .. }))
+            .map(|(key, _)| key.clone())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn resident_snapshots_over_the_budget_go_from_the_oldest() {
+        let mut bindings = HashMap::new();
+        bindings.insert("oldest".to_owned(), ready_binding(100, 30));
+        bindings.insert("middle".to_owned(), ready_binding(100, 20));
+        bindings.insert("newest".to_owned(), ready_binding(100, 10));
+
+        // Under the budget nothing goes.
+        assert!(evict_oldest_snapshots_over_budget(&mut bindings, 300).is_empty());
+        assert_eq!(resident_keys(&bindings), ["middle", "newest", "oldest"]);
+
+        // One snapshot too many: the one committed least recently.
+        let evicted = evict_oldest_snapshots_over_budget(&mut bindings, 250);
+        assert_eq!(evicted, ["oldest"]);
+        assert_eq!(resident_keys(&bindings), ["middle", "newest"]);
+    }
+
+    #[test]
+    fn a_busy_binding_is_never_evicted_and_holds_no_snapshot_bytes() {
+        let mut bindings = HashMap::new();
+        bindings.insert(
+            "busy".to_owned(),
+            SessionBinding::Busy {
+                request_id: "request".to_owned(),
+                started_at: Instant::now() - Duration::from_secs(600),
+            },
+        );
+        // The newest binding stays even when its snapshot alone is over it.
+        bindings.insert("large".to_owned(), ready_binding(300, 0));
+
+        assert!(evict_oldest_snapshots_over_budget(&mut bindings, 250).is_empty());
+        assert!(bindings.contains_key("busy"), "a session in use is never touched");
+        assert_eq!(resident_keys(&bindings), ["large"]);
+    }
+
     #[test]
     fn llama_request_payload_merges_shared_contract_with_sampler_extras() {
         let request = LlamaDispatchRequest {
@@ -2307,6 +2445,7 @@ mod tests {
             snapshot: snapshot(),
             cached_prompt: "hello world".to_owned(),
             grammar: Some("grammar".to_owned()),
+            last_used: Instant::now(),
         };
 
         let plan = plan_session_reuse("chat-1", Some(&binding), "hello world!!!", Some("grammar"))
@@ -2330,6 +2469,7 @@ mod tests {
             snapshot: snapshot(),
             cached_prompt: "hello".to_owned(),
             grammar: Some("json".to_owned()),
+            last_used: Instant::now(),
         };
 
         let plan = plan_session_reuse("chat-1", Some(&binding), "hello world", Some("tool"))
