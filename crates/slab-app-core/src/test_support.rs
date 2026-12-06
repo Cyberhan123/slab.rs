@@ -375,7 +375,7 @@ impl RuntimeInferenceGateway for RecordingRuntimeGateway {
         request: RuntimeQuantizeRequest,
     ) -> Result<RuntimeQuantizeResult, AppCoreError> {
         // Recording gateway stub — tests that drive quantize should assert via the task store.
-        Ok(RuntimeQuantizeResult { layers_processed: 0, output_path: request.output_path })
+        Ok(RuntimeQuantizeResult { output_path: request.output_path })
     }
 }
 

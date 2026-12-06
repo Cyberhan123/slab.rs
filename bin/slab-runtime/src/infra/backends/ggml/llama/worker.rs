@@ -542,7 +542,7 @@ mod tests {
                 taken.notify_one();
                 // Returns once the test releases the quantize, or gives up and drops the sender.
                 let _ = released.lock().expect("the receiver is not held elsewhere").recv();
-                Ok(GgmlLlamaQuantizeOutput { layers_processed: 3, output_path: input.output_path })
+                Ok(GgmlLlamaQuantizeOutput { output_path: input.output_path })
             }),
         };
         let (ingress_tx, control_tx, loop_task) = start_worker(worker);
@@ -569,7 +569,7 @@ mod tests {
         };
         assert_eq!(
             payload.to_typed::<GgmlLlamaQuantizeOutput>(),
-            Ok(GgmlLlamaQuantizeOutput { layers_processed: 3, output_path: "out.gguf".to_owned() })
+            Ok(GgmlLlamaQuantizeOutput { output_path: "out.gguf".to_owned() })
         );
 
         stop_loop(ingress_tx, control_tx, loop_task).await;

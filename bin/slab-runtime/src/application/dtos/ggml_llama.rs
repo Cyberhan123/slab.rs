@@ -105,10 +105,7 @@ pub(crate) fn decode_ggml_llama_quantize_request(
 pub(crate) fn encode_ggml_llama_quantize_response(
     result: &GgmlLlamaQuantizeResult,
 ) -> pb::GgmlLlamaQuantizeResponse {
-    pb::GgmlLlamaQuantizeResponse {
-        layers_processed: Some(result.layers_processed),
-        output_path: Some(result.output_path.clone()),
-    }
+    pb::GgmlLlamaQuantizeResponse { output_path: Some(result.output_path.clone()) }
 }
 
 #[cfg(test)]

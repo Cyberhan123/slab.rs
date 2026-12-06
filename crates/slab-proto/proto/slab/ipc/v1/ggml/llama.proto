@@ -105,6 +105,8 @@ message GgmlLlamaQuantizeRequest {
 }
 
 message GgmlLlamaQuantizeResponse {
-  optional uint32 layers_processed = 1;
+  // `layers_processed` was dropped: llama.cpp reports only success or failure.
+  reserved 1;
+  reserved "layers_processed";
   optional string output_path = 2;
 }

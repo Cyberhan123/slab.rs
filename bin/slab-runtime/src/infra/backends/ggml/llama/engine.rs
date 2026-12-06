@@ -1900,15 +1900,14 @@ impl GGMLLlamaEngine {
             dry_run: input.dry_run,
             ..LlamaQuantizeParams::default()
         };
-        let layers_processed = self
-            .instance
-            .model_quantize(&input.input_path, &input.output_path, &params)
-            .map_err(|source| GGMLLlamaEngineError::Quantize {
+        self.instance.model_quantize(&input.input_path, &input.output_path, &params).map_err(
+            |source| GGMLLlamaEngineError::Quantize {
                 input_path: input.input_path.clone(),
                 output_path: input.output_path.clone(),
                 source,
-            })?;
-        Ok(GgmlLlamaQuantizeOutput { layers_processed, output_path: input.output_path })
+            },
+        )?;
+        Ok(GgmlLlamaQuantizeOutput { output_path: input.output_path })
     }
 
     pub fn unload(&self) -> Result<(), ggml::EngineError> {

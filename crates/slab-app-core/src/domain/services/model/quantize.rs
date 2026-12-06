@@ -42,7 +42,6 @@ struct QuantizeTaskInput {
 #[derive(Serialize)]
 struct QuantizeTaskResult {
     output_path: String,
-    layers_processed: u32,
 }
 
 impl From<QuantizeModelCommand> for QuantizeTaskInput {
@@ -144,11 +143,9 @@ async fn run_quantize_operation(
 
     match runtime.quantize_model(request).await {
         Ok(result) => {
-            let payload = serde_json::to_string(&QuantizeTaskResult {
-                output_path: result.output_path,
-                layers_processed: result.layers_processed,
-            })
-            .unwrap_or_default();
+            let payload =
+                serde_json::to_string(&QuantizeTaskResult { output_path: result.output_path })
+                    .unwrap_or_default();
             if let Err(error) = operation.mark_succeeded(&payload).await {
                 warn!(error = %error, "failed to mark quantize task succeeded");
             }

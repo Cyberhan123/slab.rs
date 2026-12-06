@@ -248,10 +248,7 @@ impl RuntimeInferenceGateway for GrpcRuntimeInferenceGateway {
         let response = client::quantize_model(channel, grpc_request)
             .await
             .map_err(map_runtime_error("quantize model"))?;
-        Ok(RuntimeQuantizeResult {
-            layers_processed: response.layers_processed.unwrap_or(0),
-            output_path: response.output_path.unwrap_or_default(),
-        })
+        Ok(RuntimeQuantizeResult { output_path: response.output_path.unwrap_or_default() })
     }
 }
 

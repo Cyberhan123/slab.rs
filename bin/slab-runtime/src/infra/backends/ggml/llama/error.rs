@@ -45,13 +45,10 @@ pub enum GGMLLlamaEngineError {
     #[error("Inference stream error: {message}")]
     InferenceStreamError { message: String },
 
-    #[error("Failed to quantize {input_path} -> {output_path}")]
-    Quantize {
-        input_path: String,
-        output_path: String,
-        #[source]
-        source: LlamaError,
-    },
+    // The reason is part of the message, not a `source`: the worker hands the
+    // text on alone, so a chained cause would be lost on the way to the task.
+    #[error("Failed to quantize {input_path} -> {output_path}: {source}")]
+    Quantize { input_path: String, output_path: String, source: LlamaError },
 }
 
 #[derive(Debug, Error)]

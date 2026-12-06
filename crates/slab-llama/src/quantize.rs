@@ -338,25 +338,33 @@ impl LlamaQuantizeParams {
 impl Llama {
     /// Quantize `input_path` (a GGUF model) into `output_path` using `params`.
     ///
-    /// Returns the number of layers processed (non-zero indicates success).
+    /// `llama_model_quantize` returns 0 on success and anything else on failure
+    /// (`vendor/llama/include/llama.h`); it does not report a layer count.
     /// The backend must already be initialised (done by [`Llama::new`]).
     ///
     /// # Errors
     /// Returns [`LlamaError::NullByteInString`] for bad paths, or
-    /// [`LlamaError::QuantizeFailed`] if llama.cpp reports failure.
+    /// [`LlamaError::QuantizeFailed`] when llama.cpp reports failure, carrying
+    /// the warning and error lines it logged meanwhile.
     pub fn model_quantize(
         &self,
         input_path: &str,
         output_path: &str,
         params: &LlamaQuantizeParams,
-    ) -> Result<u32, LlamaError> {
+    ) -> Result<(), LlamaError> {
         let c_in = CString::new(input_path)?;
         let c_out = CString::new(output_path)?;
         let raw = params.to_raw();
-        let count = unsafe {
+        let (status, mut log) = crate::logging::collect_native_warnings(|| unsafe {
             self.lib.llama_model_quantize(c_in.as_ptr(), c_out.as_ptr(), &raw as *const _)
-        };
-        if count == 0 { Err(LlamaError::QuantizeFailed) } else { Ok(count) }
+        });
+        if status == 0 {
+            return Ok(());
+        }
+        if log.is_empty() {
+            log.push("llama.cpp logged no reason".to_owned());
+        }
+        Err(LlamaError::QuantizeFailed { log: log.join("\n") })
     }
 }
 

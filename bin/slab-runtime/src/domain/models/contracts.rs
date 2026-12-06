@@ -70,8 +70,6 @@ pub(crate) struct GgmlLlamaQuantizeInput {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct GgmlLlamaQuantizeOutput {
     #[serde(default)]
-    pub layers_processed: u32,
-    #[serde(default)]
     pub output_path: String,
 }
 

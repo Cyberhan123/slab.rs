@@ -240,7 +240,6 @@ pub struct RuntimeQuantizeRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeQuantizeResult {
-    pub layers_processed: u32,
     pub output_path: String,
 }
 
