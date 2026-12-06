@@ -224,6 +224,19 @@ mod tests {
     }
 
     #[test]
+    fn classify_llm_error_recognises_a_context_filled_by_other_sessions() {
+        // What the local runtime says when other sessions on the same context
+        // hold the cells a prompt needs. The conversation is not the only one
+        // to blame, but compaction is still what gives it room, so it has to
+        // take the forced-compaction recovery like an overflow.
+        let message = "llm error: runtime failure: result decode failed for 'ggml_llama': other conversations on this context hold 600 of the model's 1024-token context window, leaving no room for the 700 tokens this conversation needs";
+        assert!(
+            matches!(classify_llm_error(message), AgentError::LlmContextTooLong(_)),
+            "{message} should classify as context overflow"
+        );
+    }
+
+    #[test]
     fn classify_llm_error_detects_transient_failures() {
         for message in [
             "Error code: 429 — rate limit exceeded",

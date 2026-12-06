@@ -51,6 +51,14 @@ pub enum LlamaError {
     )]
     PromptExceedsContext { prompt_tokens: usize, context_length: usize },
 
+    /// Other sessions on the same context hold the cells this prompt needs.
+    /// Every sequence on a context with a unified KV cache draws from the same
+    /// cells, so a prompt can be refused with room left in its own conversation.
+    #[error(
+        "other conversations on this context hold {held_by_others} of the model's {context_length}-token context window, leaving no room for the {needed} tokens this conversation needs"
+    )]
+    SharedContextExhausted { needed: usize, held_by_others: usize, context_length: usize },
+
     /// Token-to-piece conversion failed.
     #[error("token to piece conversion failed with code {0}")]
     TokenToPieceFailed(i32),
