@@ -32,15 +32,24 @@ pub enum LlamaError {
     #[error("decode failed with code {0}")]
     DecodeFailed(i32),
 
-    /// The composed prompt + completion would exceed the model's context window.
+    /// The context cannot hold `needed` more tokens after the `n_past` already
+    /// in the cache.
     ///
-    /// Distinct from `DecodeFailed(1)` so callers can react (e.g. compact the
-    /// conversation and retry). Raised proactively before decode once the KV
-    /// cache can no longer hold `n_past + needed` tokens.
+    /// The signal of the inference loop's capacity check, raised before decode.
+    /// It does not leave the worker: a prompt that does not fit is reported as
+    /// [`LlamaError::PromptExceedsContext`], and a generation that runs out of
+    /// context ends cleanly.
     #[error(
         "context capacity exceeded: needed {needed} tokens, {n_past} already in cache, context_length={context_length}"
     )]
     ContextCapacityExceeded { needed: usize, n_past: usize, context_length: usize },
+
+    /// The prompt of a request has more tokens than the context holds. Raised
+    /// while the prompt is fed, so nothing was generated yet.
+    #[error(
+        "the prompt has {prompt_tokens} tokens but the model's context window holds only {context_length}; load the model with a larger context or shorten the prompt"
+    )]
+    PromptExceedsContext { prompt_tokens: usize, context_length: usize },
 
     /// Token-to-piece conversion failed.
     #[error("token to piece conversion failed with code {0}")]

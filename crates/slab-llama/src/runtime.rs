@@ -801,6 +801,21 @@ impl InferenceWorkerState {
         Ok(())
     }
 
+    /// The error for a prompt that does not fit the context. Only prompt
+    /// tokens are pending while a prompt is fed, so what has to be reported is
+    /// the whole prompt — the part already in the cache and the part waiting —
+    /// not the batch that happened to be refused.
+    fn prompt_exceeds_context(
+        n_past: i32,
+        pending_tokens: usize,
+        context_length: usize,
+    ) -> LlamaError {
+        LlamaError::PromptExceedsContext {
+            prompt_tokens: n_past.max(0) as usize + pending_tokens,
+            context_length,
+        }
+    }
+
     fn handle_command(&mut self, cmd: WorkerCommand) {
         match cmd {
             WorkerCommand::CreateSession { session_id, options, snapshot, reply_tx } => {
@@ -1022,9 +1037,9 @@ impl InferenceWorkerState {
                     continue;
                 }
 
-                if let Err(error) =
-                    Self::ensure_window_capacity(context_length, session.n_past, take_n)
-                {
+                if Self::ensure_window_capacity(context_length, session.n_past, take_n).is_err() {
+                    let error =
+                        Self::prompt_exceeds_context(session.n_past, pending_len, context_length);
                     Self::fail_session_stream(session, error.to_string());
                     continue;
                 }
@@ -1504,6 +1519,21 @@ mod tests {
     #[test]
     fn ensure_window_capacity_treats_zero_context_as_unbounded() {
         assert!(InferenceWorkerState::ensure_window_capacity(0, 99_999, 99_999).is_ok());
+    }
+
+    #[test]
+    fn prompt_exceeds_context_reports_the_whole_prompt() {
+        // 4096 prompt tokens are cached and 4049 are still waiting: what does
+        // not fit is the prompt, and it has 8145 tokens.
+        let error = InferenceWorkerState::prompt_exceeds_context(4096, 4049, 4096);
+        assert_eq!(
+            error.to_string(),
+            "the prompt has 8145 tokens but the model's context window holds only 4096; \
+             load the model with a larger context or shorten the prompt"
+        );
+        // Nothing cached yet is the same prompt, counted from zero.
+        let error = InferenceWorkerState::prompt_exceeds_context(-1, 10, 8);
+        assert!(error.to_string().starts_with("the prompt has 10 tokens"), "{error}");
     }
 
     #[test]
