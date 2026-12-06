@@ -183,7 +183,13 @@ fn live_apply_chat_template_and_builtins() {
 #[test]
 #[ignore = "needs vendored llama runtime + network (downloads Qwen2.5-0.5B)"]
 fn live_quantize_roundtrip() {
-    let (llama, _model) = load_fixture();
+    ensure_vendored_runtime_dirs_registered();
+
+    // Quantizing works on the file alone; no model has to be loaded (which
+    // would also need the ggml backend libraries this harness does not load).
+    let llama = Llama::new(vendored_runtime_dir("llama")).expect("load vendored llama library");
+    llama.backend_init();
+
     let input = download_fixture_model();
 
     let output_dir = tempfile::tempdir().expect("create quantize output tempdir");
@@ -197,7 +203,7 @@ fn live_quantize_roundtrip() {
         ..LlamaQuantizeParams::default()
     };
 
-    let layers = llama
+    llama
         .model_quantize(
             input.to_str().expect("input path utf-8"),
             output.to_str().expect("output path utf-8"),
@@ -205,10 +211,43 @@ fn live_quantize_roundtrip() {
         )
         .expect("model_quantize should succeed");
 
-    assert!(layers > 0, "model_quantize reported zero layers processed");
     assert!(output.is_file(), "quantized output gguf was not written");
     let output_size = std::fs::metadata(&output).expect("stat output gguf").len();
     assert!(output_size > 0, "quantized output gguf is empty");
+}
+
+#[test]
+#[ignore = "needs vendored llama runtime"]
+fn live_quantize_failure_is_reported() {
+    ensure_vendored_runtime_dirs_registered();
+
+    // No model is needed: llama.cpp gives up before it reads anything when the
+    // input file cannot be opened.
+    let llama = Llama::new(vendored_runtime_dir("llama")).expect("load vendored llama library");
+    llama.backend_init();
+
+    let dir = tempfile::tempdir().expect("create quantize tempdir");
+    let missing_input = dir.path().join("missing.gguf");
+    let output = dir.path().join("out.gguf");
+
+    let error = llama
+        .model_quantize(
+            missing_input.to_str().expect("input path utf-8"),
+            output.to_str().expect("output path utf-8"),
+            &LlamaQuantizeParams::default(),
+        )
+        .expect_err("quantizing a file that does not exist must fail");
+
+    assert!(
+        matches!(error, slab_llama::LlamaError::QuantizeFailed { .. }),
+        "unexpected error: {error:?}"
+    );
+    assert!(!output.exists(), "a failed quantize must not leave an output file");
+    let message = error.to_string();
+    assert!(
+        message.contains("missing.gguf"),
+        "the error should carry the reason llama.cpp logged: {message}"
+    );
 }
 
 #[test]

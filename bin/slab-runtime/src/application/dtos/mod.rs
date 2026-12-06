@@ -237,7 +237,6 @@ pub(crate) struct GgmlLlamaQuantizeRequest {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GgmlLlamaQuantizeResult {
-    pub layers_processed: u32,
     pub output_path: String,
 }
 

@@ -182,6 +182,69 @@ pub(crate) async fn resolve_local_chat_prompt_profile(
     })
 }
 
+/// Makes sure the backend that answers for `model_id` holds that model, and
+/// returns the prompt profile to build the request from. The runtime generates
+/// with whatever model is loaded, so a request naming a model the backend does
+/// not hold would be answered by another one — or fail with "model is not
+/// loaded" when nothing is. The weights have to be local: an inference request
+/// does not start a download.
+///
+/// `profile` is the one resolved for the request. It comes back as is when the
+/// model was already loaded. Otherwise the model goes through the explicit load
+/// path and the profile is resolved again, so its chat template is the loaded
+/// model's.
+pub(crate) async fn ensure_local_chat_model_loaded(
+    state: &ModelState,
+    model_id: &str,
+    profile: LocalLlamaPromptProfile,
+) -> Result<LocalLlamaPromptProfile, AppCoreError> {
+    let model = resolve_local_catalog_model(state, model_id).await?;
+    let backend_id = profile.backend_id;
+
+    state.auto_unload().sync_runtime_restart_states().await;
+    if model_is_resident(state, backend_id, &model.id).await {
+        return Ok(profile);
+    }
+
+    let status = load_model_with_state(
+        state.clone(),
+        "load_model",
+        "loading model for a request",
+        ModelLoadCommand {
+            model_id: Some(model.id.clone()),
+            backend_id: None,
+            model_path: None,
+            num_workers: None,
+        },
+    )
+    .await?;
+
+    // A model pack may list several backends; the one that took the model has
+    // to be the one this request is sent to.
+    if status.backend != backend_id.to_string() {
+        return Err(AppCoreError::Internal(format!(
+            "model '{model_id}' was loaded on backend '{}' but this request uses '{}'",
+            status.backend,
+            backend_id.canonical_id()
+        )));
+    }
+    resolve_local_chat_prompt_profile(state, model_id).await
+}
+
+/// Whether `model_id` is the model loaded on `backend_id`, by this manager's
+/// mirror of the loads and unloads.
+async fn model_is_resident(
+    state: &ModelState,
+    backend_id: RuntimeBackendId,
+    model_id: &str,
+) -> bool {
+    state
+        .auto_unload()
+        .snapshot_for_model(backend_id, model_id)
+        .await
+        .is_some_and(|snapshot| snapshot.loaded)
+}
+
 pub(crate) async fn resolve_worker_model_backend_or_default(
     state: &WorkerState,
     model_id: Option<&str>,

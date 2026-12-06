@@ -4,14 +4,21 @@ import {
   startSlabServerHarness,
   type SlabServerTestHarness
 } from "../../support/slab-server";
-import { externalBaseUrl, expectJson, sendRaw, slabWebSocketProtocols, type Schema } from "./shared";
+import {
+  createSmokeSession,
+  externalBaseUrl,
+  expectJson,
+  sendRaw,
+  slabWebSocketProtocols,
+  type Schema
+} from "./shared";
 
 const ADMIN_TOKEN = "vitest-admin-token";
-const HARNESS = "/v1/agents/harness?session=admin-auth";
 
 export function registerAdminAuthSmoke(): void {
   describe("slab-server admin authentication smoke", () => {
     let server: SlabServerTestHarness | undefined;
+    let harness: string;
 
     beforeAll(async () => {
       if (externalBaseUrl) {
@@ -21,6 +28,13 @@ export function registerAdminAuthSmoke(): void {
       server = await startSlabServerHarness({
         adminToken: ADMIN_TOKEN
       });
+
+      // The harness socket refuses a session that does not exist, so the
+      // handshakes below name a real one.
+      const sessionId = await createSmokeSession(server, {
+        headers: { Authorization: `Bearer ${ADMIN_TOKEN}` }
+      });
+      harness = `/v1/agents/harness?session=${sessionId}`;
     });
 
     afterAll(async () => {
@@ -71,7 +85,7 @@ export function registerAdminAuthSmoke(): void {
       // desktop, web and mobile apps present the token.
       const accepted = await sendRaw(
         server!.baseUrl,
-        HARNESS,
+        harness,
         { "Sec-WebSocket-Protocol": slabWebSocketProtocols(ADMIN_TOKEN) },
         true
       );
@@ -79,10 +93,10 @@ export function registerAdminAuthSmoke(): void {
       expect(accepted.protocol).toBe("slab");
 
       const refused = [
-        await sendRaw(server!.baseUrl, HARNESS, { "Sec-WebSocket-Protocol": "slab" }, true),
+        await sendRaw(server!.baseUrl, harness, { "Sec-WebSocket-Protocol": "slab" }, true),
         await sendRaw(
           server!.baseUrl,
-          HARNESS,
+          harness,
           { "Sec-WebSocket-Protocol": slabWebSocketProtocols("wrong-token") },
           true
         )
@@ -94,7 +108,7 @@ export function registerAdminAuthSmoke(): void {
       // Clients that can set headers — the desktop host, curl — need no subprotocol.
       const accepted = await sendRaw(
         server!.baseUrl,
-        HARNESS,
+        harness,
         { Authorization: `Bearer ${ADMIN_TOKEN}` },
         true
       );

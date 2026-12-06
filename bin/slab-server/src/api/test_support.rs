@@ -275,13 +275,26 @@ pub(crate) fn websocket_upgrade(uri: &str, extra: &[(&str, &str)]) -> Request<Bo
     get_request(uri, &headers)
 }
 
-/// The harness WebSocket: the gateway-level test route of choice, since its
-/// handler does nothing before the upgrade.
+/// The harness WebSocket. Its handshake is refused for a session that does not
+/// exist, so a gateway-level test that means to reach the upgrade names one
+/// that does ([`existing_session`]).
 pub(crate) const HARNESS_ROUTE: &str = "/v1/agents/harness";
 pub(crate) const HEALTH_ROUTE: &str = "/health";
 pub(crate) const SETUP_STATUS_ROUTE: &str = "/v1/setup/status";
 /// The admin token `token_protected_server` requires.
 pub(crate) const TEST_ADMIN_TOKEN: &str = "secret-token";
+
+/// A session that exists, by id.
+pub(crate) async fn existing_session(server: &TestServer) -> String {
+    server
+        .state
+        .services
+        .session
+        .create_session(slab_app_core::domain::models::CreateSessionCommand { name: None })
+        .await
+        .expect("create session")
+        .id
+}
 
 /// Every operation under `/v1`: those the OpenAPI document lists, with path
 /// parameters replaced by `x`, plus the WebSocket routes the document leaves out.

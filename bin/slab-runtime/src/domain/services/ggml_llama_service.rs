@@ -160,10 +160,7 @@ impl GgmlLlamaService {
                 QUANTIZE_WAIT_TIMEOUT,
             )
             .await?;
-        Ok(dto::GgmlLlamaQuantizeResult {
-            layers_processed: output.layers_processed,
-            output_path: output.output_path,
-        })
+        Ok(dto::GgmlLlamaQuantizeResult { output_path: output.output_path })
     }
 }
 
@@ -308,10 +305,7 @@ mod tests {
             input: Input<GgmlLlamaQuantizeInput>,
         ) -> Result<Typed<GgmlLlamaQuantizeOutput>, String> {
             self.hold.sit().await;
-            Ok(Typed(GgmlLlamaQuantizeOutput {
-                layers_processed: 7,
-                output_path: input.0.output_path,
-            }))
+            Ok(Typed(GgmlLlamaQuantizeOutput { output_path: input.0.output_path }))
         }
 
         #[on_event(Inference)]
@@ -384,7 +378,6 @@ mod tests {
             .await
             .expect("the quantize call must not panic")
             .expect("a quantize of twenty-nine minutes must succeed");
-        assert_eq!(result.layers_processed, 7);
         assert_eq!(result.output_path, "out.gguf");
     }
 

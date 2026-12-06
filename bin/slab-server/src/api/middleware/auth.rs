@@ -141,7 +141,8 @@ mod tests {
 
     use super::{is_authorized, token_required_off_loopback, websocket_token};
     use crate::api::test_support::{
-        HARNESS_ROUTE, REACHED_WEBSOCKET_EXTRACTOR, token_protected_server, websocket_upgrade,
+        HARNESS_ROUTE, REACHED_WEBSOCKET_EXTRACTOR, existing_session, token_protected_server,
+        websocket_upgrade,
     };
 
     #[test]
@@ -224,9 +225,11 @@ mod tests {
     async fn websocket_upgrade_can_present_the_admin_token_as_a_subprotocol() {
         let server = token_protected_server().await;
 
+        // The handshake only reaches the upgrade for a session that exists.
+        let route = format!("{HARNESS_ROUTE}?session={}", existing_session(&server).await);
         // `c2VjcmV0LXRva2Vu` is base64url("secret-token").
         let protocols = "slab, slab.auth.c2VjcmV0LXRva2Vu";
-        let request = websocket_upgrade(HARNESS_ROUTE, &[("sec-websocket-protocol", protocols)]);
+        let request = websocket_upgrade(&route, &[("sec-websocket-protocol", protocols)]);
         assert_eq!(server.status_of(request).await, REACHED_WEBSOCKET_EXTRACTOR);
 
         // No token, a wrong one (`d3Jvbmc` is "wrong"), and one that is not UTF-8 (`__8`).
@@ -243,7 +246,8 @@ mod tests {
         // Clients that can set headers — the desktop host, `curl` — need no subprotocol.
         let server = token_protected_server().await;
 
-        let request = websocket_upgrade(HARNESS_ROUTE, &[("authorization", "Bearer secret-token")]);
+        let route = format!("{HARNESS_ROUTE}?session={}", existing_session(&server).await);
+        let request = websocket_upgrade(&route, &[("authorization", "Bearer secret-token")]);
         assert_eq!(server.status_of(request).await, REACHED_WEBSOCKET_EXTRACTOR);
     }
 }

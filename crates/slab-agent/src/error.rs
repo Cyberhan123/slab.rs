@@ -210,6 +210,20 @@ mod tests {
     }
 
     #[test]
+    fn classify_llm_error_recognises_the_local_runtime_overflow() {
+        // What the local runtime says when the prompt does not fit the loaded
+        // context. It has to classify as an overflow: that is what makes the
+        // forced-compaction recovery run for a local model. Before the runtime
+        // worded it this way ("context capacity exceeded: needed 512 tokens,
+        // 4096 already in cache") it stayed a plain, unretried `Llm` error.
+        let message = "llm error: runtime failure: the prompt has 8145 tokens but the model's context window holds only 4096; load the model with a larger context or shorten the prompt";
+        assert!(
+            matches!(classify_llm_error(message), AgentError::LlmContextTooLong(_)),
+            "{message} should classify as context overflow"
+        );
+    }
+
+    #[test]
     fn classify_llm_error_detects_transient_failures() {
         for message in [
             "Error code: 429 — rate limit exceeded",

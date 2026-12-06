@@ -350,6 +350,27 @@ export async function expectJson<T>(
   return result;
 }
 
+/**
+ * Creates a session over `POST /v1/sessions` and returns its id. The harness
+ * socket answers 404 to a session that does not exist, so a handshake has to
+ * name one that does.
+ */
+export async function createSmokeSession(
+  server: SlabServerTestHarness,
+  init: RequestInit = {}
+): Promise<string> {
+  const created = await expectJson<Schema["SessionResponse"]>(
+    server,
+    "/v1/sessions",
+    jsonInit({ name: "Vitest handshake session" } satisfies Schema["CreateSessionRequest"], {
+      method: "POST",
+      ...init
+    })
+  );
+  expect(created.response.ok).toBe(true);
+  return created.body.id;
+}
+
 export async function expectError(
   server: SlabServerTestHarness,
   path: string,

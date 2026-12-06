@@ -195,6 +195,10 @@ pub(crate) async fn build_local_runtime_request(
     config: &LocalChatRequestConfig,
 ) -> Result<LocalRuntimeRequest, AppCoreError> {
     let prompt_profile = model::resolve_local_chat_prompt_profile(state, model).await?;
+    // The runtime generates with whatever model the backend holds, so that has
+    // to be the requested one before a prompt is built on this profile.
+    let prompt_profile =
+        model::ensure_local_chat_model_loaded(state, model, prompt_profile).await?;
     let backend_id = prompt_profile.backend_id;
 
     // Skip the inline local reasoning-policy injection when:
@@ -665,6 +669,9 @@ pub(super) async fn create_text_completion(
     config: LocalTextRequestConfig,
 ) -> Result<TextGenerationResponse, AppCoreError> {
     let prompt_profile = model::resolve_local_chat_prompt_profile(state, model).await?;
+    // As for a chat completion: the backend has to hold the requested model.
+    let prompt_profile =
+        model::ensure_local_chat_model_loaded(state, model, prompt_profile).await?;
     let backend_id = prompt_profile.backend_id;
     let prompt =
         apply_local_reasoning_controls_to_prompt(prompt, config.reasoning_effort, config.verbosity);

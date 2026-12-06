@@ -1155,7 +1155,7 @@ mod tests {
     #[tokio::test]
     async fn summarizing_compact_never_keeps_leading_orphan_tool_results() {
         use crate::domain::ports::RuntimeTextGenerationResponse;
-        use crate::test_support::{TestAppCore, ready_local_llama_command};
+        use crate::test_support::TestAppCore;
 
         let app = TestAppCore::new().await;
         // Scripted summarize success so the summarizing path (not the trim
@@ -1168,31 +1168,7 @@ mod tests {
         // ~6.7k tokens fires the gate; the raw trailing window (done + two
         // 100-token tool results = 201 <= 1228 < +2000-token assistant call)
         // lands exactly ON the first tool result.
-        app.model_state
-            .gpu_scheduler()
-            .ledger()
-            .note_model_loaded(
-                None,
-                slab_gpu_memory_scheduler::LedgerEntry {
-                    backend: slab_types::RuntimeBackendId::GgmlLlama,
-                    model_id: Some("boundary-model".to_owned()),
-                    model_path: "boundary.gguf".to_owned(),
-                    num_workers: 1,
-                    resolved_context_length: Some(2048),
-                    mmproj_resident: false,
-                    weights_bytes: None,
-                    mmproj_bytes: None,
-                    measured_delta_bytes: None,
-                    recorded_at: chrono::Utc::now(),
-                },
-            )
-            .await;
-        let model_path = app.model_cache_dir.join("boundary.gguf");
-        std::fs::write(&model_path, b"gguf").expect("write model fixture");
-        app.model
-            .create_model(ready_local_llama_command("boundary-model", &model_path))
-            .await
-            .expect("create boundary model");
+        resident_window(&app, "boundary-model", 2048).await;
 
         let port = SummarizingCompactPort::new(app.model_state.clone());
         let mut messages = vec![text_message("system", "sys")];
@@ -1475,6 +1451,35 @@ mod tests {
             .expect("create model");
     }
 
+    /// [`ledger_window`], with the model left resident the way a load through
+    /// the runtime leaves it. The summarize tier's chat request loads a model
+    /// the backend does not hold, so a history that has to reach that tier
+    /// needs its model loaded.
+    async fn resident_window(app: &crate::test_support::TestAppCore, model_id: &str, window: u32) {
+        use crate::domain::models::ModelLoadCommand;
+        use crate::domain::ports::RuntimeBackendStatus;
+        use slab_types::RuntimeBackendId;
+
+        app.runtime.allow_backend(RuntimeBackendId::GgmlLlama);
+        app.runtime.set_scripted_load_status(RuntimeBackendStatus {
+            backend: RuntimeBackendId::GgmlLlama,
+            status: "loaded".to_owned(),
+            context_length: Some(window),
+            training_context_length: None,
+            chat_template: None,
+        });
+        ledger_window(app, model_id, window).await;
+        app.model
+            .load_model(ModelLoadCommand {
+                model_id: Some(model_id.to_owned()),
+                backend_id: None,
+                model_path: None,
+                num_workers: None,
+            })
+            .await
+            .expect("load the model");
+    }
+
     fn auto_ctx(model_id: &'static str) -> CompactContext<'static> {
         CompactContext {
             model_id,
@@ -1579,7 +1584,7 @@ mod tests {
         });
         // Window 8192: 8 batches x ~3.5k tokens = ~28k. Stubbing 3 batches
         // leaves ~18k — still above the ~6.5k macro gate.
-        ledger_window(&app, "escalate-model", 8192).await;
+        resident_window(&app, "escalate-model", 8192).await;
         let port = SummarizingCompactPort::new(app.model_state.clone());
 
         let messages = tool_batch_history(8, 13_900);
@@ -1694,7 +1699,7 @@ mod tests {
             text: "recap of the earlier turns".to_owned(),
             ..Default::default()
         });
-        ledger_window(&app, "cjk-model", 8192).await;
+        resident_window(&app, "cjk-model", 8192).await;
         let port = SummarizingCompactPort::new(app.model_state.clone());
 
         // Converge the EMA to ~2.45 (15 samples of a 2.5x ratio).
