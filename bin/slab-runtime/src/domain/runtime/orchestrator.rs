@@ -13,6 +13,9 @@ use super::storage::ResultStorage;
 use super::types::{StageStatus, TaskId, TaskStatus};
 
 pub const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Quantize is the one unary request that may legitimately take longer than
+/// [`DEFAULT_WAIT_TIMEOUT`].
+pub const QUANTIZE_WAIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const STREAM_INIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[cfg(not(test))]

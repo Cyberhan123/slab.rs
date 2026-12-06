@@ -1882,7 +1882,10 @@ impl GGMLLlamaEngine {
     /// llama library handle. Does not need a loaded inference context — only the
     /// library handle initialised at construction (so the backend must have been
     /// loaded at least once).
-    pub(crate) async fn quantize(
+    ///
+    /// Synchronous, and it can run for many minutes: call it on a blocking
+    /// thread, never from the worker loop.
+    pub(crate) fn quantize(
         &self,
         input: GgmlLlamaQuantizeInput,
     ) -> Result<GgmlLlamaQuantizeOutput, ggml::EngineError> {
