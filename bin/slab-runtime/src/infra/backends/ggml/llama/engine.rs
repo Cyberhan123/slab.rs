@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::domain::models::{
     GgmlLlamaLoadConfig, GgmlLlamaLoadMetadata, GgmlLlamaQuantizeInput, GgmlLlamaQuantizeOutput,
@@ -1072,32 +1072,42 @@ impl GGMLLlamaEngine {
                 if !reasoning.is_empty() {
                     metadata.reasoning_content = Some(reasoning.to_owned());
                 }
-                if let Err(error) = self
-                    .commit_managed_session(
-                        prepared.key,
-                        prepared.sid,
-                        &prepared.full_prompt,
-                        &trimmed_text,
-                        commit_gbnf,
-                    )
-                    .await
-                {
-                    if let Some(trace_context) = agent_trace.as_ref() {
+                if keeps_session_snapshot(prepared.key.is_some(), true, stop_matched, false) {
+                    if let Err(error) = self
+                        .commit_managed_session(
+                            prepared.key,
+                            prepared.sid,
+                            &prepared.full_prompt,
+                            &trimmed_text,
+                            commit_gbnf,
+                        )
+                        .await
+                    {
+                        if let Some(trace_context) = agent_trace.as_ref() {
+                            record_json_from_context(
+                                trace_context,
+                                "slab-runtime",
+                                "llama_session_commit_failed",
+                                serde_json::json!({ "error": error.to_string() }),
+                            );
+                        }
+                        warn!(error = %error, "failed to persist llama session snapshot after inference");
+                    } else if let Some(trace_context) = agent_trace.as_ref() {
                         record_json_from_context(
                             trace_context,
                             "slab-runtime",
-                            "llama_session_commit_failed",
-                            serde_json::json!({ "error": error.to_string() }),
+                            "llama_session_committed",
+                            serde_json::json!({ "mode": "text" }),
                         );
                     }
-                    warn!(error = %error, "failed to persist llama session snapshot after inference");
-                } else if let Some(trace_context) = agent_trace.as_ref() {
-                    record_json_from_context(
-                        trace_context,
-                        "slab-runtime",
-                        "llama_session_committed",
-                        serde_json::json!({ "mode": "text" }),
+                } else if stop_matched && let Some(key) = prepared.key.as_deref() {
+                    // The worker generated past the stop sequence, so the
+                    // snapshot would reach beyond the text that was returned.
+                    debug!(
+                        session_key = key,
+                        "llama session dropped after a stop sequence match; the next turn prefills this one again"
                     );
+                    self.drop_managed_session(prepared.key.clone(), prepared.sid).await;
                 }
                 if let Some(trace_context) = agent_trace.as_ref() {
                     record_json_from_context(
@@ -1481,12 +1491,12 @@ impl GGMLLlamaEngine {
             // window where a rapid back-to-back inference (e.g. after an
             // auto-allowed tool such as `plan`, which does not gate on approval)
             // saw the session key still Busy and was rejected with SessionKeyBusy.
-            if key.is_some()
-                && effectively_completed
-                && !forward_failed
-                && !stream_error
-                && !cancelled
-            {
+            if keeps_session_snapshot(
+                key.is_some(),
+                completed,
+                stop_matched,
+                forward_failed || stream_error || cancelled,
+            ) {
                 if let Err(error) = engine
                     .commit_managed_session(key, Some(sid), &full_prompt, &generated, gbnf)
                     .await
@@ -1516,10 +1526,18 @@ impl GGMLLlamaEngine {
                         "llama_session_dropped",
                         serde_json::json!({
                             "completed": effectively_completed,
+                            "stop_matched": stop_matched,
                             "forward_failed": forward_failed,
                             "stream_error": stream_error,
                             "cancelled": cancelled,
                         }),
+                    );
+                }
+                if key.is_some() {
+                    debug!(
+                        session_id = sid,
+                        stop_matched,
+                        "llama session dropped; the next turn prefills this one again"
                     );
                 }
                 engine.drop_managed_session(key, Some(sid)).await;
@@ -2015,6 +2033,19 @@ fn stream_cut_off(
     !(completed || stop_matched) && !stream_error && !cancelled && !forward_failed
 }
 
+/// Whether a finished turn keeps its session for the next one. A turn cut by
+/// a stop sequence does not: streaming has already cancelled the worker, and
+/// without streaming the worker generated past the stop, so a snapshot would
+/// hold tokens the client never saw. The next turn prefills such a turn again.
+fn keeps_session_snapshot(
+    has_session: bool,
+    completed: bool,
+    stop_matched: bool,
+    interrupted: bool,
+) -> bool {
+    has_session && completed && !stop_matched && !interrupted
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -2468,7 +2499,29 @@ mod stop_sequence_tests {
 
 #[cfg(test)]
 mod stream_tail_tests {
-    use super::{finished_stream_reason, stream_cut_off};
+    use super::{finished_stream_reason, keeps_session_snapshot, stream_cut_off};
+
+    #[test]
+    fn a_turn_cut_by_a_stop_sequence_keeps_no_snapshot() {
+        // Streaming: this side matched the stop sequence and cancelled the
+        // worker, which leaves the session busy for the snapshot.
+        assert!(
+            !keeps_session_snapshot(true, false, true, false),
+            "a cancelled worker cannot be snapshotted"
+        );
+        // Not streaming: the worker ran to the end and the text was trimmed
+        // afterwards, so the snapshot would hold what the client never saw.
+        assert!(!keeps_session_snapshot(true, true, true, false));
+    }
+
+    #[test]
+    fn a_turn_that_finished_cleanly_keeps_its_snapshot() {
+        assert!(keeps_session_snapshot(true, true, false, false));
+        // Interrupted turns and requests without a session key keep nothing.
+        assert!(!keeps_session_snapshot(true, true, false, true));
+        assert!(!keeps_session_snapshot(true, false, false, false));
+        assert!(!keeps_session_snapshot(false, true, false, false));
+    }
 
     #[test]
     fn a_finished_generation_always_reports_a_finish_reason() {
