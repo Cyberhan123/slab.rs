@@ -1,12 +1,9 @@
 use core::ffi::{c_char, c_void};
 use std::cell::RefCell;
 use std::ffi::CStr;
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 
 use crate::Llama;
-
-static LLAMA_LOG_HOOK_INSTALL: Once = Once::new();
-static GGML_LOG_HOOK_INSTALL: Once = Once::new();
 
 thread_local! {
     /// Set on a thread that wants the warning and error lines the native
@@ -62,13 +59,17 @@ impl From<slab_llama_sys::ggml_log_level> for GgmlLogLevel {
 
 impl Llama {
     /// Redirect native llama.cpp and GGML logs into `tracing`.
+    ///
+    /// Runs for every library load: the callbacks are globals inside the
+    /// native libraries, so a library that was unloaded and loaded again
+    /// starts with the default one.
     pub fn install_logging_hooks(&self) {
         self.install_llama_logging_hook();
         self.install_ggml_logging_hook();
     }
 
     fn install_llama_logging_hook(&self) {
-        LLAMA_LOG_HOOK_INSTALL.call_once(|| match self.lib.llama_log_set.as_ref() {
+        match self.lib.llama_log_set.as_ref() {
             Ok(llama_log_set) => unsafe {
                 llama_log_set(Some(llama_logging_trampoline), std::ptr::null_mut());
             },
@@ -79,11 +80,11 @@ impl Llama {
                     "llama log callback symbol is unavailable"
                 );
             }
-        });
+        }
     }
 
     fn install_ggml_logging_hook(&self) {
-        GGML_LOG_HOOK_INSTALL.call_once(|| match self.lib.ggml_log_set.as_ref() {
+        match self.lib.ggml_log_set.as_ref() {
             Ok(ggml_log_set) => unsafe {
                 ggml_log_set(Some(ggml_logging_trampoline), std::ptr::null_mut());
             },
@@ -94,7 +95,7 @@ impl Llama {
                     "llama-local ggml log callback symbol is unavailable"
                 );
             }
-        });
+        }
     }
 }
 
