@@ -53,14 +53,18 @@ mod tests {
 
     use crate::api::test_support::{
         HARNESS_ROUTE, HEALTH_ROUTE, REACHED_WEBSOCKET_EXTRACTOR, SETUP_STATUS_ROUTE,
-        TEST_ADMIN_TOKEN, TestServer, TestServerOptions, get_request, json_request,
-        token_protected_server, v1_operations, websocket_upgrade,
+        TEST_ADMIN_TOKEN, TestServer, TestServerOptions, existing_session, get_request,
+        json_request, token_protected_server, v1_operations, websocket_upgrade,
     };
 
+    /// The status of a harness handshake from `origin`. It names a session
+    /// that exists: the handshake is refused for one that does not, before the
+    /// upgrade the origin gate let through can be seen.
     async fn harness_upgrade_status(server: &TestServer, origin: Option<&str>) -> StatusCode {
         let headers: Vec<(&str, &str)> =
             origin.map(|origin| vec![("origin", origin)]).unwrap_or_default();
-        server.status_of(websocket_upgrade(HARNESS_ROUTE, &headers)).await
+        let route = format!("{HARNESS_ROUTE}?session={}", existing_session(server).await);
+        server.status_of(websocket_upgrade(&route, &headers)).await
     }
 
     /// Status of one request, `None` when it gets no answer in time, so a
@@ -93,6 +97,28 @@ mod tests {
         }
         // Non-browser clients (the desktop host, Flutter, curl) send no `Origin` at all.
         assert_eq!(harness_upgrade_status(&server, None).await, REACHED_WEBSOCKET_EXTRACTOR);
+    }
+
+    /// Threads and turns are stored under the session. Over a socket for one
+    /// that does not exist the first turn ran from memory and nothing after it
+    /// was found, so the handshake is refused instead.
+    #[tokio::test]
+    async fn harness_upgrade_for_a_session_that_does_not_exist_is_refused() {
+        let server = TestServer::new().await;
+
+        let unknown = websocket_upgrade("/v1/agents/harness?session=no-such-session", &[]);
+        assert_eq!(server.status_of(unknown).await, StatusCode::NOT_FOUND);
+        // No `?session=`: the default id, which no one created either.
+        assert_eq!(
+            server.status_of(websocket_upgrade(HARNESS_ROUTE, &[])).await,
+            StatusCode::NOT_FOUND
+        );
+
+        let known = websocket_upgrade(
+            &format!("{HARNESS_ROUTE}?session={}", existing_session(&server).await),
+            &[],
+        );
+        assert_eq!(server.status_of(known).await, REACHED_WEBSOCKET_EXTRACTOR);
     }
 
     #[tokio::test]

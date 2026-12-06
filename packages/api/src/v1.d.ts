@@ -3741,6 +3741,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description No session has this id; create one with POST /v1/sessions first */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     agent_responses_get: {

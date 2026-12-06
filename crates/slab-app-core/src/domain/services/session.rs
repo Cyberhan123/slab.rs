@@ -70,6 +70,11 @@ impl SessionService {
         Ok(SessionView::from(&session))
     }
 
+    /// Whether a session with this id exists.
+    pub async fn session_exists(&self, id: &str) -> Result<bool, AppCoreError> {
+        Ok(self.state.store().get_session(id).await?.is_some())
+    }
+
     pub async fn list_sessions(&self) -> Result<Vec<SessionView>, AppCoreError> {
         let sessions = self.state.store().list_sessions().await?;
         Ok(sessions.into_iter().map(|session| SessionView::from(&session)).collect())

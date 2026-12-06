@@ -11,9 +11,10 @@
 
 use std::sync::Arc;
 
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
 use slab_agent::port::{ThreadMessageRecord, ThreadSnapshot, TurnStateRecord};
@@ -32,6 +33,7 @@ use slab_types::{ConversationContentPart, ConversationMessage, ConversationMessa
 use tokio::sync::mpsc;
 
 use crate::api::middleware::auth::SLAB_WS_PROTOCOL;
+use crate::error::ServerError;
 
 mod body;
 mod host;
@@ -52,15 +54,32 @@ use host::HarnessHost;
     ),
     responses(
         (status = 101, description = "WebSocket upgrade for the JSON-RPC 2.0 harness protocol"),
+        (status = 404, description = "No session has this id; create one with POST /v1/sessions first"),
     )
 )]
 pub async fn agent_harness(
-    ws: WebSocketUpgrade,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     Query(query): Query<HarnessQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
     let session_id = query.session_id();
+    // Threads and turns are stored under the session. In one that does not
+    // exist the first turn would run from memory and nothing after it would
+    // be found, so the handshake is refused before anything runs.
+    match state.services.session.session_exists(&session_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return ServerError::NotFound(format!("session '{session_id}' not found"))
+                .into_response();
+        }
+        Err(error) => return ServerError::from(error).into_response(),
+    }
+
     let service = state.services.harness.clone();
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(rejection) => return rejection.into_response(),
+    };
     ws.protocols([SLAB_WS_PROTOCOL])
         .on_upgrade(move |socket| run_harness_socket(socket, state, service, session_id))
 }
