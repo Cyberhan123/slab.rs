@@ -20,8 +20,8 @@ use tracing::{info, warn};
 
 use crate::domain::models::{
     GgmlLlamaLoadConfig, GgmlLlamaLoadMetadata, GgmlLlamaQuantizeInput, GgmlLlamaQuantizeOutput,
-    TextGenerationMetadata, TextGenerationStreamEvent, TextGenerationUsage,
-    TextPromptTokensDetails, TextStopMetadata,
+    TextGenerationImagePart, TextGenerationMetadata, TextGenerationStreamEvent,
+    TextGenerationUsage, TextPromptTokensDetails, TextStopMetadata,
 };
 
 use super::kv_cache_store::{CachedSession, KvCacheStore, ModelFingerprint};
@@ -228,6 +228,9 @@ struct PreparedSession {
     delta_prompt: String,
     full_prompt: String,
     cached_tokens: u32,
+    /// The images behind the markers in `delta_prompt`: the whole request
+    /// list on a full prefill, only the new ones behind a restored snapshot.
+    image_parts: Vec<TextGenerationImagePart>,
 }
 
 fn plan_session_reuse(
@@ -317,6 +320,29 @@ async fn restore_or_create_session<'a>(
             Ok((create_session().await?, full_prompt.to_owned(), 0))
         }
         SnapshotStart::Failed(error) => Err(error),
+    }
+}
+
+/// The images a turn still has to decode before generating.
+///
+/// A full prefill decodes every image in the request. When a snapshot is
+/// restored, the images behind the markers in the cached prefix are already in
+/// the KV cache, and `mtmd_tokenize` wants exactly one bitmap per marker left
+/// in the delta prompt: only the last images of the list are handed over. More
+/// markers in the delta than images in the list is not a slice to take; the
+/// list goes as it is and mtmd reports the mismatch.
+fn images_to_prefill<'a>(
+    delta_prompt: &str,
+    full_prompt: &str,
+    image_parts: &'a [TextGenerationImagePart],
+) -> &'a [TextGenerationImagePart] {
+    if delta_prompt == full_prompt {
+        return image_parts;
+    }
+    let markers = delta_prompt.matches(MTMD_MEDIA_SENTINEL).count();
+    match image_parts.len().checked_sub(markers) {
+        Some(first_new) => &image_parts[first_new..],
+        None => image_parts,
     }
 }
 
@@ -797,6 +823,7 @@ impl GGMLLlamaEngine {
                 key: None,
                 sid: None,
                 delta_prompt: full_prompt.clone(),
+                image_parts: request.image_parts.clone(),
                 full_prompt,
                 cached_tokens: 0,
             });
@@ -889,7 +916,18 @@ impl GGMLLlamaEngine {
             }
         };
 
-        Ok(PreparedSession { key: Some(key), sid, delta_prompt, full_prompt, cached_tokens })
+        // Only the markers left in the delta still need a bitmap.
+        let image_parts =
+            images_to_prefill(&delta_prompt, &full_prompt, &request.image_parts).to_vec();
+
+        Ok(PreparedSession {
+            key: Some(key),
+            sid,
+            delta_prompt,
+            image_parts,
+            full_prompt,
+            cached_tokens,
+        })
     }
 
     fn build_usage(
@@ -999,7 +1037,7 @@ impl GGMLLlamaEngine {
                 gbnf,
                 request.ignore_eos,
                 &logit_bias,
-                &request.image_parts,
+                &prepared.image_parts,
                 thinking_budget,
             )
             .await
@@ -1124,7 +1162,7 @@ impl GGMLLlamaEngine {
                 gbnf,
                 request.ignore_eos,
                 &logit_bias,
-                &request.image_parts,
+                &prepared.image_parts,
                 thinking_budget,
             )
             .await
@@ -1988,8 +2026,9 @@ mod tests {
     use slab_utils::thinking_markers::{ParsedThinkingOutput, parse_thinking_output};
 
     use super::{
-        GGMLLlamaEngineError, LlamaDispatchRequest, SESSION_BINDING_BUSY_TTL, SessionBinding,
-        SessionReusePlan, SnapshotStart, ThinkingDelta, ThinkingStreamState, llama_request_payload,
+        GGMLLlamaEngineError, LlamaDispatchRequest, MTMD_MEDIA_SENTINEL, SESSION_BINDING_BUSY_TTL,
+        SessionBinding, SessionReusePlan, SnapshotStart, TextGenerationImagePart, ThinkingDelta,
+        ThinkingStreamState, images_to_prefill, llama_request_payload,
         parse_generated_thinking_output, plan_session_reuse, restore_or_create_session,
     };
     use crate::infra::backends::ggml;
@@ -2063,6 +2102,91 @@ mod tests {
         assert!(
             !discarded.load(Ordering::SeqCst),
             "a failure unrelated to the snapshot must not drop it"
+        );
+    }
+
+    fn image(id: u8) -> TextGenerationImagePart {
+        TextGenerationImagePart { data: vec![id], mime_type: Some("image/png".to_owned()) }
+    }
+
+    /// The first byte of every image in `parts`, enough to tell them apart.
+    fn image_ids(parts: &[TextGenerationImagePart]) -> Vec<u8> {
+        parts.iter().map(|part| part.data[0]).collect()
+    }
+
+    #[test]
+    fn only_the_images_behind_the_uncached_markers_are_prefilled() {
+        let full_prompt =
+            format!("a{MTMD_MEDIA_SENTINEL}b{MTMD_MEDIA_SENTINEL}c{MTMD_MEDIA_SENTINEL}d");
+        let one_new = format!("{MTMD_MEDIA_SENTINEL}d");
+        let two_new = format!("{MTMD_MEDIA_SENTINEL}c{MTMD_MEDIA_SENTINEL}d");
+        let images = [image(1), image(2), image(3)];
+        let cases = [
+            ("a full prefill decodes every image", full_prompt.as_str(), vec![1, 2, 3]),
+            ("every image is in the cached prefix", "d", vec![]),
+            ("one image is new", one_new.as_str(), vec![3]),
+            ("two images never made it into a snapshot", two_new.as_str(), vec![2, 3]),
+        ];
+
+        for (name, delta_prompt, expected) in cases {
+            assert_eq!(
+                image_ids(images_to_prefill(delta_prompt, &full_prompt, &images)),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn more_markers_than_images_leave_the_list_for_mtmd_to_report() {
+        let prompt = format!("a{MTMD_MEDIA_SENTINEL}{MTMD_MEDIA_SENTINEL}b");
+        assert_eq!(image_ids(images_to_prefill(&prompt, &prompt, &[image(9)])), [9]);
+        assert!(images_to_prefill(&prompt, &prompt, &[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rejected_snapshot_prefills_every_image_again() {
+        let full_prompt = format!("a{MTMD_MEDIA_SENTINEL}b{MTMD_MEDIA_SENTINEL}c");
+        let images = [image(1), image(2)];
+
+        let (_, delta_prompt, _) = restore_or_create_session(
+            &full_prompt,
+            format!("{MTMD_MEDIA_SENTINEL}c"),
+            12,
+            || {},
+            SnapshotStart::Rejected,
+            || async { Ok(7_u64) }.boxed(),
+        )
+        .await
+        .expect("the turn must continue on a fresh session");
+
+        assert_eq!(
+            image_ids(images_to_prefill(&delta_prompt, &full_prompt, &images)),
+            [1, 2],
+            "a fresh session holds none of the images"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restored_snapshot_prefills_only_the_new_images() {
+        let full_prompt = format!("a{MTMD_MEDIA_SENTINEL}b{MTMD_MEDIA_SENTINEL}c");
+        let images = [image(1), image(2)];
+
+        let (_, delta_prompt, _) = restore_or_create_session(
+            &full_prompt,
+            format!("{MTMD_MEDIA_SENTINEL}c"),
+            12,
+            || {},
+            SnapshotStart::Started(5),
+            || async { Ok(9_u64) }.boxed(),
+        )
+        .await
+        .expect("the snapshot loads");
+
+        assert_eq!(
+            image_ids(images_to_prefill(&delta_prompt, &full_prompt, &images)),
+            [2],
+            "mtmd needs exactly one bitmap per marker left in the delta"
         );
     }
 
