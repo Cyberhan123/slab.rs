@@ -114,7 +114,7 @@ pub fn register(
         let llama_engine = load_llama_engine(path, config.kv_cache_dir.clone())?;
         resource_manager.register_backend("ggml.llama", move |shared_rx, control_tx| {
             spawn_ggml_llama_backend(shared_rx, control_tx, Some(Arc::clone(&llama_engine)));
-        });
+        })?;
     }
 
     if let Some(path) = config.whisper_lib_dir.as_deref() {
@@ -129,7 +129,7 @@ pub fn register(
                 let worker_engine = worker_engines.next().unwrap_or(None);
                 WhisperWorker::new(worker_engine, peer_bus)
             });
-        });
+        })?;
     }
 
     if let Some(path) = config.parakeet_lib_dir.as_deref() {
@@ -144,7 +144,7 @@ pub fn register(
                 let worker_engine = worker_engines.next().unwrap_or(None);
                 ParakeetWorker::new(worker_engine, peer_bus)
             });
-        });
+        })?;
     }
 
     if let Some(path) = config.diffusion_lib_dir.as_deref() {
@@ -159,7 +159,7 @@ pub fn register(
                 let worker_engine = worker_engines.next().unwrap_or(None);
                 DiffusionWorker::new(worker_engine, peer_bus)
             });
-        });
+        })?;
     }
 
     Ok(())
