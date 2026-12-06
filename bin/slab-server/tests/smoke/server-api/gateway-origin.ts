@@ -4,7 +4,7 @@ import {
   startSlabServerHarness,
   type SlabServerTestHarness
 } from "../../support/slab-server";
-import { externalBaseUrl, sendRaw } from "./shared";
+import { createSmokeSession, externalBaseUrl, sendRaw } from "./shared";
 
 const WEB_SOCKET_ENTRIES = [
   "/v1/agents/harness?session=smoke",
@@ -18,6 +18,7 @@ const WEB_SOCKET_ENTRIES = [
 export function registerGatewayOriginSmoke(): void {
   describe("slab-server gateway origin and host checks smoke", () => {
     let server: SlabServerTestHarness | undefined;
+    let harnessSessionId: string;
 
     beforeAll(async () => {
       if (externalBaseUrl) {
@@ -25,6 +26,10 @@ export function registerGatewayOriginSmoke(): void {
       }
 
       server = await startSlabServerHarness({});
+
+      // The harness socket refuses a session that does not exist, so an
+      // accepted handshake has to name a real one.
+      harnessSessionId = await createSmokeSession(server);
     });
 
     afterAll(async () => {
@@ -78,11 +83,11 @@ export function registerGatewayOriginSmoke(): void {
     it.skipIf(Boolean(externalBaseUrl))(
       "accepts a WebSocket handshake from the app shells and from clients without an Origin",
       async () => {
-        const harness = (session: string) => `/v1/agents/harness?session=${session}`;
+        const harness = `/v1/agents/harness?session=${harnessSessionId}`;
         const handshakes = await Promise.all([
-          sendRaw(server!.baseUrl, harness("smoke-no-origin"), {}, true),
-          sendRaw(server!.baseUrl, harness("smoke-desktop"), { Origin: "http://localhost:1420" }, true),
-          sendRaw(server!.baseUrl, harness("smoke-web"), { Origin: "http://localhost:1430" }, true)
+          sendRaw(server!.baseUrl, harness, {}, true),
+          sendRaw(server!.baseUrl, harness, { Origin: "http://localhost:1420" }, true),
+          sendRaw(server!.baseUrl, harness, { Origin: "http://localhost:1430" }, true)
         ]);
 
         expect(handshakes.map((handshake) => handshake.status)).toEqual([101, 101, 101]);
