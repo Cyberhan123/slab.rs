@@ -132,6 +132,7 @@ mod tests {
             admin_api_token: Some("test-admin-token".to_owned()),
             cors_allowed_origins: Vec::new(),
             workspace_root: None,
+            settings_overlay_path: None,
             extra_providers: Vec::new(),
         })
         .await;
