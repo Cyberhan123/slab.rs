@@ -117,43 +117,48 @@ pub fn build_exec_policy_engine(
     workspace_root: Option<PathBuf>,
 ) -> Arc<dyn ExecPolicyPort> {
     let store = Arc::new(DbRuleStore::new(rules_dir.clone(), db));
-    let rules = load_rules_sync(&rules_dir, workspace_root.as_deref());
+    let (workspace_rules, global_rules) =
+        load_rule_partitions(&rules_dir, workspace_root.as_deref());
     let policy_rules = load_policy_rules_sync(&rules_dir);
-    Arc::new(ExecPolicyEngine::new(baseline, rules, store).with_policy_rules(policy_rules))
+    Arc::new(
+        ExecPolicyEngine::new(baseline, global_rules, store)
+            .with_workspace_rules(workspace_root.as_deref(), workspace_rules)
+            .with_policy_rules(policy_rules),
+    )
 }
 
-/// Synchronously load `default.rules` + the current workspace's
-/// `hash-<workspace>.rules` (workspace rules first, so the more specific set
-/// wins on first-match). Missing files are treated as empty.
-fn load_rules_sync(
+/// Read the two user rule partitions of `rules_dir` for the workspace at
+/// `workspace_root`: its `hash-<workspace>.rules`, then the global
+/// `default.rules`. Missing files are treated as empty; a file that does not
+/// parse is skipped with a warning, the way it always was at startup. Read at
+/// startup and again whenever the open workspace changes
+/// (`AgentRuntimeReloader::refresh_workspace_tools`).
+pub(crate) fn load_rule_partitions(
     rules_dir: &std::path::Path,
     workspace_root: Option<&std::path::Path>,
-) -> RuleSet {
-    let mut rules = RuleSet::default();
+) -> (RuleSet, RuleSet) {
+    let mut workspace_rules = RuleSet::default();
 
     if let Some(root) = workspace_root {
         let path = rules_dir.join(slab_exec_policy::workspace_rules_filename(root));
         if path.exists() {
             match RuleSet::from_file(&path) {
-                Ok(ws_rules) => rules = ws_rules,
+                Ok(rules) => workspace_rules = rules,
                 Err(error) => warn!(error = %error, ?path, "failed to load workspace rules"),
             }
         }
     }
 
+    let mut global_rules = RuleSet::default();
     let default_path = rules_dir.join("default.rules");
     if default_path.exists() {
         match RuleSet::from_file(&default_path) {
-            Ok(default_rules) => {
-                for rule in default_rules.rules() {
-                    rules.append(rule.clone());
-                }
-            }
+            Ok(rules) => global_rules = rules,
             Err(error) => warn!(error = %error, ?default_path, "failed to load default rules"),
         }
     }
 
-    rules
+    (workspace_rules, global_rules)
 }
 
 const POLICY_RULES_FILE: &str = "policy.rules";

@@ -492,10 +492,12 @@ fn parse_responses_tool_calls(value: &Value) -> Vec<ParsedToolCall> {
 struct ResponsesFunctionToolCall {
     #[serde(rename = "type")]
     _call_type: ResponsesFunctionToolCallType,
-    call_id: String,
+    /// Required, but only as part of the shape: a parsed call never takes the
+    /// id the model wrote, see [`parsed_call_id`].
+    #[serde(rename = "call_id")]
+    _call_id: String,
     name: String,
     arguments: String,
-    id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -510,15 +512,11 @@ fn parse_responses_function_call(value: &Value) -> Option<ParsedToolCall> {
     if name.is_empty() {
         return None;
     }
-    let id = if call.call_id.trim().is_empty() {
-        call.id
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| Uuid::new_v4().to_string())
-    } else {
-        call.call_id
-    };
-
-    Some(ParsedToolCall { id, name, arguments: normalize_arguments(call.arguments) })
+    Some(ParsedToolCall {
+        id: parsed_call_id(),
+        name,
+        arguments: normalize_arguments(call.arguments),
+    })
 }
 
 fn parse_qwen_tool_call_output(content: &str) -> RenderedToolCallOutput {
@@ -580,7 +578,7 @@ fn parse_qwen_tool_call_block(block: &str) -> Option<ParsedToolCall> {
     let arguments = parse_qwen_parameters(function_body)?;
 
     Some(ParsedToolCall {
-        id: Uuid::new_v4().to_string(),
+        id: parsed_call_id(),
         name: name.to_owned(),
         arguments: serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_owned()),
     })
@@ -598,16 +596,17 @@ fn parse_qwen_json_tool_call_block(block: &str) -> Option<ParsedToolCall> {
         Value::String(text) => normalize_arguments(text),
         other => serde_json::to_string(&other).ok()?,
     };
-    let id = object
-        .get("call_id")
-        .or_else(|| object.get("id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    Some(ParsedToolCall { id: parsed_call_id(), name: name.to_owned(), arguments })
+}
 
-    Some(ParsedToolCall { id, name: name.to_owned(), arguments })
+/// The id of a tool call parsed from model text: always a fresh UUID. Models
+/// repeat the ids they write (`call_1` in every turn is common), and the id is
+/// what a pending approval and the unanswered-call repair are keyed by, so a
+/// repeat would read as "already handled". The native tool calls of cloud
+/// providers are different: they keep the provider's id, which the provider
+/// expects back.
+fn parsed_call_id() -> String {
+    Uuid::new_v4().to_string()
 }
 
 fn parse_qwen_parameters(mut input: &str) -> Option<Value> {
@@ -649,10 +648,36 @@ mod tests {
         );
 
         assert_eq!(parsed.tool_calls.len(), 1);
-        assert_eq!(parsed.tool_calls[0].id, "call-1");
+        assert!(
+            Uuid::parse_str(&parsed.tool_calls[0].id).is_ok(),
+            "a parsed call has an id of its own"
+        );
         assert_eq!(parsed.tool_calls[0].name, "echo");
         assert_eq!(parsed.tool_calls[0].arguments, r#"{"message":"hello"}"#);
         assert!(parsed.content.is_none());
+    }
+
+    // RUN-01: a model that repeats its call ids across turns must not be able
+    // to make two internal tool calls share one id, so a parsed call never
+    // adopts the id the model wrote.
+    #[test]
+    fn a_call_id_written_by_the_model_is_never_adopted() {
+        for output in [
+            r#"{"output":[{"type":"function_call","call_id":"call-1","name":"echo","arguments":"{\"message\":\"one\"}"}]}"#,
+            r#"{"output":[{"type":"function_call","call_id":"","id":"call-1","name":"echo","arguments":"{}"}]}"#,
+            r#"<tool_call>{"name":"echo","call_id":"call-1","arguments":{"message":"one"}}</tool_call>"#,
+            r#"<tool_call>{"name":"echo","id":"call-1","arguments":{"message":"one"}}</tool_call>"#,
+        ] {
+            let first = parse_rendered_tool_call_output(output);
+            let second = parse_rendered_tool_call_output(output);
+
+            assert_eq!(first.tool_calls.len(), 1, "{output}");
+            assert_ne!(first.tool_calls[0].id, "call-1", "the model's id is not adopted: {output}");
+            assert_ne!(
+                second.tool_calls[0].id, first.tool_calls[0].id,
+                "every call gets its own id: {output}"
+            );
+        }
     }
 
     #[test]
@@ -889,7 +914,10 @@ mod tests {
         let completion = assembler.finish();
 
         assert_eq!(completion.tool_calls.len(), 1);
-        assert_eq!(completion.tool_calls[0].id, "call-1");
+        assert!(
+            Uuid::parse_str(&completion.tool_calls[0].id).is_ok(),
+            "a streamed text call has an id of its own too"
+        );
         assert_eq!(completion.tool_calls[0].name, "echo");
         assert_eq!(completion.unstreamed_text_delta, None);
     }

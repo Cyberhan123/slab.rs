@@ -168,7 +168,7 @@ async fn workspace_state(
         return Ok(Json(workspace_state_response(None, None)));
     };
     let root = canonical_workspace_root(root)?;
-    Ok(Json(workspace_state_response_for_root(state.as_ref(), &root)?))
+    Ok(Json(workspace_state_response_for_root(state.as_ref(), &root).await?))
 }
 
 #[utoipa::path(
@@ -217,7 +217,12 @@ async fn open_workspace(
         _ => None, // first open, or reopening the same workspace
     };
 
-    WorkspaceService::ensure_workspace_settings(&new_root)?;
+    let settings_path = WorkspaceService::ensure_workspace_settings(&new_root)?;
+    // Settings read from and written to the file of the workspace that is
+    // open, for processes started with an overlay (the desktop host starts one
+    // per workspace). Done before the root moves: an unreadable overlay
+    // aborts the switch like every other failure above.
+    state.services.settings.switch_workspace_overlay(Some(settings_path)).await?;
     state.set_workspace_root(Some(new_root.clone())).map_err(ServerError::Internal)?;
     // Re-point the live agent at the new root (sandbox-bound tools + the
     // thread context future threads spawn with). The migration above already
@@ -225,7 +230,7 @@ async fn open_workspace(
     // workspaces keep their frozen context.
     state.services.workspace_agent.refresh_workspace(Some(new_root.clone()));
 
-    let mut response = workspace_state_response_for_root(state.as_ref(), &new_root)?;
+    let mut response = workspace_state_response_for_root(state.as_ref(), &new_root).await?;
     response.migrated = migrated;
     Ok(Json(response))
 }
@@ -241,6 +246,7 @@ async fn open_workspace(
 async fn close_workspace(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<WorkspaceStateResponse>, ServerError> {
+    state.services.settings.switch_workspace_overlay(None).await?;
     state.set_workspace_root(None).map_err(ServerError::Internal)?;
     // Retire the agent's workspace-bound tools and thread context with it.
     state.services.workspace_agent.refresh_workspace(None);
@@ -634,7 +640,8 @@ async fn update_plugin_preference(
 ) -> Result<Json<WorkspaceStateResponse>, ServerError> {
     let root = active_workspace_root(state.as_ref())?;
     let config = WorkspaceService::update_workspace_plugin_preference(&root, &plugin_id, update)?;
-    Ok(Json(workspace_state_response(Some(workspace_info(state.as_ref(), &root)), Some(config))))
+    let info = workspace_info(state.as_ref(), &root).await;
+    Ok(Json(workspace_state_response(Some(info), Some(config))))
 }
 
 fn spawn_workspace_watcher(
@@ -797,43 +804,32 @@ fn same_workspace(a: &Path, b: &Path) -> bool {
     canonical(a) == canonical(b)
 }
 
-fn workspace_info(state: &AppState, root: &Path) -> WorkspaceInfoResponse {
+/// The overlay in effect, not the one the process started with: it follows the
+/// open workspace for processes started with one.
+async fn workspace_info(state: &AppState, root: &Path) -> WorkspaceInfoResponse {
     let config = &state.context.config;
     let workspace_settings_path = root.join(".slab").join("settings.json");
-    let configured_root = config.workspace_root.as_ref().and_then(|root| {
-        canonicalize_existing_preserving_symlinks(root)
-            .inspect_err(|error| {
-                tracing::warn!(
-                    workspace_root = %root.display(),
-                    %error,
-                    "failed to canonicalize configured workspace root"
-                );
-            })
-            .ok()
-    });
-    let settings_path = config
-        .settings_overlay_path
-        .as_ref()
-        .filter(|_| configured_root.as_deref() == Some(root))
-        .unwrap_or(&workspace_settings_path);
+    let overlay_path = state.context.pmid.settings_overlay_path().await;
+    let settings_path = overlay_path.as_deref().unwrap_or(&workspace_settings_path);
 
     WorkspaceInfoResponse {
         root_path: path_string(root),
         name: root.file_name().and_then(|name| name.to_str()).unwrap_or("Workspace").to_owned(),
         slab_dir: path_string(&root.join(".slab")),
         settings_path: path_string(settings_path),
-        settings_overlay_path: config.settings_overlay_path.as_deref().map(path_string),
+        settings_overlay_path: overlay_path.as_deref().map(path_string),
         model_config_dir: path_string(&config.model_config_dir),
         session_state_dir: config.session_state_dir.clone(),
     }
 }
 
-fn workspace_state_response_for_root(
+async fn workspace_state_response_for_root(
     state: &AppState,
     root: &Path,
 ) -> Result<WorkspaceStateResponse, ServerError> {
     let config = WorkspaceService::workspace_config(root)?;
-    Ok(workspace_state_response(Some(workspace_info(state, root)), Some(config)))
+    let info = workspace_info(state, root).await;
+    Ok(workspace_state_response(Some(info), Some(config)))
 }
 
 fn workspace_state_response(
@@ -960,7 +956,7 @@ mod route_tests {
     use slab_utils::path::absolute::canonicalize_existing_preserving_symlinks;
 
     use super::path_string;
-    use crate::api::test_support::{TestServer, TestServerOptions};
+    use crate::api::test_support::{TestResponse, TestServer, TestServerOptions};
 
     #[tokio::test]
     async fn workspace_state_reports_configured_root() {
@@ -1204,6 +1200,167 @@ mod route_tests {
             snapshot_has_migration_file(&snapshot_dir),
             "a migration-*.json snapshot should have been written"
         );
+    }
+
+    /// A server started the way the desktop host starts one for a workspace
+    /// opened at launch: settings are read from and written to that
+    /// workspace's `.slab/settings.json`.
+    async fn server_with_workspace_overlay(
+        workspace_root: &std::path::Path,
+    ) -> (TestServer, std::path::PathBuf) {
+        let overlay = slab_app_core::domain::services::WorkspaceService::ensure_workspace_settings(
+            workspace_root,
+        )
+        .expect("workspace settings");
+        let server = TestServer::new_with(TestServerOptions {
+            workspace_root: Some(workspace_root.to_path_buf()),
+            settings_overlay_path: Some(overlay.clone()),
+            ..Default::default()
+        })
+        .await;
+        (server, overlay)
+    }
+
+    async fn put_log_level(server: &TestServer, level: &str) -> TestResponse {
+        server
+            .put_json(
+                "/v1/settings/logging.level",
+                serde_json::json!({ "op": "set", "value": level }),
+            )
+            .await
+    }
+
+    fn read(path: &std::path::Path) -> String {
+        fs::read_to_string(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+    }
+
+    /// `logging.level` as a settings file stores it, base document or overlay.
+    fn log_level_in(path: &std::path::Path) -> Option<String> {
+        let value: serde_json::Value = serde_json::from_str(&read(path))
+            .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()));
+        value.pointer("/logging/level").and_then(serde_json::Value::as_str).map(str::to_owned)
+    }
+
+    // SVC-02: the overlay was fixed at startup, so after opening another
+    // workspace every setting was still written to the first workspace's file.
+    #[tokio::test]
+    async fn workspace_open_moves_the_settings_overlay_to_the_new_workspace() {
+        let workspace_a = tempfile::tempdir().expect("workspace a");
+        let workspace_b = tempfile::tempdir().expect("workspace b");
+        let (server, overlay_a) = server_with_workspace_overlay(workspace_a.path()).await;
+        let overlay_b = workspace_b.path().join(".slab").join("settings.json");
+
+        let response = put_log_level(&server, "debug").await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(log_level_in(&overlay_a).as_deref(), Some("debug"), "starts in A's file");
+
+        let response = server
+            .post_json("/v1/workspace/open", serde_json::json!({ "rootPath": workspace_b.path() }))
+            .await;
+        assert_eq!(response.status, StatusCode::OK);
+
+        let response = put_log_level(&server, "warn").await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(
+            log_level_in(&overlay_b).as_deref(),
+            Some("warn"),
+            "a setting saved after opening B must land in B's file, not A's"
+        );
+        assert_eq!(
+            log_level_in(&overlay_a).as_deref(),
+            Some("debug"),
+            "A's file must stay as it was"
+        );
+
+        // Reads follow the new overlay, and the workspace state names it.
+        let response = server.get("/v1/settings/logging.level").await;
+        assert_eq!(response.body["effective_value"], serde_json::json!("warn"));
+        let response = server.get("/v1/workspace").await;
+        assert_eq!(
+            response.body["current"]["settingsOverlayPath"],
+            serde_json::json!(overlay_b.display().to_string())
+        );
+    }
+
+    // Closing the workspace drops the overlay: settings go back to the base
+    // file until another workspace is opened.
+    #[tokio::test]
+    async fn workspace_close_drops_the_settings_overlay_until_the_next_open() {
+        let workspace_a = tempfile::tempdir().expect("workspace a");
+        let workspace_b = tempfile::tempdir().expect("workspace b");
+        let (server, overlay_a) = server_with_workspace_overlay(workspace_a.path()).await;
+        let base = server.state.context.config.settings_path.clone();
+
+        assert_eq!(
+            server
+                .post_json(
+                    "/v1/workspace/open",
+                    serde_json::json!({ "rootPath": workspace_b.path() })
+                )
+                .await
+                .status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            server.post_json("/v1/workspace/close", serde_json::json!({})).await.status,
+            StatusCode::OK
+        );
+
+        let response = put_log_level(&server, "error").await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(
+            log_level_in(&base).as_deref(),
+            Some("error"),
+            "with no workspace open the base file is written"
+        );
+        let overlay_b = workspace_b.path().join(".slab").join("settings.json");
+        assert_eq!(log_level_in(&overlay_b), None, "B's file is not written after the close");
+        assert_eq!(log_level_in(&overlay_a), None, "A's file is not written after the close");
+
+        // Opening a workspace again brings its overlay back.
+        assert_eq!(
+            server
+                .post_json(
+                    "/v1/workspace/open",
+                    serde_json::json!({ "rootPath": workspace_b.path() })
+                )
+                .await
+                .status,
+            StatusCode::OK
+        );
+        assert_eq!(put_log_level(&server, "trace").await.status, StatusCode::OK);
+        assert_eq!(log_level_in(&overlay_b).as_deref(), Some("trace"));
+        assert_eq!(log_level_in(&base).as_deref(), Some("error"), "the base file keeps its value");
+    }
+
+    // A server without an overlay keeps reading and writing its base file
+    // whatever workspace is opened.
+    #[tokio::test]
+    async fn workspace_open_leaves_the_base_settings_in_charge_without_an_overlay() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let server = TestServer::new().await;
+        let base = server.state.context.config.settings_path.clone();
+
+        assert_eq!(
+            server
+                .post_json(
+                    "/v1/workspace/open",
+                    serde_json::json!({ "rootPath": workspace.path() })
+                )
+                .await
+                .status,
+            StatusCode::OK
+        );
+        assert_eq!(put_log_level(&server, "debug").await.status, StatusCode::OK);
+        assert_eq!(log_level_in(&base).as_deref(), Some("debug"));
+        let overlay = workspace.path().join(".slab").join("settings.json");
+        assert_eq!(
+            log_level_in(&overlay),
+            None,
+            "the workspace file is not written without an overlay"
+        );
+        let response = server.get("/v1/workspace").await;
+        assert!(response.body["current"]["settingsOverlayPath"].is_null());
     }
 
     /// True if `dir` contains a `migration-*.json` session snapshot.

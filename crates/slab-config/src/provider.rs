@@ -21,10 +21,9 @@ use std::os::unix::fs::PermissionsExt;
 
 #[derive(Debug, Clone)]
 pub struct SettingsDocumentProvider {
-    path: PathBuf,
+    /// The base settings file, always read.
     base_path: PathBuf,
     default_document: Arc<StdRwLock<SettingsDocument>>,
-    overlay_path: Option<PathBuf>,
     state: Arc<RwLock<SettingsRuntimeState>>,
 }
 
@@ -34,6 +33,9 @@ struct SettingsRuntimeState {
     overlay: Option<Value>,
     warnings: Vec<String>,
     fingerprints: SettingsFileFingerprints,
+    /// The overlay file in effect, and so the file settings are written to
+    /// while it is set. Swapped when the open workspace changes.
+    overlay_path: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -118,24 +120,56 @@ impl SettingsDocumentProvider {
         .map_err(|error| {
             ConfigError::Internal(format!("settings loader task failed: {error}"))
         })??;
-        let write_path = overlay_path.clone().unwrap_or_else(|| path.clone());
 
         Ok(Self {
-            path: write_path,
             base_path: path,
             default_document: Arc::new(StdRwLock::new(loaded.default_document)),
-            overlay_path,
-            state: Arc::new(RwLock::new(loaded.state)),
+            state: Arc::new(RwLock::new(SettingsRuntimeState { overlay_path, ..loaded.state })),
         })
+    }
+
+    /// The file settings are written to: the overlay in effect, else the base
+    /// file.
+    pub async fn path(&self) -> PathBuf {
+        self.overlay_path().await.unwrap_or_else(|| self.base_path.clone())
+    }
+
+    /// The overlay file in effect, if any.
+    pub async fn overlay_path(&self) -> Option<PathBuf> {
+        self.state.read().await.overlay_path.clone()
+    }
+
+    /// Make `overlay_path` the overlay in effect (`None`: none — settings are
+    /// read from and written to the base file alone) and reload the document
+    /// from it right away. The base file is loaded the way it is at startup,
+    /// so a corrupt one is recovered here too. An overlay that cannot be read
+    /// leaves everything as it was. Every holder of this provider shares the
+    /// new source.
+    pub async fn set_overlay_path(&self, overlay_path: Option<PathBuf>) -> Result<(), ConfigError> {
+        let base_path = self.base_path.clone();
+        let loaded_path = overlay_path.clone();
+        let loaded = tokio::task::spawn_blocking(move || {
+            load_runtime_state(&base_path, loaded_path.as_deref())
+        })
+        .await
+        .map_err(|error| {
+            ConfigError::Internal(format!("settings loader task failed: {error}"))
+        })??;
+
+        let mut state = self.state.write().await;
+        *self.default_document.write().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            loaded.default_document;
+        state.document = loaded.state.document;
+        state.overlay = loaded.state.overlay;
+        state.warnings = loaded.state.warnings;
+        state.fingerprints = loaded.state.fingerprints;
+        state.overlay_path = overlay_path;
+        Ok(())
     }
 
     pub async fn document(&self) -> SettingsDocument {
         self.refresh_if_changed().await;
         self.state.read().await.document.clone()
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     pub async fn warnings(&self) -> Vec<String> {
@@ -158,10 +192,10 @@ impl SettingsDocumentProvider {
         path: &str,
         command: UpdateSettingCommand,
     ) -> Result<SettingValue, ConfigError> {
-        self.refresh_if_changed().await;
         let mut state = self.state.write().await;
-        if self.overlay_path.is_some() {
-            return self.update_overlay(&mut state, path, command);
+        self.reload_if_changed(&mut state).await;
+        if let Some(overlay_path) = state.overlay_path.clone() {
+            return self.update_overlay(&overlay_path, &mut state, path, command);
         }
 
         let mut next_settings = state.document.clone();
@@ -182,32 +216,38 @@ impl SettingsDocumentProvider {
         apply_dynamic_defaults(&self.base_path, &mut next_settings);
         let next_value = setting_value(&next_settings, path)?;
 
-        write_settings_document_file(&self.path, &next_settings)?;
+        write_settings_document_file(&self.base_path, &next_settings)?;
         state.document = next_settings;
         state.fingerprints =
-            settings_file_fingerprints(&self.base_path, self.overlay_path.as_deref())?;
+            settings_file_fingerprints(&self.base_path, state.overlay_path.as_deref())?;
 
         Ok(next_value)
     }
 
     async fn refresh_if_changed(&self) {
+        let mut state = self.state.write().await;
+        self.reload_if_changed(&mut state).await;
+    }
+
+    /// Reload both files when either changed on disk since the last read. Runs
+    /// with the state lock held, so a write and a reload never interleave.
+    async fn reload_if_changed(&self, state: &mut SettingsRuntimeState) {
         let next_fingerprints =
-            match settings_file_fingerprints(&self.base_path, self.overlay_path.as_deref()) {
+            match settings_file_fingerprints(&self.base_path, state.overlay_path.as_deref()) {
                 Ok(fingerprints) => fingerprints,
                 Err(error) => {
-                    let mut state = self.state.write().await;
                     state.warnings =
                         vec![format!("Failed to inspect settings files for reload: {error}")];
                     return;
                 }
             };
 
-        if self.state.read().await.fingerprints == next_fingerprints {
+        if state.fingerprints == next_fingerprints {
             return;
         }
 
         let base_path = self.base_path.clone();
-        let overlay_path = self.overlay_path.clone();
+        let overlay_path = state.overlay_path.clone();
         let loaded = tokio::task::spawn_blocking(move || {
             load_runtime_state_with_policy(
                 &base_path,
@@ -221,21 +261,18 @@ impl SettingsDocumentProvider {
             Ok(Ok(loaded)) => {
                 *self.default_document.write().unwrap_or_else(|poisoned| poisoned.into_inner()) =
                     loaded.default_document;
-                let mut state = self.state.write().await;
                 state.document = loaded.state.document;
                 state.overlay = loaded.state.overlay;
                 state.warnings = loaded.state.warnings;
                 state.fingerprints = loaded.state.fingerprints;
             }
             Ok(Err(error)) => {
-                let mut state = self.state.write().await;
                 state.fingerprints = next_fingerprints;
                 state.warnings = vec![format!(
                     "Failed to reload settings after external file change; using last valid settings: {error}"
                 )];
             }
             Err(error) => {
-                let mut state = self.state.write().await;
                 state.fingerprints = next_fingerprints;
                 state.warnings = vec![format!(
                     "Failed to reload settings after external file change; using last valid settings: {error}"
@@ -246,6 +283,7 @@ impl SettingsDocumentProvider {
 
     fn update_overlay(
         &self,
+        write_path: &Path,
         state: &mut SettingsRuntimeState,
         path: &str,
         command: UpdateSettingCommand,
@@ -267,11 +305,10 @@ impl SettingsDocumentProvider {
 
                 set_json_path(&mut overlay, path, requested_value.try_into_json_value()?)?;
                 prune_empty_objects(&mut overlay);
-                write_json_value_file(&self.path, &overlay)?;
+                write_json_value_file(write_path, &overlay)?;
                 state.document = next_settings;
                 state.overlay = Some(overlay);
-                state.fingerprints =
-                    settings_file_fingerprints(&self.base_path, self.overlay_path.as_deref())?;
+                state.fingerprints = settings_file_fingerprints(&self.base_path, Some(write_path))?;
 
                 Ok(next_value)
             }
@@ -284,11 +321,10 @@ impl SettingsDocumentProvider {
                     merged_settings_document(&default_document, &overlay, &self.base_path)?;
                 let next_value = setting_value(&next_settings, path)?;
 
-                write_json_value_file(&self.path, &overlay)?;
+                write_json_value_file(write_path, &overlay)?;
                 state.document = next_settings;
                 state.overlay = Some(overlay);
-                state.fingerprints =
-                    settings_file_fingerprints(&self.base_path, self.overlay_path.as_deref())?;
+                state.fingerprints = settings_file_fingerprints(&self.base_path, Some(write_path))?;
 
                 Ok(next_value)
             }
@@ -328,6 +364,9 @@ fn load_runtime_state_with_policy(
             overlay: Some(overlay),
             warnings: base_state.warnings,
             fingerprints: SettingsFileFingerprints::default(),
+            // Recorded by the caller, which knows whether this is the
+            // startup overlay or one set for the open workspace.
+            overlay_path: None,
         },
     };
     loaded.state.fingerprints = settings_file_fingerprints(path, Some(overlay_path))?;
@@ -348,6 +387,7 @@ fn load_base_runtime_state(
             overlay: None,
             warnings: Vec::new(),
             fingerprints: SettingsFileFingerprints::default(),
+            overlay_path: None,
         });
     }
 
@@ -366,6 +406,7 @@ fn load_base_runtime_state(
                         overlay: None,
                         warnings: vec![warning],
                         fingerprints: SettingsFileFingerprints::default(),
+                        overlay_path: None,
                     })
                 }
                 CorruptSettingsFilePolicy::PreserveLastValid => Err(ConfigError::BadRequest(
@@ -400,6 +441,7 @@ fn load_base_runtime_state(
             overlay: None,
             warnings: Vec::new(),
             fingerprints: SettingsFileFingerprints::default(),
+            overlay_path: None,
         });
     }
 
@@ -1059,9 +1101,193 @@ mod tests {
                 .expect("provider");
         let document = provider.document().await;
 
-        assert_eq!(provider.path(), overlay_path.as_path());
+        assert_eq!(provider.path().await, overlay_path);
         assert_eq!(document.logging.level, "debug");
         assert_eq!(provider.default_document().logging.level, "warn");
+
+        let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    fn write_overlay(path: &Path, level: &str) {
+        ensure_settings_parent_dir(path).expect("overlay dir");
+        fs::write(
+            path,
+            serde_json::to_string_pretty(&json!({ "logging": { "level": level } }))
+                .expect("serialize"),
+        )
+        .expect("write overlay");
+    }
+
+    async fn set_level(provider: &SettingsDocumentProvider, level: &str) {
+        provider
+            .update(
+                "logging.level",
+                UpdateSettingCommand {
+                    op: UpdateSettingOperation::Set,
+                    value: Some(json!(level).into()),
+                },
+            )
+            .await
+            .expect("set");
+    }
+
+    fn read_json(path: &Path) -> Value {
+        serde_json::from_str(&fs::read_to_string(path).expect("file")).expect("json")
+    }
+
+    #[tokio::test]
+    async fn set_overlay_path_moves_reads_and_writes_to_the_new_overlay() {
+        let path = temp_settings_path();
+        let overlay_a = path.parent().expect("parent").join("a").join("settings.json");
+        let overlay_b = path.parent().expect("parent").join("b").join("settings.json");
+        let provider = SettingsDocumentProvider::load(path.clone()).await.expect("provider");
+        write_overlay(&overlay_a, "debug");
+        write_overlay(&overlay_b, "warn");
+
+        provider.set_overlay_path(Some(overlay_a.clone())).await.expect("switch to a");
+        assert_eq!(provider.value("logging.level").await.expect("value"), json!("debug").into());
+
+        provider.set_overlay_path(Some(overlay_b.clone())).await.expect("switch to b");
+        assert_eq!(provider.overlay_path().await, Some(overlay_b.clone()));
+        assert_eq!(provider.value("logging.level").await.expect("value"), json!("warn").into());
+
+        set_level(&provider, "error").await;
+
+        assert_eq!(read_json(&overlay_b), json!({ "logging": { "level": "error" } }));
+        assert_eq!(read_json(&overlay_a), json!({ "logging": { "level": "debug" } }));
+        assert_eq!(
+            read_json(&path).pointer("/logging/level").and_then(Value::as_str),
+            Some("info")
+        );
+
+        let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[tokio::test]
+    async fn set_overlay_path_to_none_reads_and_writes_the_base_file() {
+        let path = temp_settings_path();
+        let overlay_a = path.parent().expect("parent").join("a").join("settings.json");
+        let mut base_document = SettingsDocument::default();
+        base_document.logging.level = "info".to_owned();
+        ensure_settings_parent_dir(&path).expect("base dir");
+        fs::write(&path, serde_json::to_string_pretty(&base_document).expect("serialize"))
+            .expect("write base");
+        write_overlay(&overlay_a, "debug");
+        let provider =
+            SettingsDocumentProvider::load_with_overlay(path.clone(), Some(overlay_a.clone()))
+                .await
+                .expect("provider");
+        assert_eq!(provider.value("logging.level").await.expect("value"), json!("debug").into());
+
+        provider.set_overlay_path(None).await.expect("drop overlay");
+
+        assert_eq!(provider.overlay_path().await, None);
+        assert_eq!(provider.path().await, path);
+        assert_eq!(provider.value("logging.level").await.expect("value"), json!("info").into());
+
+        set_level(&provider, "error").await;
+
+        assert_eq!(
+            read_json(&path).pointer("/logging/level").and_then(Value::as_str),
+            Some("error")
+        );
+        assert_eq!(read_json(&overlay_a), json!({ "logging": { "level": "debug" } }));
+
+        let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[tokio::test]
+    async fn set_overlay_path_without_a_file_reads_the_base_document() {
+        let path = temp_settings_path();
+        let overlay_a = path.parent().expect("parent").join("a").join("settings.json");
+        let overlay_b = path.parent().expect("parent").join("b").join("settings.json");
+        write_overlay(&overlay_a, "debug");
+        let provider =
+            SettingsDocumentProvider::load_with_overlay(path.clone(), Some(overlay_a.clone()))
+                .await
+                .expect("provider");
+
+        provider
+            .set_overlay_path(Some(overlay_b.clone()))
+            .await
+            .expect("switch to a workspace without settings yet");
+
+        assert_eq!(provider.value("logging.level").await.expect("value"), json!("info").into());
+        set_level(&provider, "warn").await;
+        assert_eq!(read_json(&overlay_b), json!({ "logging": { "level": "warn" } }));
+
+        let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[tokio::test]
+    async fn set_overlay_path_keeps_the_previous_source_when_the_overlay_is_unreadable() {
+        let path = temp_settings_path();
+        let overlay_a = path.parent().expect("parent").join("a").join("settings.json");
+        let overlay_b = path.parent().expect("parent").join("b").join("settings.json");
+        write_overlay(&overlay_a, "debug");
+        ensure_settings_parent_dir(&overlay_b).expect("overlay dir");
+        fs::write(&overlay_b, "{ not valid json").expect("corrupt overlay");
+        let provider =
+            SettingsDocumentProvider::load_with_overlay(path.clone(), Some(overlay_a.clone()))
+                .await
+                .expect("provider");
+
+        let error = provider
+            .set_overlay_path(Some(overlay_b.clone()))
+            .await
+            .expect_err("corrupt overlay must be refused");
+
+        assert!(matches!(error, ConfigError::BadRequest(_)), "{error}");
+        assert_eq!(provider.overlay_path().await, Some(overlay_a.clone()));
+        assert_eq!(provider.value("logging.level").await.expect("value"), json!("debug").into());
+
+        set_level(&provider, "error").await;
+        assert_eq!(read_json(&overlay_a), json!({ "logging": { "level": "error" } }));
+        assert_eq!(fs::read_to_string(&overlay_b).expect("corrupt overlay"), "{ not valid json");
+
+        let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[tokio::test]
+    async fn set_overlay_path_is_seen_by_every_holder_of_the_provider() {
+        let path = temp_settings_path();
+        let overlay_a = path.parent().expect("parent").join("a").join("settings.json");
+        let overlay_b = path.parent().expect("parent").join("b").join("settings.json");
+        write_overlay(&overlay_a, "debug");
+        write_overlay(&overlay_b, "warn");
+        let provider =
+            SettingsDocumentProvider::load_with_overlay(path.clone(), Some(overlay_a.clone()))
+                .await
+                .expect("provider");
+        let other_holder = provider.clone();
+
+        provider.set_overlay_path(Some(overlay_b.clone())).await.expect("switch to b");
+
+        assert_eq!(other_holder.overlay_path().await, Some(overlay_b.clone()));
+        assert_eq!(other_holder.value("logging.level").await.expect("value"), json!("warn").into());
+
+        let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[tokio::test]
+    async fn an_overlay_set_later_is_reloaded_when_its_file_changes() {
+        let path = temp_settings_path();
+        let overlay_a = path.parent().expect("parent").join("a").join("settings.json");
+        let overlay_b = path.parent().expect("parent").join("b").join("settings.json");
+        write_overlay(&overlay_a, "debug");
+        write_overlay(&overlay_b, "warn");
+        let provider =
+            SettingsDocumentProvider::load_with_overlay(path.clone(), Some(overlay_a.clone()))
+                .await
+                .expect("provider");
+        provider.set_overlay_path(Some(overlay_b.clone())).await.expect("switch to b");
+
+        // Same length and a later mtime: only the content tells the two apart.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        write_overlay(&overlay_b, "trace");
+
+        assert_eq!(provider.value("logging.level").await.expect("value"), json!("trace").into());
+        assert_eq!(provider.warnings().await, Vec::<String>::new());
 
         let _ = fs::remove_dir_all(path.parent().expect("parent"));
     }

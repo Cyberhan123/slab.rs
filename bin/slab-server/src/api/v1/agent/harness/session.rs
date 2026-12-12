@@ -12,7 +12,7 @@
 //! `session_id` is only a namespace key for [`HarnessService`], never an in-memory
 //! isolation boundary.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -235,6 +235,12 @@ impl HarnessSession {
     /// (returned in the resume result) plus the replay cover every event
     /// exactly once; other establish paths pass 0 (full replay).
     ///
+    /// The watermark sits after any approval or questionnaire the thread is
+    /// still waiting for, and a long history drops its oldest events, so the
+    /// replay alone does not always carry them. The pending requests the
+    /// replay left out are sent after it, as the same notifications; a client
+    /// that still holds them drops the repeat by item id.
+    ///
     /// slab-agent emits the harness protocol directly (`EventMsg`), so this
     /// consumes `EventMsg` only — no projection layer. The legacy
     /// `AgentEventKind` stream stays separate and feeds `/responses`.
@@ -259,10 +265,26 @@ impl HarnessSession {
         let notifier = self.inner.notifier.clone();
         let real_key = real_thread_id.clone();
         let handle = tokio::spawn(async move {
+            // Read the pending requests before subscribing: each was emitted
+            // before it was registered, so every one of them is either in the
+            // replay below or falls before the watermark — never only on the
+            // live receiver.
+            let pending = service.pending_requests(&real_thread_id);
             let subscription = service.subscribe_event_msgs_since(&real_thread_id, since);
 
+            let mut replayed = HashSet::new();
             for envelope in &subscription.replay {
+                if let Some(item_id) = request_item_id(&envelope.msg) {
+                    replayed.insert(item_id.to_owned());
+                }
                 let msg = rewrite_thread_id(envelope.msg.clone(), &harness_thread_id);
+                push_event(&notifier, &harness_thread_id, msg);
+            }
+            for request in pending {
+                if request_item_id(&request).is_some_and(|item_id| replayed.contains(item_id)) {
+                    continue;
+                }
+                let msg = rewrite_thread_id(request, &harness_thread_id);
                 push_event(&notifier, &harness_thread_id, msg);
             }
 
@@ -312,6 +334,17 @@ impl Drop for SessionInner {
         for (_, handle) in self.fanout_tasks.lock().expect("fanout task map poisoned").drain() {
             handle.abort();
         }
+    }
+}
+
+/// The item an approval or questionnaire request asks about — the id its
+/// pending entry is keyed by. `None` for every other event.
+fn request_item_id(msg: &EventMsg) -> Option<&str> {
+    match msg {
+        EventMsg::CommandExecutionRequestApproval(params) => Some(&params.item_id),
+        EventMsg::FileChangeRequestApproval(params) => Some(&params.item_id),
+        EventMsg::QuestionnaireRequestAnswer(params) => Some(&params.item_id),
+        _ => None,
     }
 }
 
@@ -595,6 +628,134 @@ mod tests {
             Notifier::new(outbound),
         );
         (session, notifications, server)
+    }
+
+    /// Collect the first approval notification that reaches the session's
+    /// outbound channel; `None` when nothing arrives in time.
+    async fn first_approval_notification(
+        notifications: &mut mpsc::UnboundedReceiver<JSONRPCMessage>,
+    ) -> Option<slab_jsonrpc::JSONRPCNotification> {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match notifications.recv().await {
+                    Some(JSONRPCMessage::Notification(notification))
+                        if notification.method == "item/commandExecution/requestApproval" =>
+                    {
+                        break Some(notification);
+                    }
+                    Some(_) => continue,
+                    None => break None,
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// A thread waiting for a decision on `call-1`, with output still in
+    /// flight after the request — the way a concurrent tool leaves it.
+    async fn stage_pending_approval(
+        hub: &slab_app_core::infra::agent::event_hub::AgentEventHub,
+        real: &str,
+    ) -> tokio::task::JoinHandle<slab_agent::port::ApprovalDecision> {
+        use slab_agent::port::AgentNotifyPort as _;
+        use slab_agent::protocol::{
+            AgentMessageDeltaParams, CommandExecutionRequestApprovalParams,
+            ThreadStatusChangedParams,
+        };
+
+        // Every real thread has announced itself before its first request.
+        hub.on_event_msg(
+            real,
+            &EventMsg::ThreadStatusChanged(ThreadStatusChangedParams {
+                thread_id: real.to_owned(),
+                status: "running".to_owned(),
+                reason: None,
+            }),
+        )
+        .await;
+        hub.on_event_msg(
+            real,
+            &EventMsg::CommandExecutionRequestApproval(CommandExecutionRequestApprovalParams {
+                thread_id: real.to_owned(),
+                turn_id: "0".to_owned(),
+                item_id: "call-1".to_owned(),
+                command: "sleep 30".to_owned(),
+                cwd: String::new(),
+                reason: None,
+                category: None,
+                allowed_scopes: Vec::new(),
+                plan_snapshot: None,
+            }),
+        )
+        .await;
+        let waiter = {
+            let hub = hub.clone();
+            let real = real.to_owned();
+            let descriptor = slab_agent::OperationDescriptor::read_only("shell".to_owned());
+            tokio::spawn(async move {
+                use slab_agent::ApprovalPort as _;
+                hub.request_approval(&real, "call-1", "shell", &descriptor, None).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        hub.on_event_msg(
+            real,
+            &EventMsg::AgentMessageDelta(AgentMessageDeltaParams {
+                thread_id: real.to_owned(),
+                turn_id: "0".to_owned(),
+                item_id: "a1".to_owned(),
+                delta: "working".to_owned(),
+            }),
+        )
+        .await;
+        waiter
+    }
+
+    // MB-02: output still in flight moves the replay watermark past an
+    // approval the thread is waiting for. The connection resuming the thread
+    // must still be told about it.
+    #[tokio::test]
+    async fn resume_resends_a_pending_approval_the_replay_starts_after() {
+        let (session, mut notifications, server) = session().await;
+        let real = "real-pending";
+        let hub = server.state.services.harness.event_hub().clone();
+        let waiter = stage_pending_approval(&hub, real).await;
+        let (_, watermark) =
+            server.state.services.harness.live_state(real).expect("output in flight");
+
+        session.spawn_event_fanout(real.to_owned(), "hthread-9".to_owned(), watermark);
+
+        let approval = first_approval_notification(&mut notifications)
+            .await
+            .expect("the resumed connection must be told about the pending approval");
+        let params = approval.params.expect("params");
+        assert_eq!(params["threadId"], "hthread-9");
+        assert_eq!(params["itemId"], "call-1");
+        assert_eq!(params["command"], "sleep 30");
+        waiter.abort();
+    }
+
+    // One the replay already carries is not sent twice.
+    #[tokio::test]
+    async fn resume_does_not_repeat_a_pending_approval_the_replay_carries() {
+        let (session, mut notifications, server) = session().await;
+        let real = "real-replayed";
+        let hub = server.state.services.harness.event_hub().clone();
+        let waiter = stage_pending_approval(&hub, real).await;
+
+        session.spawn_event_fanout(real.to_owned(), "hthread-9".to_owned(), 0);
+
+        let first = first_approval_notification(&mut notifications)
+            .await
+            .expect("the replay carries the request");
+        assert_eq!(first.params.expect("params")["threadId"], "hthread-9");
+        assert!(
+            first_approval_notification(&mut notifications).await.is_none(),
+            "the same request must not arrive twice"
+        );
+        waiter.abort();
     }
 
     /// FE-01: the interrupt arrives while the model is still being prepared.

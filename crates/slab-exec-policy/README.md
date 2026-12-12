@@ -72,7 +72,8 @@ hard-deny safety and `Block` rules still apply.
 Tool operations can be refined with `.rule` / `.rules` files. The desktop/server
 wiring loads these lazily — only `default.rules` (global) and the current
 workspace's `hash-<workspace>.rules` (per-workspace), never the whole rules
-directory. A DB-backed store in `slab-app-core` records the
+directory — at startup and again whenever the open workspace changes. A
+DB-backed store in `slab-app-core` records the
 `hash-<workspace>.rules → absolute workspace path` mapping.
 
 Rule files are evaluated in file-name then line-number order. Blank lines and
@@ -123,6 +124,15 @@ above):
 2. **Workspace** — `<rules_dir>/hash-<workspace>.rules` (`AlwaysInWorkspace`
    approvals).
 3. **Global** — `<rules_dir>/default.rules` (`Always` approvals).
+
+The host swaps both user partitions together whenever the open workspace
+changes ([`ExecPolicyPort::replace_rules`]). The rules of the workspace
+switched away from stop applying at once, and closing the workspace leaves only
+the global rules, so a rule approved as "always in this workspace" never
+follows the user into another workspace. A rule remembered with
+`AlwaysInWorkspace` joins the workspace partition only while its own workspace
+is the open one (or none is); it is persisted to that workspace's file and
+applies the next time that workspace is opened.
 
 An optional leading `tool=<pattern>` token scopes a rule to a tool name (a
 trailing `*` globs namespaced tools, e.g. `tool=mcp__github__*`), and the `glob`

@@ -76,9 +76,10 @@ impl PmidService {
     }
 
     pub async fn document(&self) -> SettingsDocumentView {
+        let settings_path = self.settings.path().await.display().to_string();
         build_document_view(&self.settings).await.unwrap_or_else(|error| SettingsDocumentView {
             schema_version: SettingsDocument::default().schema_version,
-            settings_path: self.settings.path().display().to_string(),
+            settings_path,
             warnings: vec![format!("Failed to build settings view: {error}")],
             sections: Vec::new(),
         })
@@ -92,6 +93,19 @@ impl PmidService {
         let next = load_config(&self.settings.document().await);
         *self.config.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = next.clone();
         Ok(next)
+    }
+
+    /// The overlay file settings are read from and written to, if any.
+    pub async fn settings_overlay_path(&self) -> Option<PathBuf> {
+        self.settings.overlay_path().await
+    }
+
+    /// Make `overlay_path` the overlay of every holder of this service
+    /// (`None`: the base settings file alone) and refresh the config from it.
+    pub async fn set_overlay_path(&self, overlay_path: Option<PathBuf>) -> Result<(), ConfigError> {
+        self.settings.set_overlay_path(overlay_path).await?;
+        self.refresh().await?;
+        Ok(())
     }
 
     pub async fn update_setting(
@@ -242,7 +256,7 @@ async fn build_document_view(
 
     Ok(SettingsDocumentView {
         schema_version: current.schema_version,
-        settings_path: settings.path().display().to_string(),
+        settings_path: settings.path().await.display().to_string(),
         warnings,
         sections,
     })
@@ -2324,6 +2338,56 @@ mod tests {
             .expect("unset");
 
         assert_eq!(service.config().runtime.model_cache_dir.as_deref(), Some("C:/global-models"));
+
+        let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[tokio::test]
+    async fn set_overlay_path_moves_every_holder_to_the_new_overlay() {
+        let path = temp_settings_path();
+        let base_dir = path.parent().expect("parent");
+        let overlay_a = base_dir.join("a").join("settings.json");
+        let overlay_b = base_dir.join("b").join("settings.json");
+        fs::create_dir_all(base_dir.join("a")).expect("overlay a dir");
+        fs::create_dir_all(base_dir.join("b")).expect("overlay b dir");
+        let mut document = SettingsDocument::default();
+        document.models.cache_dir = Some("C:/global-models".to_owned());
+        fs::write(&path, serde_json::to_string_pretty(&document).expect("serialize"))
+            .expect("write base");
+        fs::write(
+            &overlay_a,
+            serde_json::to_string_pretty(&json!({ "models": { "cache_dir": "D:/models-a" } }))
+                .expect("serialize"),
+        )
+        .expect("write overlay a");
+        fs::write(
+            &overlay_b,
+            serde_json::to_string_pretty(&json!({ "models": { "cache_dir": "E:/models-b" } }))
+                .expect("serialize"),
+        )
+        .expect("write overlay b");
+        let service = PmidService::load_from_paths(path.clone(), Some(overlay_a.clone()))
+            .await
+            .expect("pmid service");
+        let other_holder = service.clone();
+
+        service
+            .set_overlay_path(Some(overlay_b.clone()))
+            .await
+            .expect("switch to the overlay of the next workspace");
+
+        assert_eq!(service.settings_overlay_path().await, Some(overlay_b.clone()));
+        assert_eq!(service.config().runtime.model_cache_dir.as_deref(), Some("E:/models-b"));
+        assert_eq!(other_holder.config().runtime.model_cache_dir.as_deref(), Some("E:/models-b"));
+        assert_eq!(other_holder.document().await.settings_path, overlay_b.display().to_string());
+
+        service.set_overlay_path(None).await.expect("drop the overlay");
+
+        assert_eq!(other_holder.settings_overlay_path().await, None);
+        assert_eq!(
+            other_holder.config().runtime.model_cache_dir.as_deref(),
+            Some("C:/global-models")
+        );
 
         let _ = fs::remove_dir_all(path.parent().expect("parent"));
     }

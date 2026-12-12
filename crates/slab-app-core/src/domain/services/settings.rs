@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use crate::context::ModelState;
 use crate::domain::models::{
     SettingChangeEffect, SettingPropertyView, SettingsDocumentView, UpdateSettingCommand,
@@ -53,6 +55,21 @@ impl SettingsService {
             cloud_activation::sync_provider_models(model_service, &self.state).await;
         }
         Ok(property)
+    }
+
+    /// Point the settings at the overlay of the workspace that was opened
+    /// (`None` when it is closed: back to the base settings file). Only a
+    /// process that reads an overlay follows the open workspace; the others
+    /// keep the settings file they started with.
+    pub async fn switch_workspace_overlay(
+        &self,
+        overlay_path: Option<PathBuf>,
+    ) -> Result<(), AppCoreError> {
+        if self.state.config().settings_overlay_path.is_none() {
+            return Ok(());
+        }
+        self.state.pmid().set_overlay_path(overlay_path).await?;
+        Ok(())
     }
 }
 

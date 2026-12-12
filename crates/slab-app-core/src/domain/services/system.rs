@@ -74,7 +74,9 @@ impl SystemService {
             diagnostic_path("exec_rules_dir", &config.exec_rules_dir),
             diagnostic_path("logs_dir", &slab_utils::app_home::logs_dir()),
         ];
-        if let Some(path) = config.settings_overlay_path.as_ref() {
+        // The overlay in effect, which follows the open workspace for a process
+        // started with one.
+        if let Some(path) = model_state.pmid().settings_overlay_path().await.as_ref() {
             paths.push(diagnostic_path("settings_overlay_file", path));
         }
         if let Some(path) = config.log_file.as_ref() {

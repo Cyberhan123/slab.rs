@@ -47,9 +47,10 @@ use crate::infra::agent::runtime::AgentRuntimeReloader;
 use crate::infra::runtime::ManagedRuntimeHost;
 
 /// Runtime workspace-switch surface for the HTTP layer: re-points the live
-/// agent (sandbox-bound tool registrations + the thread context future
-/// threads spawn with) at a newly opened/closed workspace root. Wraps the
-/// infra reloader without exposing it outside app-core.
+/// agent (the exec-policy rule partitions, the sandbox-bound tool
+/// registrations and the thread context future threads spawn with) at a newly
+/// opened/closed workspace root. Wraps the infra reloader without exposing it
+/// outside app-core.
 #[derive(Clone)]
 pub struct WorkspaceAgentRuntime {
     reloader: AgentRuntimeReloader,
@@ -61,7 +62,8 @@ impl WorkspaceAgentRuntime {
     }
 
     /// Refresh the agent's workspace-bound state for `root` (`None` = closed:
-    /// the workspace-bound tools are unregistered).
+    /// the workspace-bound tools are unregistered and only the global rules
+    /// stay in effect).
     pub fn refresh_workspace(&self, root: Option<std::path::PathBuf>) {
         self.reloader.refresh_workspace_tools(root);
     }

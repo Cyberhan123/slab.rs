@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+use slab_app_core::domain::services::WorkspaceService;
 use slab_utils::app_home;
 
 #[derive(Debug, Clone, Serialize)]
@@ -71,7 +72,9 @@ pub fn run_first_run_health_check() -> HealthCheckResult {
 }
 
 /// Idempotently create the `.slab` scaffold (settings template + gitignore) for
-/// a workspace root. Existing files are never overwritten.
+/// a workspace root. The settings template is written only when missing. The
+/// gitignore holds the same rules `WorkspaceService::ensure_workspace_settings`
+/// writes, and a file that exists already only gains the rules it lacks.
 #[tauri::command]
 pub fn bootstrap_slab_directory(root: String) -> Result<BootstrapResult, String> {
     let root_path = PathBuf::from(root.trim());
@@ -96,12 +99,8 @@ pub(crate) fn bootstrap_slab_directory_at(root: &Path) -> Result<BootstrapResult
             .map_err(|error| format!("failed to write {}: {error}", settings_path.display()))?;
     }
 
-    let gitignore_path = slab_dir.join(".gitignore");
-    let gitignore_created = !gitignore_path.exists();
-    if gitignore_created {
-        std::fs::write(&gitignore_path, SLAB_GITIGNORE)
-            .map_err(|error| format!("failed to write {}: {error}", gitignore_path.display()))?;
-    }
+    let gitignore_created = WorkspaceService::ensure_workspace_gitignore(&slab_dir)
+        .map_err(|error| error.to_string())?;
 
     Ok(BootstrapResult {
         slab_dir: slab_dir.display().to_string(),
@@ -123,8 +122,6 @@ pub(crate) fn probe_dir_writable(dir: &Path) -> bool {
 }
 
 const DEFAULT_SLAB_SETTINGS: &str = "{\n}\n";
-
-const SLAB_GITIGNORE: &str = "# Local Slab workspace state\n";
 
 #[cfg(test)]
 mod tests {
@@ -160,12 +157,39 @@ mod tests {
         assert!(first.settings_created);
         assert!(first.gitignore_created);
         assert!(temp.path().join(".slab").join("settings.json").is_file());
-        assert!(temp.path().join(".slab").join(".gitignore").is_file());
+        let gitignore = fs::read_to_string(temp.path().join(".slab").join(".gitignore"))
+            .expect("read .slab/.gitignore");
+        for rule in ["/settings.json", "/workspace.json", "/artifacts/"] {
+            assert!(gitignore.contains(rule), ".slab/.gitignore must ignore {rule}: {gitignore:?}");
+        }
 
         // Second run must not overwrite existing files.
         let second = bootstrap_slab_directory_at(temp.path()).expect("second bootstrap");
         assert!(!second.settings_created);
         assert!(!second.gitignore_created);
+        assert_eq!(
+            fs::read_to_string(temp.path().join(".slab").join(".gitignore")).expect("read again"),
+            gitignore
+        );
+    }
+
+    // An existing .gitignore keeps what the user wrote and only gains the
+    // rules it lacks — the same upgrade ensure_workspace_settings applies.
+    #[test]
+    fn bootstrap_adds_missing_gitignore_rules_to_an_existing_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let slab_dir = temp.path().join(".slab");
+        fs::create_dir_all(&slab_dir).expect("slab dir");
+        fs::write(slab_dir.join(".gitignore"), "# Local Slab workspace state\n")
+            .expect("gitignore");
+
+        let result = bootstrap_slab_directory_at(temp.path()).expect("bootstrap");
+
+        assert!(!result.gitignore_created);
+        assert_eq!(
+            fs::read_to_string(slab_dir.join(".gitignore")).expect("read .slab/.gitignore"),
+            "# Local Slab workspace state\n/settings.json\n/workspace.json\n/artifacts/\n"
+        );
     }
 
     #[test]

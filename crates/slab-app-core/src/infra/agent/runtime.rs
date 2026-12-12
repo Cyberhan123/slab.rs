@@ -198,16 +198,25 @@ impl AgentRuntimeReloader {
     }
 
     /// Re-point the live agent at a new workspace root (UI open/close):
-    /// rebuild the sandbox driver and the workspace-bound registrations
-    /// (shell / verify / git / the memory file-tool overlay; apply_patch
-    /// re-registers rooted-or-cwd-degraded like the other file tools), and
-    /// swap the thread context future threads spawn with.
-    /// Already-running threads keep their frozen `ToolContext` — the
+    /// swap the exec-policy rules to the new root, rebuild the sandbox driver
+    /// and the workspace-bound registrations (shell / verify / git / the memory
+    /// file-tool overlay; apply_patch re-registers rooted-or-cwd-degraded like
+    /// the other file tools), and swap the thread context future threads spawn
+    /// with. Already-running threads keep their frozen `ToolContext` — the
     /// workspace-migration path interrupts them before the switch. The
-    /// exec-policy engine is NOT rebuilt here (its rules live under the
-    /// app-home rules dir by default; rebuilding mid-flight would churn the
-    /// approval state).
+    /// exec-policy engine itself is NOT rebuilt (rebuilding mid-flight would
+    /// churn the per-thread modes and the approval state): only its two rule
+    /// partitions are replaced, read from the rules dir for the new root.
     pub(crate) fn refresh_workspace_tools(&self, root: Option<PathBuf>) {
+        let rules_dir = self.state.config().exec_rules_dir.clone();
+        let (workspace_rules, global_rules) =
+            super::exec_policy::load_rule_partitions(&rules_dir, root.as_deref());
+        self.runtime.control().exec_policy().replace_rules(
+            root.as_deref(),
+            workspace_rules,
+            global_rules,
+        );
+
         let settings = self.state.pmid().config();
         let permissions = settings.agent.permissions.clone();
         let offline = settings.agent.offline;
@@ -329,4 +338,159 @@ fn memory_root(config: &AgentMemoriesConfig) -> PathBuf {
 fn normalize_non_empty_path(value: &str) -> Option<PathBuf> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use slab_config::{
+        LaunchProfile, ResolvedLaunchSpec, ResolvedRuntimeEndpoints, RuntimeTransportMode,
+    };
+    use slab_exec_policy::{ApprovalScope, ExecDecision, ExecPolicyPort, OperationDescriptor};
+
+    use super::AgentRuntimeReloader;
+    use crate::context::AppContext;
+    use crate::infra::rpc::gateway::GrpcGateway;
+    use crate::runtime_supervisor::RuntimeSupervisorStatus;
+    use crate::test_support::TestAppCore;
+
+    /// A workspace-less agent (startup root `None`) with its reloader and exec
+    /// policy, plus two existing workspace directories to switch between.
+    async fn workspace_less_agent()
+    -> (AgentRuntimeReloader, Arc<dyn ExecPolicyPort>, PathBuf, PathBuf) {
+        let app = TestAppCore::new_with_workspace_root(None).await;
+        let base = app.model_state.config().session_state_dir.clone();
+        let workspace_a = PathBuf::from(&base).join("ws-a");
+        let workspace_b = PathBuf::from(&base).join("ws-b");
+        std::fs::create_dir_all(&workspace_a).expect("workspace a");
+        std::fs::create_dir_all(&workspace_b).expect("workspace b");
+
+        let context = AppContext::new(
+            Arc::clone(app.model_state.config()),
+            Arc::clone(&app.pmid),
+            Arc::new(GrpcGateway::default()),
+            Arc::new(RuntimeSupervisorStatus::from_launch_spec(&ResolvedLaunchSpec {
+                profile: LaunchProfile::Server,
+                transport: RuntimeTransportMode::Http,
+                runtime_log_dir: PathBuf::from(&base).join("runtime-logs"),
+                runtime_ipc_dir: None,
+                extra_dirs: Vec::new(),
+                children: Vec::new(),
+                endpoints: ResolvedRuntimeEndpoints::default(),
+                gateway: None,
+            })),
+            Arc::clone(&app.store),
+        );
+        let agent =
+            crate::infra::agent::bootstrap::build_agent_bootstrap(&context, Arc::clone(&app.store));
+        let reloader = agent.runtime;
+        let exec_policy = reloader.runtime.control().exec_policy();
+        std::mem::forget(app);
+        (reloader, exec_policy, workspace_a, workspace_b)
+    }
+
+    fn shell_in(command: &str, workspace: &std::path::Path) -> OperationDescriptor {
+        OperationDescriptor::shell(command).with_workspace(Some(workspace.to_path_buf()))
+    }
+
+    fn write_rule(path: &std::path::Path, line: &str) {
+        std::fs::write(path, format!("{line}\n")).expect("write rule file");
+    }
+
+    // POL-01: the engine is built once, so rules of a workspace opened at run
+    // time (startup root `None`) must be loaded when it is opened.
+    #[tokio::test]
+    async fn refresh_workspace_tools_loads_the_rules_of_the_opened_workspace() {
+        let (reloader, exec_policy, workspace_a, _workspace_b) = workspace_less_agent().await;
+        let rules_dir = reloader.state.config().exec_rules_dir.clone();
+        write_rule(
+            &rules_dir.join(slab_exec_policy::workspace_rules_filename(&workspace_a)),
+            "shell allow prefix cargo test",
+        );
+
+        assert_eq!(
+            exec_policy.evaluate("t1", &shell_in("cargo test -p x", &workspace_a)).await,
+            ExecDecision::RequireApproval
+        );
+
+        reloader.refresh_workspace_tools(Some(workspace_a.clone()));
+
+        assert_eq!(
+            exec_policy.evaluate("t1", &shell_in("cargo test -p x", &workspace_a)).await,
+            ExecDecision::Allow
+        );
+    }
+
+    // POL-01: a rule remembered in workspace A must stop applying once another
+    // workspace is opened, and come back when A is reopened (from its file).
+    #[tokio::test]
+    async fn rules_of_a_workspace_stop_applying_after_switching_away() {
+        let (reloader, exec_policy, workspace_a, workspace_b) = workspace_less_agent().await;
+
+        reloader.refresh_workspace_tools(Some(workspace_a.clone()));
+        exec_policy
+            .remember(
+                "t1",
+                &shell_in("cargo test -p x", &workspace_a),
+                ApprovalScope::AlwaysInWorkspace,
+            )
+            .await;
+        assert_eq!(
+            exec_policy.evaluate("t1", &shell_in("cargo test -p x", &workspace_a)).await,
+            ExecDecision::Allow
+        );
+
+        // Another workspace: the same command asks again, for a thread of the
+        // new workspace and for a lingering thread of the old one alike.
+        reloader.refresh_workspace_tools(Some(workspace_b.clone()));
+        assert_eq!(
+            exec_policy.evaluate("t1", &shell_in("cargo test -p x", &workspace_b)).await,
+            ExecDecision::RequireApproval
+        );
+        assert_eq!(
+            exec_policy.evaluate("t1", &shell_in("cargo test -p x", &workspace_a)).await,
+            ExecDecision::RequireApproval
+        );
+
+        // Back in A: the rule was persisted to A's file, so it applies again.
+        reloader.refresh_workspace_tools(Some(workspace_a.clone()));
+        assert_eq!(
+            exec_policy.evaluate("t1", &shell_in("cargo test -p x", &workspace_a)).await,
+            ExecDecision::Allow
+        );
+    }
+
+    // POL-01: closing the workspace leaves only the global rules.
+    #[tokio::test]
+    async fn closing_the_workspace_leaves_only_the_global_rules() {
+        let (reloader, exec_policy, workspace_a, _workspace_b) = workspace_less_agent().await;
+        let rules_dir = reloader.state.config().exec_rules_dir.clone();
+        write_rule(
+            &rules_dir.join(slab_exec_policy::workspace_rules_filename(&workspace_a)),
+            "shell allow prefix cargo test",
+        );
+        write_rule(&rules_dir.join("default.rules"), "shell allow prefix git status");
+
+        reloader.refresh_workspace_tools(Some(workspace_a.clone()));
+        assert_eq!(
+            exec_policy.evaluate("t1", &shell_in("cargo test -p x", &workspace_a)).await,
+            ExecDecision::Allow
+        );
+        assert_eq!(
+            exec_policy.evaluate("t1", &shell_in("git status", &workspace_a)).await,
+            ExecDecision::Allow
+        );
+
+        reloader.refresh_workspace_tools(None);
+        assert_eq!(
+            exec_policy.evaluate("t1", &OperationDescriptor::shell("cargo test -p x")).await,
+            ExecDecision::RequireApproval
+        );
+        assert_eq!(
+            exec_policy.evaluate("t1", &OperationDescriptor::shell("git status")).await,
+            ExecDecision::Allow
+        );
+    }
 }

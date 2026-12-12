@@ -8,9 +8,9 @@
 /// [LiveTurnProjector]; reconnect is delegated to the client (transport) with
 /// re-bind handled here on every transition back to `ready`.
 ///
-/// Deliberate delta vs TS: approvals are CLEARED on a reconnect-resume — the
-/// server re-requests still-pending approvals, and ones resolved while the
-/// client was offline would otherwise stick as "pending" forever.
+/// Approval parity with TS: an approval still pending survives a
+/// reconnect-resume (the server sends the request again on resume), and one
+/// left pending when the turn ends is marked denied.
 library;
 
 import 'dart:async';
@@ -273,8 +273,8 @@ class ConversationController implements Listenable {
       case HarnessStatus.ready:
         if (_sawDrop) {
           _sawDrop = false;
-          // Reconnect-resume: approvals cleared (server re-requests the ones
-          // still pending); the live projector resets against fresh history.
+          // Reconnect-resume: approvals still pending for the thread stay;
+          // the live projector resets against fresh history.
           unawaited(_resumeAndProject());
         }
       case HarnessStatus.closed:
@@ -337,15 +337,18 @@ class ConversationController implements Listenable {
       final thread = await client.threadResume();
       if (!isCurrent()) return;
       _bindThread(thread);
+      // Approvals of the resumed thread stay as they are — the server sends
+      // the still-pending ones again on this connection. Those of a thread
+      // left behind cannot be resolved any more and go.
+      _allApprovals.removeWhere((a) => a.threadId != thread.id);
       _emit(_state.copyWith(
         threadId: thread.id,
         messages: List.unmodifiable(_history),
         historyCount: _history.length,
-        approvals: const [],
-        approvalStatusByItemId: const {},
         userMessageTurnIndex: _userMessageTurnIndex,
         connection: ConnectionPhase.ready,
       ));
+      _commitApprovals();
     } catch (resumeError) {
       final message = resumeError.toString();
       // A fresh session has no thread to resume — start empty and let the
@@ -642,6 +645,19 @@ class ConversationController implements Listenable {
     _emit(_state.copyWith(approvals: pending, approvalStatusByItemId: statusMap));
   }
 
+  /// A turn that ended takes the wait for its unanswered approvals down with
+  /// it, and the server pushes no resolution for them. Marked denied, as on
+  /// desktop: the card goes instead of failing on every tap.
+  void _denyStalePendingApprovals() {
+    if (!_allApprovals.any((a) => a.status == proto.ApprovalStatus.pending)) return;
+    for (final approval in _allApprovals) {
+      if (approval.status == proto.ApprovalStatus.pending) {
+        approval.status = proto.ApprovalStatus.denied;
+      }
+    }
+    _commitApprovals();
+  }
+
   final List<proto.ApprovalRequest> _allApprovals = [];
 
   /// Cancel in-flight restore work, drop listeners, and close the client.
@@ -703,10 +719,12 @@ class ConversationController implements Listenable {
       case HarnessNotification.turnCompleted:
         final usage = proto.TurnUsage.fromJson(params['usage']);
         _emit(_state.copyWith(turnUsage: usage, turnPhase: TurnPhase.idle));
+        _denyStalePendingApprovals();
         // Fall through to the projector so terminal parts close.
         break;
       case HarnessNotification.error:
         _emit(_state.copyWith(turnPhase: TurnPhase.idle));
+        _denyStalePendingApprovals();
         break;
       default:
         break;

@@ -127,6 +127,21 @@ impl HarnessService {
         Some((slab_proto::harness::ThreadLiveState { turn_id: snapshot.turn_id, items }, watermark))
     }
 
+    /// The approval and questionnaire requests `thread_id` is still waiting
+    /// for, as they were emitted. A connection resuming the thread sends the
+    /// ones its event replay does not reach.
+    pub fn pending_requests(&self, thread_id: &str) -> Vec<slab_agent::protocol::EventMsg> {
+        self.0.events().pending_requests(thread_id)
+    }
+
+    /// `#[doc(hidden)]` test hook — the hub a running turn emits to, so tests
+    /// outside this crate can stage a thread's events and pending requests the
+    /// way a turn does.
+    #[doc(hidden)]
+    pub fn event_hub(&self) -> &Arc<crate::infra::agent::event_hub::AgentEventHub> {
+        self.0.events()
+    }
+
     /// The rollout file store (true source). Read-side access for the debug
     /// viewer endpoints: raw line inspection, session metas, file resolution.
     pub fn rollout_store(&self) -> &Arc<slab_agent_rollout::RolloutFileStore> {

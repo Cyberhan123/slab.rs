@@ -36,6 +36,10 @@ pub(crate) struct TestServerOptions {
     /// Seeds `server.cors.allowed_origins` in the settings document the gateway reads.
     pub(crate) cors_allowed_origins: Vec<String>,
     pub(crate) workspace_root: Option<std::path::PathBuf>,
+    /// Starts the server the way the desktop host does for a workspace opened at
+    /// launch: with that workspace's settings file as the overlay every setting
+    /// is read from and written to.
+    pub(crate) settings_overlay_path: Option<std::path::PathBuf>,
     /// Additional providers appended to the settings `providers.registry` seed (e.g. a
     /// curated-catalog family for cloud-activation route tests).
     pub(crate) extra_providers: Vec<ProviderRegistryEntry>,
@@ -131,7 +135,7 @@ impl TestServer {
             lib_dir: None,
             session_state_dir: session_state_dir.to_string_lossy().into_owned(),
             settings_path,
-            settings_overlay_path: None,
+            settings_overlay_path: options.settings_overlay_path.clone(),
             workspace_root: options.workspace_root,
             model_config_dir,
             plugins_dir,
@@ -140,9 +144,12 @@ impl TestServer {
             plugin_python_runtime_transport: PluginPythonRuntimeTransport::default(),
         });
         let pmid = Arc::new(
-            PmidService::load_from_path(config.settings_path.clone())
-                .await
-                .expect("load test server settings"),
+            PmidService::load_from_paths(
+                config.settings_path.clone(),
+                config.settings_overlay_path.clone(),
+            )
+            .await
+            .expect("load test server settings"),
         );
         let store = Arc::new(AnyStore::connect(&database_url).await.expect("connect test DB"));
         let grpc = Arc::new(GrpcGateway::default());
