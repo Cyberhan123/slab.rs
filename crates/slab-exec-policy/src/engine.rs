@@ -2,11 +2,10 @@
 //! Allow/RequireApproval/Deny verdict, plus a permissive stub for tests.
 
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
-use tokio::sync::RwLock;
 use tracing::warn;
 
 use crate::category::{OperationCategory, OperationDescriptor};
@@ -46,6 +45,22 @@ pub trait ExecPolicyPort: Send + Sync {
     /// the in-memory mode map + baseline); used to drive progressive tool
     /// exposure and to render permission instructions to the LLM.
     fn permission_state_for(&self, thread_id: &str) -> PermissionStateSnapshot;
+
+    /// Make `workspace_rules` and `global_rules` the engine's rule partitions,
+    /// the workspace ones belonging to the workspace at `workspace_root`
+    /// (`None`: no workspace is open, so only the global rules apply). The host
+    /// calls this whenever the open workspace changes: the rules of the
+    /// workspace switched away from stop applying at once, the same way the
+    /// sandbox driver is rebuilt for the new root. The per-thread modes and any
+    /// pending approval are untouched. Engines without rule partitions ignore it.
+    fn replace_rules(
+        &self,
+        workspace_root: Option<&Path>,
+        workspace_rules: RuleSet,
+        global_rules: RuleSet,
+    ) {
+        let _ = (workspace_root, workspace_rules, global_rules);
+    }
 }
 
 /// Internal behavior after resolving `PermissionMode` (+ baseline for Custom).
@@ -98,23 +113,58 @@ fn behavior_to_exposure(behavior: Behavior) -> ToolExposure {
 pub struct ExecPolicyEngine {
     modes: DashMap<String, PermissionMode>,
     baseline: PermissionBaseline,
-    rules: RwLock<RuleSet>,
+    /// The user-writable rules in two partitions — the open workspace's and
+    /// the global ones — swapped together so no evaluation sees one
+    /// workspace's rules beside another's. See [`RulePartitions`].
+    rules: RwLock<RulePartitions>,
     /// Enterprise/policy rules — a separate, immutable partition consulted BEFORE
     /// `rules` so a policy `Block` cannot be overridden by user/workspace/global
-    /// rules or by `remember` appends. Loaded once at construction.
+    /// rules or by `remember`. Loaded once at construction.
     policy_rules: RuleSet,
     store: Arc<dyn RuleStore>,
 }
 
+/// The user-writable rule partitions, in the order they are consulted.
+#[derive(Debug, Default)]
+struct RulePartitions {
+    /// The open workspace, named by its rules file (`workspace_rules_filename`)
+    /// so a remembered rule can be told apart from a rule of another workspace.
+    /// `None` when no workspace is open.
+    workspace_key: Option<String>,
+    /// The open workspace's rules (`hash-<workspace>.rules`).
+    workspace: RuleSet,
+    /// Global rules (`default.rules`).
+    global: RuleSet,
+}
+
 impl ExecPolicyEngine {
+    /// `rules` are the global rules (`default.rules`); the open workspace's
+    /// rules are attached with [`Self::with_workspace_rules`].
     pub fn new(baseline: PermissionBaseline, rules: RuleSet, store: Arc<dyn RuleStore>) -> Self {
         Self {
             modes: DashMap::new(),
             baseline,
-            rules: RwLock::new(rules),
+            rules: RwLock::new(RulePartitions { global: rules, ..RulePartitions::default() }),
             policy_rules: RuleSet::default(),
             store,
         }
+    }
+
+    /// Attach the rules of the workspace at `workspace_root` (read from its
+    /// `hash-<workspace>.rules` by the caller) as the workspace partition.
+    #[must_use]
+    pub fn with_workspace_rules(
+        self,
+        workspace_root: Option<&Path>,
+        workspace_rules: RuleSet,
+    ) -> Self {
+        {
+            let mut partitions =
+                self.rules.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+            partitions.workspace_key = workspace_root.map(workspace_rules_filename);
+            partitions.workspace = workspace_rules;
+        }
+        self
     }
 
     /// Attach the enterprise/policy rule partition (highest precedence,
@@ -127,6 +177,31 @@ impl ExecPolicyEngine {
 
     fn mode_for(&self, thread_id: &str) -> PermissionMode {
         self.modes.get(thread_id).map(|m| *m).unwrap_or_default()
+    }
+}
+
+/// What a matching user rule means for the operation it names. A shell `Allow`
+/// is held back when the full command is not safe to auto-run: prefix/glob
+/// matchers refuse control-char suffixes, but contains/exact matchers can hit
+/// a destructive or network-reaching compound (`cargo test && npm install x`)
+/// the user never approved as a whole — that must prompt, not ride the
+/// remembered Allow. The rule is the user's own decision, so the command need
+/// not be on the read-only whitelist; that whitelist only decides the base.
+fn decision_for(
+    rule: &crate::rule::Rule,
+    category: OperationCategory,
+    subject: &str,
+) -> ExecDecision {
+    match rule.action {
+        RuleAction::Allow => {
+            if category == OperationCategory::Shell && !is_shell_autorun_safe(subject) {
+                ExecDecision::RequireApproval
+            } else {
+                ExecDecision::Allow
+            }
+        }
+        RuleAction::RequireApproval => ExecDecision::RequireApproval,
+        RuleAction::Block => ExecDecision::Deny,
     }
 }
 
@@ -189,32 +264,21 @@ impl ExecPolicyPort for ExecPolicyEngine {
             default_base(category)
         };
 
-        // 6. Rules override (first-match-wins). A `Block` rule denies; `Allow`
-        //    short-circuits to Allow; `RequireApproval` prompts. A remembered
-        //    Allow rule is how repeat shell calls get silenced — and how an
-        //    out-of-envelope op can still be auto-allowed under acceptEdits.
-        //    A shell Allow still re-runs the autorun-safety check on the FULL
-        //    command: prefix/glob matchers refuse control-char suffixes, but
-        //    contains/exact matchers can hit a destructive or network-reaching
-        //    compound (`cargo test && npm install x`) the user never approved
-        //    as a whole — that must prompt, not ride the remembered Allow.
-        //    The rule is the user's own decision, so the command need not be
-        //    on the read-only whitelist; that whitelist only decides the base.
-        let rules = self.rules.read().await;
-        if let Some(rule) = rules.evaluate(category, subject, descriptor.tool_name.as_deref()) {
-            return match rule.action {
-                RuleAction::Allow => {
-                    if category == OperationCategory::Shell && !is_shell_autorun_safe(subject) {
-                        ExecDecision::RequireApproval
-                    } else {
-                        ExecDecision::Allow
-                    }
-                }
-                RuleAction::RequireApproval => ExecDecision::RequireApproval,
-                RuleAction::Block => ExecDecision::Deny,
-            };
+        // 6. Rules override (first-match-wins): the open workspace's rules,
+        //    then the global ones. A `Block` rule denies; `Allow` short-circuits
+        //    to Allow; `RequireApproval` prompts. A remembered `Allow` rule is
+        //    how repeat shell calls get silenced — and how an out-of-envelope op
+        //    can still be auto-allowed under acceptEdits.
+        let partitions = self.rules.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rule = partitions
+            .workspace
+            .evaluate(category, subject, descriptor.tool_name.as_deref())
+            .or_else(|| {
+                partitions.global.evaluate(category, subject, descriptor.tool_name.as_deref())
+            });
+        if let Some(rule) = rule {
+            return decision_for(rule, category, subject);
         }
-        drop(rules);
 
         // 7. Fall back to the per-behavior base.
         base
@@ -239,18 +303,38 @@ impl ExecPolicyPort for ExecPolicyEngine {
             self.store.store(descriptor.workspace_root.as_deref(), &rule, scope).await
         {
             warn!(error = %error, "failed to persist approval rule");
-        } else {
-            // Record the workspace mapping for AlwaysInWorkspace (DB-backed
-            // stores override `remember_workspace`).
-            if scope == ApprovalScope::AlwaysInWorkspace
-                && let Some(root) = descriptor.workspace_root.as_deref()
-            {
-                let filename = workspace_rules_filename(root);
-                if let Err(error) = self.store.remember_workspace(&filename, root).await {
-                    warn!(error = %error, "failed to record workspace mapping");
-                }
+            return;
+        }
+        // Record the workspace mapping for AlwaysInWorkspace (DB-backed
+        // stores override `remember_workspace`).
+        if scope == ApprovalScope::AlwaysInWorkspace
+            && let Some(root) = descriptor.workspace_root.as_deref()
+        {
+            let filename = workspace_rules_filename(root);
+            if let Err(error) = self.store.remember_workspace(&filename, root).await {
+                warn!(error = %error, "failed to record workspace mapping");
             }
-            self.rules.write().await.append(rule);
+        }
+
+        // The rule joins the partition its file was written to, so memory and
+        // disk agree. A workspace rule of a workspace other than the open one
+        // stays on disk until that workspace is opened; while NO workspace is
+        // open the workspace partition takes whatever threads remember, as the
+        // single rule set used to.
+        let mut partitions = self.rules.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match scope {
+            ApprovalScope::Always => partitions.global.append(rule),
+            ApprovalScope::AlwaysInWorkspace => match descriptor.workspace_root.as_deref() {
+                // Without a workspace root the store falls back to `default.rules`.
+                None => partitions.global.append(rule),
+                Some(root) => {
+                    let key = workspace_rules_filename(root);
+                    if partitions.workspace_key.as_deref().is_none_or(|open| open == key.as_str()) {
+                        partitions.workspace.append(rule);
+                    }
+                }
+            },
+            ApprovalScope::RunOnce | ApprovalScope::Deny => {}
         }
     }
 
@@ -267,6 +351,19 @@ impl ExecPolicyPort for ExecPolicyEngine {
         let behavior = resolve_behavior(mode.effective(), self.baseline);
         let exposure = behavior_to_exposure(behavior);
         PermissionStateSnapshot { mode, baseline: self.baseline, exposure }
+    }
+
+    fn replace_rules(
+        &self,
+        workspace_root: Option<&Path>,
+        workspace_rules: RuleSet,
+        global_rules: RuleSet,
+    ) {
+        *self.rules.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = RulePartitions {
+            workspace_key: workspace_root.map(workspace_rules_filename),
+            workspace: workspace_rules,
+            global: global_rules,
+        };
     }
 }
 
@@ -1150,6 +1247,197 @@ mod tests {
         assert_eq!(
             engine.evaluate("t1", &OperationDescriptor::shell("rm -rf target")).await,
             ExecDecision::Deny
+        );
+    }
+
+    // ---- rule partitions: the open workspace's rules, then the global ones ----
+
+    fn shell_in(command: &str, workspace: &Path) -> OperationDescriptor {
+        OperationDescriptor::shell(command).with_workspace(Some(workspace.to_path_buf()))
+    }
+
+    fn allow_prefix(pattern: &str) -> Rule {
+        Rule::new(
+            OperationCategory::Shell,
+            RuleAction::Allow,
+            crate::rule::RuleMatcher::Prefix,
+            pattern,
+        )
+    }
+
+    fn block_contains(pattern: &str) -> Rule {
+        Rule::new(
+            OperationCategory::Shell,
+            RuleAction::Block,
+            crate::rule::RuleMatcher::Contains,
+            pattern,
+        )
+    }
+
+    /// The two partitions as the host reads them from `rules_dir` for the
+    /// workspace at `root` (missing files are empty).
+    fn partitions_from_dir(rules_dir: &Path, root: Option<&Path>) -> (RuleSet, RuleSet) {
+        let workspace = root
+            .and_then(|root| {
+                RuleSet::from_file(rules_dir.join(crate::store::workspace_rules_filename(root)))
+                    .ok()
+            })
+            .unwrap_or_default();
+        let global = RuleSet::from_file(rules_dir.join("default.rules")).unwrap_or_default();
+        (workspace, global)
+    }
+
+    /// An engine in request-approval mode whose open workspace is `root`, over
+    /// a fresh rules dir holding the given `(file name, contents)` rule files.
+    async fn engine_over(
+        rules: &[(&str, &str)],
+        root: Option<&Path>,
+    ) -> (ExecPolicyEngine, PathBuf) {
+        let dir = tempfile::tempdir().expect("dir");
+        let rules_dir = dir.path().to_path_buf();
+        for (name, contents) in rules {
+            std::fs::write(rules_dir.join(name), contents).expect("write rule file");
+        }
+        let (workspace, global) = partitions_from_dir(&rules_dir, root);
+        let engine = ExecPolicyEngine::new(
+            PermissionBaseline::WorkspaceWrite,
+            global,
+            Arc::new(FsRuleStore::new(rules_dir.clone())),
+        )
+        .with_workspace_rules(root, workspace);
+        engine.modes.insert("t1".to_owned(), PermissionMode::RequestApproval);
+        // Leak the tempdir for the test lifetime (rules persist to it).
+        std::mem::forget(dir);
+        (engine, rules_dir)
+    }
+
+    // The workspace partition answers before the global one, as the README
+    // documents: an Allow approved in the workspace outranks a Block a user
+    // hand-wrote in `default.rules`.
+    #[tokio::test]
+    async fn workspace_rules_are_consulted_before_global_rules() {
+        let workspace = ws_path();
+        let (engine, _) = engine_over(
+            &[
+                ("default.rules", "shell block contains cargo\n"),
+                (
+                    &crate::store::workspace_rules_filename(&workspace),
+                    "shell allow prefix cargo test\n",
+                ),
+            ],
+            Some(&workspace),
+        )
+        .await;
+
+        assert_eq!(
+            engine.evaluate("t1", &shell_in("cargo test -p x", &workspace)).await,
+            ExecDecision::Allow
+        );
+        // Outside what the workspace rule names, the global rule answers.
+        assert_eq!(
+            engine.evaluate("t1", &shell_in("cargo build", &workspace)).await,
+            ExecDecision::Deny
+        );
+    }
+
+    // A remembered rule joins the partition of its scope: a workspace rule
+    // leaves with its workspace and returns with it, a global one stays.
+    #[tokio::test]
+    async fn remembered_rules_join_the_partition_of_their_scope() {
+        let workspace_a = ws_path();
+        let workspace_b = ws_path();
+        let (engine, rules_dir) = engine_over(&[], Some(&workspace_a)).await;
+        let in_a = shell_in("cargo test", &workspace_a);
+        engine.remember("t1", &in_a, ApprovalScope::AlwaysInWorkspace).await;
+        engine.remember("t1", &shell_in("git status", &workspace_a), ApprovalScope::Always).await;
+        assert_eq!(engine.evaluate("t1", &in_a).await, ExecDecision::Allow);
+
+        // Another workspace is opened: the same command asks again, for a
+        // thread of either workspace, while the global rule still holds.
+        let (workspace_rules, global_rules) = partitions_from_dir(&rules_dir, Some(&workspace_b));
+        engine.replace_rules(Some(&workspace_b), workspace_rules, global_rules);
+        assert_eq!(engine.evaluate("t1", &in_a).await, ExecDecision::RequireApproval);
+        assert_eq!(
+            engine.evaluate("t1", &shell_in("cargo test", &workspace_b)).await,
+            ExecDecision::RequireApproval
+        );
+        assert_eq!(
+            engine.evaluate("t1", &shell_in("git status", &workspace_b)).await,
+            ExecDecision::Allow
+        );
+
+        // Back on the first workspace: the rule was persisted to its file.
+        let (workspace_rules, global_rules) = partitions_from_dir(&rules_dir, Some(&workspace_a));
+        engine.replace_rules(Some(&workspace_a), workspace_rules, global_rules);
+        assert_eq!(engine.evaluate("t1", &in_a).await, ExecDecision::Allow);
+    }
+
+    // A rule remembered for a workspace other than the open one is persisted
+    // for that workspace but does not apply to the open one. With no workspace
+    // open there is nothing it could leak into, so it applies.
+    #[tokio::test]
+    async fn workspace_rule_of_another_workspace_stays_out_of_the_open_one() {
+        let workspace_a = ws_path();
+        let workspace_b = ws_path();
+        let (engine, _) = engine_over(&[], Some(&workspace_b)).await;
+        let in_a = shell_in("cargo test", &workspace_a);
+
+        engine.remember("t1", &in_a, ApprovalScope::AlwaysInWorkspace).await;
+        assert_eq!(engine.evaluate("t1", &in_a).await, ExecDecision::RequireApproval);
+
+        engine.replace_rules(None, RuleSet::default(), RuleSet::default());
+        engine.remember("t1", &in_a, ApprovalScope::AlwaysInWorkspace).await;
+        assert_eq!(engine.evaluate("t1", &in_a).await, ExecDecision::Allow);
+    }
+
+    // Replacing the partitions drops the rules of both previous ones.
+    #[tokio::test]
+    async fn replace_rules_swaps_both_partitions() {
+        let workspace = ws_path();
+        let (engine, _) = engine_over(
+            &[
+                (
+                    &crate::store::workspace_rules_filename(&workspace),
+                    "shell allow prefix cargo test\n",
+                ),
+                ("default.rules", "shell allow prefix git status\n"),
+            ],
+            Some(&workspace),
+        )
+        .await;
+        assert_eq!(
+            engine.evaluate("t1", &shell_in("cargo test", &workspace)).await,
+            ExecDecision::Allow
+        );
+        assert_eq!(
+            engine.evaluate("t1", &shell_in("git status", &workspace)).await,
+            ExecDecision::Allow
+        );
+
+        engine.replace_rules(
+            None,
+            RuleSet::default(),
+            RuleSet::from_rules(vec![allow_prefix("git status"), block_contains("cargo")]),
+        );
+        assert_eq!(
+            engine.evaluate("t1", &OperationDescriptor::shell("cargo test -p x")).await,
+            ExecDecision::Deny
+        );
+        assert_eq!(
+            engine.evaluate("t1", &OperationDescriptor::shell("git status")).await,
+            ExecDecision::Allow
+        );
+    }
+
+    // Engines without rule partitions take the swap as a no-op.
+    #[tokio::test]
+    async fn replace_rules_is_a_no_op_without_rule_partitions() {
+        let engine = AllowAllExecPolicy;
+        engine.replace_rules(None, RuleSet::default(), RuleSet::default());
+
+        assert_eq!(
+            engine.evaluate("t1", &OperationDescriptor::shell("rm -rf /")).await,
+            ExecDecision::Allow
         );
     }
 
