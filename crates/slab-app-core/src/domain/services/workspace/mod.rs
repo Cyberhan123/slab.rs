@@ -61,6 +61,13 @@ const MAX_WRITE_FILE_BYTES: usize = 2 * 1024 * 1024;
 const SLAB_DIR_NAME: &str = ".slab";
 const SETTINGS_FILE: &str = "settings.json";
 const LEGACY_SETTINGS_FILE: &str = "workspace.json";
+const GITIGNORE_FILE: &str = ".gitignore";
+const GITIGNORE_HEADER: &str = "# Local Slab workspace state";
+/// Everything the code writes into `.slab/`, kept out of git: the settings
+/// file holds secrets in plain text when it is the overlay a process writes
+/// to, the legacy workspace file and the tool output spilled under
+/// `artifacts/` hold conversation content.
+const GITIGNORE_RULES: &[&str] = &["/settings.json", "/workspace.json", "/artifacts/"];
 const IGNORED_DIR_NAMES: &[&str] = &[
     SLAB_DIR_NAME,
     ".git",
@@ -107,7 +114,54 @@ impl WorkspaceService {
         let settings_path = slab_dir.join(SETTINGS_FILE);
         migrate_legacy_workspace_config(&slab_dir.join(LEGACY_SETTINGS_FILE), &settings_path)?;
         ensure_workspace_settings_file(&settings_path)?;
+        Self::ensure_workspace_gitignore(&slab_dir)?;
         Ok(settings_path)
+    }
+
+    /// Make sure `<workspace>/.slab/.gitignore` lists everything Slab writes
+    /// into that directory. A file that exists already keeps its lines: only
+    /// the rules it lacks are appended. Returns whether the file was created.
+    pub fn ensure_workspace_gitignore(slab_dir: impl AsRef<Path>) -> Result<bool, AppCoreError> {
+        let path = slab_dir.as_ref().join(GITIGNORE_FILE);
+        let write = |content: String| {
+            fs::write(&path, content).map_err(|error| {
+                AppCoreError::Internal(format!(
+                    "failed to write workspace gitignore {}: {error}",
+                    path.display()
+                ))
+            })
+        };
+
+        if !path.exists() {
+            let mut content = String::from(GITIGNORE_HEADER);
+            content.push('\n');
+            for rule in GITIGNORE_RULES {
+                content.push_str(rule);
+                content.push('\n');
+            }
+            write(content)?;
+            return Ok(true);
+        }
+
+        let existing = fs::read_to_string(&path).map_err(|error| {
+            AppCoreError::Internal(format!(
+                "failed to read workspace gitignore {}: {error}",
+                path.display()
+            ))
+        })?;
+        let newline = if existing.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut lines: Vec<&str> = existing.lines().map(str::trim_end).collect();
+        let mut changed = false;
+        for rule in GITIGNORE_RULES {
+            if !lines.iter().any(|line| line.trim() == *rule) {
+                lines.push(rule);
+                changed = true;
+            }
+        }
+        if changed {
+            write(format!("{}{newline}", lines.join(newline)))?;
+        }
+        Ok(false)
     }
 
     pub fn workspace_config(
@@ -1378,6 +1432,55 @@ mod tests {
 
         assert_eq!(settings_path, root.path().join(".slab").join("settings.json"));
         assert!(settings_path.exists());
+    }
+
+    fn read_gitignore(root: &std::path::Path) -> String {
+        fs::read_to_string(root.join(".slab").join(".gitignore"))
+            .unwrap_or_else(|error| panic!("read .slab/.gitignore: {error}"))
+    }
+
+    // CFG-02: the settings file holds secrets in plain text in overlay mode
+    // and nothing kept it out of git.
+    #[test]
+    fn ensure_workspace_settings_writes_gitignore_rules() {
+        let root = tempfile::tempdir().expect("tempdir");
+
+        WorkspaceService::ensure_workspace_settings(root.path()).expect("workspace settings");
+
+        let gitignore = read_gitignore(root.path());
+        for rule in ["/settings.json", "/workspace.json", "/artifacts/"] {
+            assert!(gitignore.contains(rule), ".slab/.gitignore must ignore {rule}: {gitignore:?}");
+        }
+    }
+
+    #[test]
+    fn ensure_workspace_settings_appends_missing_gitignore_rules_and_keeps_user_lines() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let slab_dir = root.path().join(".slab");
+        fs::create_dir_all(&slab_dir).expect("slab dir");
+        fs::write(
+            slab_dir.join(".gitignore"),
+            "# my own notes
+/settings.json
+",
+        )
+        .expect("gitignore");
+
+        WorkspaceService::ensure_workspace_settings(root.path()).expect("workspace settings");
+
+        let gitignore = read_gitignore(root.path());
+        assert_eq!(
+            gitignore,
+            "# my own notes
+/settings.json
+/workspace.json
+/artifacts/
+"
+        );
+
+        WorkspaceService::ensure_workspace_settings(root.path()).expect("workspace settings");
+
+        assert_eq!(read_gitignore(root.path()), gitignore, "a second run changes nothing");
     }
 
     #[test]
