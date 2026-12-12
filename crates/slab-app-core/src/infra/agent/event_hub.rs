@@ -104,6 +104,11 @@ pub struct AgentEventHub {
     /// Pending questionnaire answers: `questionnaire:<thread_id>:<call_id>` →
     /// [`PendingQuestionnaire`]. Same key scheme as `approvals`.
     questionnaires: Arc<DashMap<String, PendingQuestionnaire>>,
+    /// Approval and questionnaire requests as they were emitted, by the key
+    /// their registration uses. A turn broadcasts the request before it
+    /// registers, so the registration takes its request from here — that is
+    /// what lets a resumed connection be told about it again.
+    requests: Arc<DashMap<String, EventMsg>>,
     /// Per-thread DEDICATED UNBOUNDED persistence channel.
     /// Replaces the bounded broadcast for the rollout persistence observer so
     /// a flood of persistence-grade events CANNOT `Lagged`-drop conversation
@@ -484,6 +489,9 @@ impl AgentEventHub {
             }
             keep
         });
+        // A request broadcast just before the turn was cancelled has no
+        // registration to carry it away.
+        self.requests.retain(|key, _| !key.starts_with(&approval_key(thread_id, "")));
         if cleared > 0 {
             debug!(
                 thread_id,
@@ -492,6 +500,41 @@ impl AgentEventHub {
             );
         }
         cleared
+    }
+
+    /// The approval and questionnaire requests `thread_id` is still waiting
+    /// for, approvals first and each group oldest first: the notifications as
+    /// they were emitted, with the thread's real id. A connection resuming the
+    /// thread sends the ones its replay does not carry (see
+    /// [`Self::clear_pending_approvals`] for when entries leave).
+    pub fn pending_requests(&self, thread_id: &str) -> Vec<EventMsg> {
+        /// One map's requests for the thread, oldest registration first.
+        fn waiting(
+            entries: impl IntoIterator<Item = (String, u64, Option<EventMsg>)>,
+            thread_id: &str,
+        ) -> Vec<EventMsg> {
+            let mut requests: Vec<(u64, EventMsg)> = entries
+                .into_iter()
+                .filter(|(owner, _, _)| owner == thread_id)
+                .filter_map(|(_, registration, request)| {
+                    request.map(|request| (registration, request))
+                })
+                .collect();
+            requests.sort_by_key(|(registration, _)| *registration);
+            requests.into_iter().map(|(_, request)| request).collect()
+        }
+
+        let approvals = self.approvals.iter().map(|entry| {
+            let pending = entry.value();
+            (pending.thread_id.clone(), pending.registration, pending.request.clone())
+        });
+        let questionnaires = self.questionnaires.iter().map(|entry| {
+            let pending = entry.value();
+            (pending.thread_id.clone(), pending.registration, pending.request.clone())
+        });
+        let mut requests = waiting(approvals, thread_id);
+        requests.extend(waiting(questionnaires, thread_id));
+        requests
     }
 
     /// Deliver the user's answers to the questionnaire `thread_id` has
@@ -542,6 +585,7 @@ impl AgentEventHub {
             }
             keep
         });
+        self.requests.retain(|key, _| !key.starts_with(&questionnaire_key(thread_id, "")));
         if cleared > 0 {
             debug!(
                 thread_id,
@@ -688,18 +732,38 @@ fn questionnaire_key(thread_id: &str, call_id: &str) -> String {
     format!("questionnaire:{thread_id}:{call_id}")
 }
 
+/// The pending-entry key a request notification is registered under, `None`
+/// for every other event.
+fn pending_request_key(msg: &EventMsg) -> Option<String> {
+    match msg {
+        EventMsg::CommandExecutionRequestApproval(params) => {
+            Some(approval_key(&params.thread_id, &params.item_id))
+        }
+        EventMsg::FileChangeRequestApproval(params) => {
+            Some(approval_key(&params.thread_id, &params.item_id))
+        }
+        EventMsg::QuestionnaireRequestAnswer(params) => {
+            Some(questionnaire_key(&params.thread_id, &params.item_id))
+        }
+        _ => None,
+    }
+}
+
 /// Monotonic registration token for the questionnaire map — same role as
 /// [`NEXT_APPROVAL_REGISTRATION`] (a dropped `request_answers` future removes
 /// exactly its own entry even when the same call id was re-registered).
 static NEXT_QUESTIONNAIRE_REGISTRATION: AtomicU64 = AtomicU64::new(1);
 
-/// A pending questionnaire answer: the waiting thread's id (ownership checks +
-/// teardown clearing) plus the oneshot back to the turn loop.
+/// A pending questionnaire answer: the waiting thread's id (teardown
+/// clearing; the map key carries it too), the oneshot back to the turn loop
+/// and the request as it was emitted, for a connection that resumes the
+/// thread. `None` when no request was broadcast before the registration.
 struct PendingQuestionnaire {
     thread_id: String,
     tx: oneshot::Sender<serde_json::Value>,
     /// Token minted by this registration; paired with the entry guard.
     registration: u64,
+    request: Option<EventMsg>,
 }
 
 /// Removes the owning [`PendingQuestionnaire`] registration when the
@@ -724,13 +788,15 @@ impl Drop for PendingQuestionnaireGuard {
 static NEXT_APPROVAL_REGISTRATION: AtomicU64 = AtomicU64::new(1);
 
 /// A pending approval decision: the waiting thread's id (for teardown
-/// clearing; the map key carries it too) plus the oneshot back to the turn
-/// loop.
+/// clearing; the map key carries it too), the oneshot back to the turn loop
+/// and the request as it was emitted, for a connection that resumes the
+/// thread. `None` when no request was broadcast before the registration.
 struct PendingApproval {
     thread_id: String,
     tx: oneshot::Sender<ApprovalDecision>,
     /// Token minted by this registration; paired with the entry guard.
     registration: u64,
+    request: Option<EventMsg>,
 }
 
 /// Removes the owning [`PendingApproval`] registration when the
@@ -761,6 +827,9 @@ impl AgentNotifyPort for AgentEventHub {
     }
 
     async fn on_event_msg(&self, thread_id: &str, msg: &EventMsg) {
+        if let Some(key) = pending_request_key(msg) {
+            self.requests.insert(key, msg.clone());
+        }
         // Always broadcast to the UI (unchanged).
         self.broadcast_msg(thread_id, msg.clone());
         // Route EVERY event to the dedicated unbounded
@@ -821,9 +890,10 @@ impl ApprovalPort for AgentEventHub {
         let (tx, rx) = oneshot::channel();
         let key = approval_key(thread_id, call_id);
         let registration = NEXT_APPROVAL_REGISTRATION.fetch_add(1, Ordering::Relaxed);
+        let request = self.requests.remove(&key).map(|(_, request)| request);
         self.approvals.insert(
             key.clone(),
-            PendingApproval { thread_id: thread_id.to_owned(), tx, registration },
+            PendingApproval { thread_id: thread_id.to_owned(), tx, registration, request },
         );
         // Owns the entry's cleanup on EVERY exit path — decision delivered,
         // timeout, and drop-mid-await (turn cancelled at the select! boundary).
@@ -866,9 +936,10 @@ impl QuestionnairePort for AgentEventHub {
         let (tx, rx) = oneshot::channel();
         let key = questionnaire_key(thread_id, call_id);
         let registration = NEXT_QUESTIONNAIRE_REGISTRATION.fetch_add(1, Ordering::Relaxed);
+        let request = self.requests.remove(&key).map(|(_, request)| request);
         self.questionnaires.insert(
             key.clone(),
-            PendingQuestionnaire { thread_id: thread_id.to_owned(), tx, registration },
+            PendingQuestionnaire { thread_id: thread_id.to_owned(), tx, registration, request },
         );
         // Owns the entry's cleanup on EVERY exit path — answers delivered,
         // timeout, and drop-mid-await (turn cancelled at the select! boundary).
@@ -1415,6 +1486,122 @@ mod tests {
             .expect("A's waiter resolved")
             .expect("A's waiter task ok");
         assert!(matches!(decision_a, slab_agent::port::ApprovalDecision::Approved(_)));
+    }
+
+    fn request_notification(thread: &str, item: &str) -> EventMsg {
+        use slab_agent::protocol::CommandExecutionRequestApprovalParams;
+        EventMsg::CommandExecutionRequestApproval(CommandExecutionRequestApprovalParams {
+            thread_id: thread.to_owned(),
+            turn_id: "0".to_owned(),
+            item_id: item.to_owned(),
+            command: format!("sleep {item}"),
+            cwd: String::new(),
+            reason: None,
+            category: None,
+            allowed_scopes: Vec::new(),
+            plan_snapshot: None,
+        })
+    }
+
+    fn listed_item_ids(hub: &AgentEventHub, thread: &str) -> Vec<String> {
+        hub.pending_requests(thread)
+            .iter()
+            .filter_map(super::pending_request_key)
+            .map(|key| key.rsplit(':').next().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    // MB-02: the hub keeps the request a thread is waiting for, so a resumed
+    // connection can be told about it again.
+    #[tokio::test]
+    async fn pending_requests_lists_what_a_thread_is_still_waiting_for() {
+        use slab_agent::port::AgentNotifyPort as _;
+
+        let hub = AgentEventHub::new();
+        assert!(hub.pending_requests("t-a").is_empty());
+
+        let mut waiters = Vec::new();
+        for (thread, item) in [("t-a", "call-1"), ("t-a", "call-2"), ("t-b", "call-1")] {
+            hub.on_event_msg(thread, &request_notification(thread, item)).await;
+            let waiter = {
+                let hub = hub.clone();
+                let thread = thread.to_owned();
+                let item = item.to_owned();
+                let descriptor = approval_descriptor();
+                tokio::spawn(async move {
+                    hub.request_approval(&thread, &item, "test_tool", &descriptor, None).await
+                })
+            };
+            waiters.push((thread, item, waiter));
+        }
+        hub.on_event_msg(
+            "t-a",
+            &EventMsg::QuestionnaireRequestAnswer(
+                slab_agent::protocol::QuestionnaireRequestAnswerParams {
+                    thread_id: "t-a".to_owned(),
+                    turn_id: "0".to_owned(),
+                    item_id: "q-1".to_owned(),
+                    question: "Which DB?".to_owned(),
+                    choices: Vec::new(),
+                    allow_multiple: false,
+                    allow_custom_input: false,
+                    required: false,
+                },
+            ),
+        )
+        .await;
+        let questionnaire = {
+            let hub = hub.clone();
+            tokio::spawn(async move {
+                hub.request_answers("t-a", "q-1", questionnaire_snapshot()).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // The thread's own requests, oldest first; another thread's request
+        // under the same call id stays out.
+        assert_eq!(listed_item_ids(&hub, "t-a"), vec!["call-1", "call-2", "q-1"]);
+        assert_eq!(listed_item_ids(&hub, "t-b"), vec!["call-1"]);
+        assert!(hub.pending_requests("t-none").is_empty());
+        let EventMsg::CommandExecutionRequestApproval(first) = &hub.pending_requests("t-a")[0]
+        else {
+            panic!("the request is listed as it was emitted");
+        };
+        assert_eq!(first.command, "sleep call-1");
+
+        // Resolving, then clearing, takes the requests off the list.
+        assert!(hub.approve_call("t-a", "call-1", false, slab_exec_policy::ApprovalScope::RunOnce));
+        assert_eq!(listed_item_ids(&hub, "t-a"), vec!["call-2", "q-1"]);
+        assert_eq!(hub.clear_pending_approvals("t-a"), 1);
+        assert_eq!(hub.clear_pending_questionnaires("t-a"), 1);
+        assert!(hub.pending_requests("t-a").is_empty());
+        assert_eq!(listed_item_ids(&hub, "t-b"), vec!["call-1"]);
+        assert!(hub.approve_call("t-b", "call-1", true, slab_exec_policy::ApprovalScope::RunOnce));
+
+        for (_, _, waiter) in waiters.drain(..) {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+                .await
+                .expect("waiter settled")
+                .expect("waiter task ok");
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), questionnaire)
+            .await
+            .expect("questionnaire waiter settled");
+    }
+
+    // A request broadcast without a following registration must not linger:
+    // the thread's teardown drops it.
+    #[tokio::test]
+    async fn clearing_a_thread_drops_a_request_nobody_registered() {
+        use slab_agent::port::AgentNotifyPort as _;
+
+        let hub = AgentEventHub::new();
+        hub.on_event_msg("t-a", &request_notification("t-a", "call-1")).await;
+        assert!(hub.requests.contains_key("approval:t-a:call-1"));
+
+        assert_eq!(hub.clear_pending_approvals("t-a"), 0);
+
+        assert!(!hub.requests.contains_key("approval:t-a:call-1"));
     }
 
     // ── pending-questionnaire ownership + teardown clearing ────────────────

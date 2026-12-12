@@ -56,6 +56,27 @@ ConversationController buildController(
   return ConversationController(sessionId: 's1', baseUrl: Uri.parse('http://127.0.0.1:3000'), client: client);
 }
 
+/// A controller whose client redials almost at once, so a dropped socket is
+/// replaced by the next one the factory hands out.
+ConversationController buildReconnectingController(FakeSocketFactory factory) {
+  final client = HarnessClient(
+    baseUrl: Uri.parse('http://127.0.0.1:3000'),
+    sessionId: 's1',
+    socketFactory: factory.call,
+    backoffBase: const Duration(milliseconds: 1),
+  );
+  return ConversationController(sessionId: 's1', baseUrl: Uri.parse('http://127.0.0.1:3000'), client: client);
+}
+
+Map<String, Object?> pendingApproval(String itemId) => {
+  'threadId': 't1',
+  'turnId': '0',
+  'itemId': itemId,
+  'command': 'cargo build',
+  'cwd': '/repo',
+  'allowedScopes': ['run_once'],
+};
+
 /// Records the requests for [silenced] methods without answering them, the
 /// way a server that never replies looks from the client.
 class _UnansweredSocket extends FakeSlabSocket {
@@ -211,6 +232,95 @@ void main() {
     // Unknown wire scopes are dropped, known ones preserved in order.
     expect(approval.allowedScopes.map((s) => s.wire), ['run_once', 'always_in_workspace']);
     await controller.dispose();
+  });
+
+  test('a reconnect keeps the approvals that are still pending', () async {
+    final first = FakeSlabSocket(onRequest: (method, params) => threadPayload());
+    final second = FakeSlabSocket(onRequest: (method, params) => threadPayload());
+    final factory = FakeSocketFactory([first, second]);
+    final controller = buildReconnectingController(factory);
+    await controller.start();
+
+    first.push(HarnessNotification.itemCommandExecutionRequestApproval, pendingApproval('c1'));
+    await pumpEventQueue();
+    expect(controller.state.approvals.single.itemId, 'c1');
+
+    // The transport drops and the client resumes the thread on a new socket.
+    first.drop();
+    await pumpEventQueue();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(factory.created.length, 2);
+    expect(second.countRequests(HarnessMethod.threadResume), 1);
+    expect(controller.state.connection, ConnectionPhase.ready);
+
+    expect(controller.state.approvals.map((a) => a.itemId), ['c1']);
+    // The server sends the request again on resume; it is the same approval.
+    second.push(HarnessNotification.itemCommandExecutionRequestApproval, pendingApproval('c1'));
+    await pumpEventQueue();
+    expect(controller.state.approvals.length, 1);
+
+    // It still resolves against the resumed connection.
+    second.onRequest = (method, params) => {'delivered': true};
+    await controller.resolveApproval('c1', true);
+    expect(controller.state.approvals, isEmpty);
+    expect(controller.state.approvalStatusByItemId['c1']!.name, 'approved');
+
+    await controller.dispose();
+  });
+
+  test('resuming another thread drops the approvals of the one left behind', () async {
+    final socket = FakeSlabSocket(onRequest: (method, params) => threadPayload());
+    final controller = buildController(socket);
+    await controller.start();
+
+    socket.push(HarnessNotification.itemCommandExecutionRequestApproval, pendingApproval('c1'));
+    await pumpEventQueue();
+    expect(controller.state.approvals.length, 1);
+
+    socket.onRequest = (method, params) {
+      if (method == HarnessMethod.threadResume) {
+        return {
+          'thread': {
+            'id': 't2',
+            'preview': 'p',
+            'modelProvider': 'llama',
+            'createdAt': 1,
+            'turns': const [],
+          },
+        };
+      }
+      return const {};
+    };
+    await controller.reconnect();
+
+    expect(controller.state.threadId, 't2');
+    expect(controller.state.approvals, isEmpty);
+    await controller.dispose();
+  });
+
+  test('a turn that ends denies the approvals it left pending', () async {
+    for (final terminal in [HarnessNotification.turnCompleted, HarnessNotification.error]) {
+      final socket = FakeSlabSocket(onRequest: (method, params) => threadPayload());
+      final controller = buildController(socket);
+      await controller.start();
+
+      socket.push(HarnessNotification.itemCommandExecutionRequestApproval, pendingApproval('c1'));
+      socket.push(HarnessNotification.itemCommandExecutionRequestApproval, pendingApproval('c2'));
+      await pumpEventQueue();
+      expect(controller.state.approvals.length, 2);
+      // One of them was decided before the turn ended.
+      socket.onRequest = (method, params) => {'delivered': true};
+      await controller.resolveApproval('c2', false);
+
+      socket.push(terminal, {'threadId': 't1', 'code': 'error', 'message': 'boom'});
+      await pumpEventQueue();
+
+      expect(controller.state.approvals, isEmpty, reason: 'after $terminal');
+      expect(controller.state.approvalStatusByItemId['c1']!.name, 'denied', reason: 'after $terminal');
+      expect(controller.state.approvalStatusByItemId['c2']!.name, 'denied', reason: 'after $terminal');
+
+      await controller.dispose();
+    }
   });
 
   test('model/load notifications drive the loading phase', () async {
