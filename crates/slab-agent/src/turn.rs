@@ -719,30 +719,8 @@ pub(crate) async fn finalize_unresolved_tool_calls(
 
     // Step 2: synthesize failed tool results for unanswered calls in the
     // trailing assistant message with tool calls.
-    let Some(trailing_calls) = messages.iter().rev().find_map(|message| {
-        if message.role == "assistant" && !message.tool_calls.is_empty() {
-            Some(
-                message
-                    .tool_calls
-                    .iter()
-                    .map(|call| (call.id.clone().unwrap_or_default(), call.function.name.clone()))
-                    .collect::<Vec<_>>(),
-            )
-        } else {
-            None
-        }
-    }) else {
-        return;
-    };
-    let answered: HashSet<String> = messages
-        .iter()
-        .filter(|message| message.role == "tool")
-        .filter_map(|message| message.tool_call_id.clone())
-        .collect();
-    for (call_id, tool_name) in trailing_calls {
-        if call_id.is_empty() || answered.contains(&call_id) {
-            continue;
-        }
+    let unanswered = unanswered_trailing_tool_calls(messages);
+    for (call_id, tool_name) in unanswered {
         let tool_result = ConversationMessage {
             role: "tool".to_owned(),
             content: ConversationMessageContent::Text(note.to_owned()),
@@ -753,6 +731,33 @@ pub(crate) async fn finalize_unresolved_tool_calls(
         emit_message_appended(notify, thread_id, turn_index, &tool_result).await;
         messages.push(tool_result);
     }
+}
+
+/// The calls of the trailing assistant message that carries tool calls and
+/// have no tool result after it: `(call id, tool name)`.
+///
+/// Only the messages after that assistant message count as answers. A model
+/// that writes the same call id in every turn would otherwise have an older
+/// result answer its newest call, and that call never gets the failed result
+/// the protocol needs.
+fn unanswered_trailing_tool_calls(messages: &[ConversationMessage]) -> Vec<(String, String)> {
+    let Some(index) = messages
+        .iter()
+        .rposition(|message| message.role == "assistant" && !message.tool_calls.is_empty())
+    else {
+        return Vec::new();
+    };
+    let answered: HashSet<&str> = messages[index + 1..]
+        .iter()
+        .filter(|message| message.role == "tool")
+        .filter_map(|message| message.tool_call_id.as_deref())
+        .collect();
+    messages[index]
+        .tool_calls
+        .iter()
+        .map(|call| (call.id.clone().unwrap_or_default(), call.function.name.clone()))
+        .filter(|(call_id, _)| !call_id.is_empty() && !answered.contains(call_id.as_str()))
+        .collect()
 }
 
 /// External tools that require provider/network reachability and are removed
@@ -1465,6 +1470,11 @@ impl LlmStreamObserver for TurnTextDeltaObserver<'_> {
 #[cfg(test)]
 mod tests {
     use super::{is_external_tool_name, strip_think_blocks};
+    use crate::port::{AgentNotifyPort, ThreadStatus};
+    use slab_types::{
+        ConversationMessage, ConversationMessageContent, ConversationToolCall,
+        ConversationToolFunction,
+    };
 
     #[test]
     fn strip_think_blocks_removes_embedded_reasoning_wrapper() {
@@ -1518,5 +1528,91 @@ mod tests {
             assert!(!is_external_tool_name(local), "{local} should stay available offline");
             assert!(!is_external_tool_name(local), "{local} should stay available offline");
         }
+    }
+
+    // ── protocol-completeness repair ─────────────────────────────────────────
+
+    struct NoopNotify;
+
+    #[async_trait::async_trait]
+    impl AgentNotifyPort for NoopNotify {
+        async fn on_status_change(&self, _thread_id: &str, _status: ThreadStatus) {}
+    }
+
+    fn tool_request(call_id: &str, tool_name: &str) -> ConversationMessage {
+        ConversationMessage {
+            role: "assistant".to_owned(),
+            content: ConversationMessageContent::Text(String::new()),
+            name: None,
+            tool_call_id: None,
+            tool_calls: vec![ConversationToolCall {
+                id: Some(call_id.to_owned()),
+                r#type: "function".to_owned(),
+                function: ConversationToolFunction {
+                    name: tool_name.to_owned(),
+                    arguments: "{}".to_owned(),
+                },
+            }],
+        }
+    }
+
+    fn tool_result(call_id: &str) -> ConversationMessage {
+        ConversationMessage {
+            role: "tool".to_owned(),
+            content: ConversationMessageContent::Text("ok".to_owned()),
+            name: None,
+            tool_call_id: Some(call_id.to_owned()),
+            tool_calls: Vec::new(),
+        }
+    }
+
+    fn tool_results(messages: &[ConversationMessage]) -> Vec<&str> {
+        messages
+            .iter()
+            .filter(|message| message.role == "tool")
+            .filter_map(|message| message.tool_call_id.as_deref())
+            .collect()
+    }
+
+    // RUN-01: a model that reuses a call id across turns left the trailing
+    // call unanswered, because an older result with the same id counted as
+    // its answer.
+    #[tokio::test]
+    async fn trailing_call_gets_a_result_even_if_an_older_call_used_the_same_id() {
+        let mut messages = vec![
+            tool_request("call_1", "shell"),
+            tool_result("call_1"),
+            tool_request("call_1", "read_file"),
+        ];
+
+        super::finalize_unresolved_tool_calls(
+            &NoopNotify,
+            "thread",
+            0,
+            &mut messages,
+            None,
+            "[interrupted]",
+        )
+        .await;
+
+        assert_eq!(
+            tool_results(&messages),
+            vec!["call_1", "call_1"],
+            "the trailing call_1 needs a result of its own"
+        );
+        assert_eq!(messages.last().and_then(|message| message.name.as_deref()), Some("read_file"));
+    }
+
+    #[tokio::test]
+    async fn answered_trailing_call_and_calls_without_an_id_are_left_alone() {
+        let mut answered = vec![tool_request("call_1", "shell"), tool_result("call_1")];
+        super::finalize_unresolved_tool_calls(&NoopNotify, "thread", 0, &mut answered, None, "[x]")
+            .await;
+        assert_eq!(tool_results(&answered), vec!["call_1"]);
+
+        let mut unnamed = vec![tool_request("", "shell")];
+        super::finalize_unresolved_tool_calls(&NoopNotify, "thread", 0, &mut unnamed, None, "[x]")
+            .await;
+        assert!(tool_results(&unnamed).is_empty());
     }
 }

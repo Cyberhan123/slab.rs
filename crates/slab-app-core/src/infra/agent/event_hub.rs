@@ -95,15 +95,14 @@ const QUESTIONNAIRE_TIMEOUT_SECS: u64 = 300;
 pub struct AgentEventHub {
     /// Per-thread event channels with a bounded replay history.
     channels: Arc<DashMap<String, EventChannel>>,
-    /// Pending approval requests: `approval:<call_id>` → [`PendingApproval`].
-    /// The key stays call_id-scoped (the correlation id is globally unique in
-    /// practice and avoids the fragile harness↔real thread-id remap); the
-    /// VALUE carries the owning thread id for ownership verification and
-    /// teardown clearing.
+    /// Pending approval requests: `approval:<thread_id>:<call_id>` →
+    /// [`PendingApproval`]. The thread is part of the key: the call id is the
+    /// model's tool-call id, which a model may write again in another thread,
+    /// and without the thread in the key the second request would replace the
+    /// first. The VALUE carries the thread id for teardown clearing.
     approvals: Arc<DashMap<String, PendingApproval>>,
-    /// Pending questionnaire answers: `questionnaire:<call_id>` →
-    /// [`PendingQuestionnaire`]. Same key/ownership scheme as `approvals`
-    /// (call_id-scoped key, thread id in the value for ownership checks).
+    /// Pending questionnaire answers: `questionnaire:<thread_id>:<call_id>` →
+    /// [`PendingQuestionnaire`]. Same key scheme as `approvals`.
     questionnaires: Arc<DashMap<String, PendingQuestionnaire>>,
     /// Per-thread DEDICATED UNBOUNDED persistence channel.
     /// Replaces the bounded broadcast for the rollout persistence observer so
@@ -417,22 +416,18 @@ impl AgentEventHub {
 
     /// Send an approval decision for a pending tool call.
     ///
-    /// The pending entry is matched by the approval correlation id — normally
-    /// the provider-assigned `tool_call.id` (the same id the item lifecycle
-    /// events use), falling back to a fresh per-call UUID when the provider id
-    /// is empty. Keying by this id alone avoids the fragile harness↔real
-    /// thread-id remap that previously caused resolves to miss the pending
-    /// entry. The entry's owning thread id is verified against `thread_id`
-    /// when both are known, so a resolve routed to the wrong thread cannot
-    /// deliver a decision cross-thread.
+    /// Resolve the approval `thread_id` has pending for `call_id` — normally
+    /// the model's tool-call id, the same id the item lifecycle events use.
+    /// The entry lives under both, so a resolve only ever reaches the caller's
+    /// own thread: one routed to another thread finds nothing and leaves the
+    /// real entry pending for a correctly-routed retry.
     ///
     /// `scope` is the user's persistence choice (run-once / workspace / always
     /// / deny); it flows back to the exec-policy engine via the returned
     /// [`ApprovalDecision`].
     ///
     /// Returns `true` if the pending approval was found and the decision was
-    /// delivered; `false` if no matching pending approval exists (or the
-    /// ownership check failed).
+    /// delivered; `false` if this thread has no approval pending for the call.
     pub fn approve_call(
         &self,
         thread_id: &str,
@@ -440,23 +435,7 @@ impl AgentEventHub {
         approved: bool,
         scope: slab_exec_policy::ApprovalScope,
     ) -> bool {
-        let key = approval_key(call_id);
-        // Ownership check BEFORE removal: a mismatched resolve must refuse
-        // without consuming the entry (a correctly-routed retry still works).
-        if let Some(entry) = self.approvals.get(&key)
-            && !entry.value().thread_id.is_empty()
-            && !thread_id.is_empty()
-            && entry.value().thread_id != thread_id
-        {
-            warn!(
-                call_id,
-                owner_thread = %entry.value().thread_id,
-                resolve_thread = %thread_id,
-                "approval resolve routed to the wrong thread; refusing cross-thread delivery"
-            );
-            return false;
-        }
-        let Some((_, pending)) = self.approvals.remove(&key) else {
+        let Some((_, pending)) = self.approvals.remove(&approval_key(thread_id, call_id)) else {
             // Distinguishable from the dead-receiver case below: the pending
             // call was already resolved, timed out (auto-reject after
             // APPROVAL_TIMEOUT_SECS), or cleared by run teardown — the client
@@ -515,34 +494,19 @@ impl AgentEventHub {
         cleared
     }
 
-    /// Deliver the user's answers to a pending questionnaire. Mirrors
-    /// [`Self::approve_call`]: the entry is matched by the questionnaire
-    /// correlation id (the notification `item_id` — the provider tool-call id
-    /// or the per-call UUID fallback) and ownership is verified against
-    /// `thread_id`, so a resolve routed to the wrong thread is refused without
-    /// consuming the entry. Returns `true` when the answers were delivered.
+    /// Deliver the user's answers to the questionnaire `thread_id` has
+    /// pending for `call_id` (the notification `item_id`). Mirrors
+    /// [`Self::approve_call`]: the entry lives under the thread and the call,
+    /// so a resolve routed to another thread finds nothing and leaves the real
+    /// entry pending. Returns `true` when the answers were delivered.
     pub fn resolve_questionnaire(
         &self,
         thread_id: &str,
         call_id: &str,
         answers: &serde_json::Value,
     ) -> bool {
-        let key = questionnaire_key(call_id);
-        // Ownership check BEFORE removal (same rationale as approve_call).
-        if let Some(entry) = self.questionnaires.get(&key)
-            && !entry.value().thread_id.is_empty()
-            && !thread_id.is_empty()
-            && entry.value().thread_id != thread_id
-        {
-            warn!(
-                call_id,
-                owner_thread = %entry.value().thread_id,
-                resolve_thread = %thread_id,
-                "questionnaire resolve routed to the wrong thread; refusing cross-thread delivery"
-            );
-            return false;
-        }
-        let Some((_, pending)) = self.questionnaires.remove(&key) else {
+        let Some((_, pending)) = self.questionnaires.remove(&questionnaire_key(thread_id, call_id))
+        else {
             warn!(
                 call_id,
                 resolve_thread = %thread_id,
@@ -714,12 +678,14 @@ impl AgentEventHub {
     }
 }
 
-fn approval_key(call_id: &str) -> String {
-    format!("approval:{call_id}")
+/// A pending request is keyed by thread and call id: the call id alone is
+/// the model's and may be written again by another thread.
+fn approval_key(thread_id: &str, call_id: &str) -> String {
+    format!("approval:{thread_id}:{call_id}")
 }
 
-fn questionnaire_key(call_id: &str) -> String {
-    format!("questionnaire:{call_id}")
+fn questionnaire_key(thread_id: &str, call_id: &str) -> String {
+    format!("questionnaire:{thread_id}:{call_id}")
 }
 
 /// Monotonic registration token for the questionnaire map — same role as
@@ -753,12 +719,13 @@ impl Drop for PendingQuestionnaireGuard {
 }
 
 /// Monotonic registration token so a dropped [`request_approval`] future can
-/// remove exactly its own pending entry — a same-`call_id` re-registration
-/// (provider tool-call id reuse) may own the map slot by then.
+/// remove exactly its own pending entry — a re-registration under the same
+/// thread and call id may own the map slot by then.
 static NEXT_APPROVAL_REGISTRATION: AtomicU64 = AtomicU64::new(1);
 
-/// A pending approval decision: the waiting thread's id (for ownership checks
-/// and teardown clearing) plus the oneshot back to the turn loop.
+/// A pending approval decision: the waiting thread's id (for teardown
+/// clearing; the map key carries it too) plus the oneshot back to the turn
+/// loop.
 struct PendingApproval {
     thread_id: String,
     tx: oneshot::Sender<ApprovalDecision>,
@@ -852,7 +819,7 @@ impl ApprovalPort for AgentEventHub {
         _risk: Option<ToolRiskAssessment>,
     ) -> ApprovalDecision {
         let (tx, rx) = oneshot::channel();
-        let key = approval_key(call_id);
+        let key = approval_key(thread_id, call_id);
         let registration = NEXT_APPROVAL_REGISTRATION.fetch_add(1, Ordering::Relaxed);
         self.approvals.insert(
             key.clone(),
@@ -897,7 +864,7 @@ impl QuestionnairePort for AgentEventHub {
         _snapshot: serde_json::Value,
     ) -> serde_json::Value {
         let (tx, rx) = oneshot::channel();
-        let key = questionnaire_key(call_id);
+        let key = questionnaire_key(thread_id, call_id);
         let registration = NEXT_QUESTIONNAIRE_REGISTRATION.fetch_add(1, Ordering::Relaxed);
         self.questionnaires.insert(
             key.clone(),
@@ -1336,7 +1303,7 @@ mod tests {
         };
         // Let the waiter register its pending entry.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        assert!(hub.approvals.contains_key("approval:call-drop"));
+        assert!(hub.approvals.contains_key("approval:t-drop:call-drop"));
 
         // Aborting the task drops the future at its await point — the same
         // shape as the turn loop abandoning the request on cancellation.
@@ -1344,7 +1311,7 @@ mod tests {
         let _ = waiter.await;
 
         assert!(
-            !hub.approvals.contains_key("approval:call-drop"),
+            !hub.approvals.contains_key("approval:t-drop:call-drop"),
             "dropped request must remove its own pending entry"
         );
         // Resolving now reports the clean no-pending miss (not a dead receiver).
@@ -1371,7 +1338,7 @@ mod tests {
         };
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         let first_registration =
-            hub.approvals.get("approval:call-dup").expect("first entry present").registration;
+            hub.approvals.get("approval:t-dup:call-dup").expect("first entry present").registration;
 
         // A second registration under the same call id replaces the first.
         let second = {
@@ -1383,7 +1350,10 @@ mod tests {
         };
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert_ne!(
-            hub.approvals.get("approval:call-dup").expect("second entry present").registration,
+            hub.approvals
+                .get("approval:t-dup:call-dup")
+                .expect("second entry present")
+                .registration,
             first_registration,
             "second registration must have replaced the first"
         );
@@ -1391,7 +1361,7 @@ mod tests {
         // Abandon the FIRST waiter — its guard must leave the second entry alone.
         first.abort();
         let _ = first.await;
-        assert!(hub.approvals.contains_key("approval:call-dup"));
+        assert!(hub.approvals.contains_key("approval:t-dup:call-dup"));
 
         // The second waiter is still resolvable.
         assert!(hub.approve_call(
@@ -1405,6 +1375,46 @@ mod tests {
             .expect("second waiter resolved")
             .expect("waiter task ok");
         assert!(matches!(decision, slab_agent::port::ApprovalDecision::Approved(_)));
+    }
+
+    // RUN-01: two threads that ask under the same call id (a model reusing its
+    // ids) must each keep an approval of their own.
+    #[tokio::test]
+    async fn same_call_id_in_two_threads_keeps_both_approvals_pending() {
+        let hub = AgentEventHub::new();
+        let waiter_a = {
+            let hub = hub.clone();
+            let descriptor = approval_descriptor();
+            tokio::spawn(async move {
+                hub.request_approval("t-a", "call-1", "test_tool", &descriptor, None).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let waiter_b = {
+            let hub = hub.clone();
+            let descriptor = approval_descriptor();
+            tokio::spawn(async move {
+                hub.request_approval("t-b", "call-1", "test_tool", &descriptor, None).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        assert!(hub.approve_call("t-b", "call-1", false, slab_exec_policy::ApprovalScope::RunOnce));
+        let decision_b = tokio::time::timeout(std::time::Duration::from_secs(1), waiter_b)
+            .await
+            .expect("B's waiter resolved")
+            .expect("B's waiter task ok");
+        assert!(matches!(decision_b, slab_agent::port::ApprovalDecision::Rejected));
+
+        assert!(
+            hub.approve_call("t-a", "call-1", true, slab_exec_policy::ApprovalScope::RunOnce),
+            "A's approval is still pending"
+        );
+        let decision_a = tokio::time::timeout(std::time::Duration::from_secs(1), waiter_a)
+            .await
+            .expect("A's waiter resolved")
+            .expect("A's waiter task ok");
+        assert!(matches!(decision_a, slab_agent::port::ApprovalDecision::Approved(_)));
     }
 
     // ── pending-questionnaire ownership + teardown clearing ────────────────
@@ -1496,6 +1506,42 @@ mod tests {
         assert_eq!(answered_b["custom"], "postgres");
     }
 
+    #[tokio::test]
+    async fn same_call_id_in_two_threads_keeps_both_questionnaires_pending() {
+        let hub = AgentEventHub::new();
+        let waiter_a = {
+            let hub = hub.clone();
+            let snapshot = questionnaire_snapshot();
+            tokio::spawn(async move { hub.request_answers("t-a", "q-1", snapshot).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let waiter_b = {
+            let hub = hub.clone();
+            let snapshot = questionnaire_snapshot();
+            tokio::spawn(async move { hub.request_answers("t-b", "q-1", snapshot).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let for_b = serde_json::json!({ "status": "answered", "custom": "for b" });
+        assert!(hub.resolve_questionnaire("t-b", "q-1", &for_b));
+        let received_b = tokio::time::timeout(std::time::Duration::from_secs(1), waiter_b)
+            .await
+            .expect("B's waiter answered")
+            .expect("B's waiter task ok");
+        assert_eq!(received_b["custom"], "for b");
+
+        let for_a = serde_json::json!({ "status": "answered", "custom": "for a" });
+        assert!(
+            hub.resolve_questionnaire("t-a", "q-1", &for_a),
+            "A's questionnaire is still pending"
+        );
+        let received_a = tokio::time::timeout(std::time::Duration::from_secs(1), waiter_a)
+            .await
+            .expect("A's waiter answered")
+            .expect("A's waiter task ok");
+        assert_eq!(received_a["custom"], "for a");
+    }
+
     // A `request_answers` future dropped mid-await must remove its own entry —
     // the questionnaire mirror of the approval drop-guard contract.
     #[tokio::test]
@@ -1507,13 +1553,13 @@ mod tests {
             tokio::spawn(async move { hub.request_answers("t-drop", "q-drop", snapshot).await })
         };
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        assert!(hub.questionnaires.contains_key("questionnaire:q-drop"));
+        assert!(hub.questionnaires.contains_key("questionnaire:t-drop:q-drop"));
 
         waiter.abort();
         let _ = waiter.await;
 
         assert!(
-            !hub.questionnaires.contains_key("questionnaire:q-drop"),
+            !hub.questionnaires.contains_key("questionnaire:t-drop:q-drop"),
             "dropped request must remove its own pending entry"
         );
         assert!(!hub.resolve_questionnaire(
