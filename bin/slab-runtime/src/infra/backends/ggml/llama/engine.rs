@@ -16,12 +16,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::domain::models::{
     GgmlLlamaLoadConfig, GgmlLlamaLoadMetadata, GgmlLlamaQuantizeInput, GgmlLlamaQuantizeOutput,
-    TextGenerationMetadata, TextGenerationStreamEvent, TextGenerationUsage,
-    TextPromptTokensDetails, TextStopMetadata,
+    TextGenerationImagePart, TextGenerationMetadata, TextGenerationStreamEvent,
+    TextGenerationUsage, TextPromptTokensDetails, TextStopMetadata,
 };
 
 use super::kv_cache_store::{CachedSession, KvCacheStore, ModelFingerprint};
@@ -73,6 +73,12 @@ pub(crate) struct LlamaDispatchOutput {
 }
 
 const SESSION_BINDING_BUSY_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// Ceiling for the snapshot bytes the session bindings keep in memory. A
+/// Qwen2.5-0.5B snapshot is about 12 KB per token, so this keeps some eight
+/// threads of 10k tokens resident; an evicted session loads from disk when
+/// its next turn asks for it.
+const MAX_RESIDENT_SNAPSHOT_BYTES: usize = 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ThinkingDelta {
@@ -211,8 +217,19 @@ fn resolve_logit_bias_value(value: &serde_json::Value) -> Option<f32> {
 
 #[derive(Debug, Clone)]
 enum SessionBinding {
-    Ready { snapshot: LlamaSessionSnapshot, cached_prompt: String, grammar: Option<String> },
-    Busy { request_id: String, started_at: Instant },
+    /// The snapshot of a session waiting for its next turn. `last_used` is
+    /// when it was committed; the resident snapshots go from the oldest when
+    /// the table holds more than [`MAX_RESIDENT_SNAPSHOT_BYTES`].
+    Ready {
+        snapshot: LlamaSessionSnapshot,
+        cached_prompt: String,
+        grammar: Option<String>,
+        last_used: Instant,
+    },
+    Busy {
+        request_id: String,
+        started_at: Instant,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +245,9 @@ struct PreparedSession {
     delta_prompt: String,
     full_prompt: String,
     cached_tokens: u32,
+    /// The images behind the markers in `delta_prompt`: the whole request
+    /// list on a full prefill, only the new ones behind a restored snapshot.
+    image_parts: Vec<TextGenerationImagePart>,
 }
 
 fn plan_session_reuse(
@@ -261,7 +281,9 @@ fn plan_session_reuse(
                 cached_tokens: 0,
             })
         }
-        Some(SessionBinding::Ready { snapshot, cached_prompt, grammar: cached_grammar }) => {
+        Some(SessionBinding::Ready {
+            snapshot, cached_prompt, grammar: cached_grammar, ..
+        }) => {
             if cached_grammar.as_deref() != gbnf {
                 return Ok(SessionReusePlan::CreateFresh {
                     delta_prompt: full_prompt.to_owned(),
@@ -318,6 +340,67 @@ async fn restore_or_create_session<'a>(
         }
         SnapshotStart::Failed(error) => Err(error),
     }
+}
+
+/// The images a turn still has to decode before generating.
+///
+/// A full prefill decodes every image in the request. When a snapshot is
+/// restored, the images behind the markers in the cached prefix are already in
+/// the KV cache, and `mtmd_tokenize` wants exactly one bitmap per marker left
+/// in the delta prompt: only the last images of the list are handed over. More
+/// markers in the delta than images in the list is not a slice to take; the
+/// list goes as it is and mtmd reports the mismatch.
+fn images_to_prefill<'a>(
+    delta_prompt: &str,
+    full_prompt: &str,
+    image_parts: &'a [TextGenerationImagePart],
+) -> &'a [TextGenerationImagePart] {
+    if delta_prompt == full_prompt {
+        return image_parts;
+    }
+    let markers = delta_prompt.matches(MTMD_MEDIA_SENTINEL).count();
+    match image_parts.len().checked_sub(markers) {
+        Some(first_new) => &image_parts[first_new..],
+        None => image_parts,
+    }
+}
+
+/// Brings the snapshot bytes held by the table's `Ready` bindings under
+/// `budget` by removing the least recently committed ones. A `Busy` binding
+/// holds no snapshot and is never touched. The newest binding stays even when
+/// its snapshot alone is over the budget. Returns the keys removed.
+fn evict_oldest_snapshots_over_budget(
+    bindings: &mut HashMap<String, SessionBinding>,
+    budget: usize,
+) -> Vec<String> {
+    let mut resident: Vec<(Instant, String, usize)> = bindings
+        .iter()
+        .filter_map(|(key, binding)| match binding {
+            SessionBinding::Ready { snapshot, last_used, .. } => {
+                Some((*last_used, key.clone(), snapshot.state.len()))
+            }
+            SessionBinding::Busy { .. } => None,
+        })
+        .collect();
+    let total: usize = resident.iter().map(|(_, _, bytes)| bytes).sum();
+    if total <= budget {
+        return Vec::new();
+    }
+
+    // Oldest first; the key breaks a tie between two commits in one instant.
+    resident.sort();
+    let mut over = total - budget;
+    let mut evicted = Vec::new();
+    // The last one is the session committed last: it stays whatever its size.
+    for (_, key, bytes) in resident.iter().take(resident.len() - 1) {
+        if over == 0 {
+            break;
+        }
+        bindings.remove(key);
+        evicted.push(key.clone());
+        over = over.saturating_sub(*bytes);
+    }
+    evicted
 }
 
 #[derive(Debug)]
@@ -797,6 +880,7 @@ impl GGMLLlamaEngine {
                 key: None,
                 sid: None,
                 delta_prompt: full_prompt.clone(),
+                image_parts: request.image_parts.clone(),
                 full_prompt,
                 cached_tokens: 0,
             });
@@ -821,6 +905,7 @@ impl GGMLLlamaEngine {
                         snapshot: cached.snapshot,
                         cached_prompt: cached.cached_prompt,
                         grammar: cached.grammar,
+                        last_used: Instant::now(),
                     },
                 );
             }
@@ -889,7 +974,18 @@ impl GGMLLlamaEngine {
             }
         };
 
-        Ok(PreparedSession { key: Some(key), sid, delta_prompt, full_prompt, cached_tokens })
+        // Only the markers left in the delta still need a bitmap.
+        let image_parts =
+            images_to_prefill(&delta_prompt, &full_prompt, &request.image_parts).to_vec();
+
+        Ok(PreparedSession {
+            key: Some(key),
+            sid,
+            delta_prompt,
+            image_parts,
+            full_prompt,
+            cached_tokens,
+        })
     }
 
     fn build_usage(
@@ -945,8 +1041,26 @@ impl GGMLLlamaEngine {
         // Best-effort disk mirror before the snapshot is moved.
         self.persist_disk_session(&key, &snapshot, cached_prompt.clone(), gbnf.as_deref());
 
-        self.lock_session_bindings()?
-            .insert(key, SessionBinding::Ready { snapshot, cached_prompt, grammar: gbnf });
+        {
+            let mut bindings = self.lock_session_bindings()?;
+            bindings.insert(
+                key,
+                SessionBinding::Ready {
+                    snapshot,
+                    cached_prompt,
+                    grammar: gbnf,
+                    last_used: Instant::now(),
+                },
+            );
+            let evicted =
+                evict_oldest_snapshots_over_budget(&mut bindings, MAX_RESIDENT_SNAPSHOT_BYTES);
+            if !evicted.is_empty() {
+                debug!(
+                    sessions = ?evicted,
+                    "evicted resident llama session snapshots over the byte budget; they load from disk when a turn needs them"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -999,7 +1113,7 @@ impl GGMLLlamaEngine {
                 gbnf,
                 request.ignore_eos,
                 &logit_bias,
-                &request.image_parts,
+                &prepared.image_parts,
                 thinking_budget,
             )
             .await
@@ -1034,32 +1148,42 @@ impl GGMLLlamaEngine {
                 if !reasoning.is_empty() {
                     metadata.reasoning_content = Some(reasoning.to_owned());
                 }
-                if let Err(error) = self
-                    .commit_managed_session(
-                        prepared.key,
-                        prepared.sid,
-                        &prepared.full_prompt,
-                        &trimmed_text,
-                        commit_gbnf,
-                    )
-                    .await
-                {
-                    if let Some(trace_context) = agent_trace.as_ref() {
+                if keeps_session_snapshot(prepared.key.is_some(), true, stop_matched, false) {
+                    if let Err(error) = self
+                        .commit_managed_session(
+                            prepared.key,
+                            prepared.sid,
+                            &prepared.full_prompt,
+                            &trimmed_text,
+                            commit_gbnf,
+                        )
+                        .await
+                    {
+                        if let Some(trace_context) = agent_trace.as_ref() {
+                            record_json_from_context(
+                                trace_context,
+                                "slab-runtime",
+                                "llama_session_commit_failed",
+                                serde_json::json!({ "error": error.to_string() }),
+                            );
+                        }
+                        warn!(error = %error, "failed to persist llama session snapshot after inference");
+                    } else if let Some(trace_context) = agent_trace.as_ref() {
                         record_json_from_context(
                             trace_context,
                             "slab-runtime",
-                            "llama_session_commit_failed",
-                            serde_json::json!({ "error": error.to_string() }),
+                            "llama_session_committed",
+                            serde_json::json!({ "mode": "text" }),
                         );
                     }
-                    warn!(error = %error, "failed to persist llama session snapshot after inference");
-                } else if let Some(trace_context) = agent_trace.as_ref() {
-                    record_json_from_context(
-                        trace_context,
-                        "slab-runtime",
-                        "llama_session_committed",
-                        serde_json::json!({ "mode": "text" }),
+                } else if stop_matched && let Some(key) = prepared.key.as_deref() {
+                    // The worker generated past the stop sequence, so the
+                    // snapshot would reach beyond the text that was returned.
+                    debug!(
+                        session_key = key,
+                        "llama session dropped after a stop sequence match; the next turn prefills this one again"
                     );
+                    self.drop_managed_session(prepared.key.clone(), prepared.sid).await;
                 }
                 if let Some(trace_context) = agent_trace.as_ref() {
                     record_json_from_context(
@@ -1124,7 +1248,7 @@ impl GGMLLlamaEngine {
                 gbnf,
                 request.ignore_eos,
                 &logit_bias,
-                &request.image_parts,
+                &prepared.image_parts,
                 thinking_budget,
             )
             .await
@@ -1443,12 +1567,12 @@ impl GGMLLlamaEngine {
             // window where a rapid back-to-back inference (e.g. after an
             // auto-allowed tool such as `plan`, which does not gate on approval)
             // saw the session key still Busy and was rejected with SessionKeyBusy.
-            if key.is_some()
-                && effectively_completed
-                && !forward_failed
-                && !stream_error
-                && !cancelled
-            {
+            if keeps_session_snapshot(
+                key.is_some(),
+                completed,
+                stop_matched,
+                forward_failed || stream_error || cancelled,
+            ) {
                 if let Err(error) = engine
                     .commit_managed_session(key, Some(sid), &full_prompt, &generated, gbnf)
                     .await
@@ -1478,10 +1602,18 @@ impl GGMLLlamaEngine {
                         "llama_session_dropped",
                         serde_json::json!({
                             "completed": effectively_completed,
+                            "stop_matched": stop_matched,
                             "forward_failed": forward_failed,
                             "stream_error": stream_error,
                             "cancelled": cancelled,
                         }),
+                    );
+                }
+                if key.is_some() {
+                    debug!(
+                        session_id = sid,
+                        stop_matched,
+                        "llama session dropped; the next turn prefills this one again"
                     );
                 }
                 engine.drop_managed_session(key, Some(sid)).await;
@@ -1977,8 +2109,22 @@ fn stream_cut_off(
     !(completed || stop_matched) && !stream_error && !cancelled && !forward_failed
 }
 
+/// Whether a finished turn keeps its session for the next one. A turn cut by
+/// a stop sequence does not: streaming has already cancelled the worker, and
+/// without streaming the worker generated past the stop, so a snapshot would
+/// hold tokens the client never saw. The next turn prefills such a turn again.
+fn keeps_session_snapshot(
+    has_session: bool,
+    completed: bool,
+    stop_matched: bool,
+    interrupted: bool,
+) -> bool {
+    has_session && completed && !stop_matched && !interrupted
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -1988,9 +2134,11 @@ mod tests {
     use slab_utils::thinking_markers::{ParsedThinkingOutput, parse_thinking_output};
 
     use super::{
-        GGMLLlamaEngineError, LlamaDispatchRequest, SESSION_BINDING_BUSY_TTL, SessionBinding,
-        SessionReusePlan, SnapshotStart, ThinkingDelta, ThinkingStreamState, llama_request_payload,
-        parse_generated_thinking_output, plan_session_reuse, restore_or_create_session,
+        GGMLLlamaEngineError, LlamaDispatchRequest, MTMD_MEDIA_SENTINEL, SESSION_BINDING_BUSY_TTL,
+        SessionBinding, SessionReusePlan, SnapshotStart, TextGenerationImagePart, ThinkingDelta,
+        ThinkingStreamState, evict_oldest_snapshots_over_budget, images_to_prefill,
+        llama_request_payload, parse_generated_thinking_output, plan_session_reuse,
+        restore_or_create_session,
     };
     use crate::infra::backends::ggml;
 
@@ -2064,6 +2212,151 @@ mod tests {
             !discarded.load(Ordering::SeqCst),
             "a failure unrelated to the snapshot must not drop it"
         );
+    }
+
+    fn image(id: u8) -> TextGenerationImagePart {
+        TextGenerationImagePart { data: vec![id], mime_type: Some("image/png".to_owned()) }
+    }
+
+    /// The first byte of every image in `parts`, enough to tell them apart.
+    fn image_ids(parts: &[TextGenerationImagePart]) -> Vec<u8> {
+        parts.iter().map(|part| part.data[0]).collect()
+    }
+
+    #[test]
+    fn only_the_images_behind_the_uncached_markers_are_prefilled() {
+        let full_prompt =
+            format!("a{MTMD_MEDIA_SENTINEL}b{MTMD_MEDIA_SENTINEL}c{MTMD_MEDIA_SENTINEL}d");
+        let one_new = format!("{MTMD_MEDIA_SENTINEL}d");
+        let two_new = format!("{MTMD_MEDIA_SENTINEL}c{MTMD_MEDIA_SENTINEL}d");
+        let images = [image(1), image(2), image(3)];
+        let cases = [
+            ("a full prefill decodes every image", full_prompt.as_str(), vec![1, 2, 3]),
+            ("every image is in the cached prefix", "d", vec![]),
+            ("one image is new", one_new.as_str(), vec![3]),
+            ("two images never made it into a snapshot", two_new.as_str(), vec![2, 3]),
+        ];
+
+        for (name, delta_prompt, expected) in cases {
+            assert_eq!(
+                image_ids(images_to_prefill(delta_prompt, &full_prompt, &images)),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn more_markers_than_images_leave_the_list_for_mtmd_to_report() {
+        let prompt = format!("a{MTMD_MEDIA_SENTINEL}{MTMD_MEDIA_SENTINEL}b");
+        assert_eq!(image_ids(images_to_prefill(&prompt, &prompt, &[image(9)])), [9]);
+        assert!(images_to_prefill(&prompt, &prompt, &[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rejected_snapshot_prefills_every_image_again() {
+        let full_prompt = format!("a{MTMD_MEDIA_SENTINEL}b{MTMD_MEDIA_SENTINEL}c");
+        let images = [image(1), image(2)];
+
+        let (_, delta_prompt, _) = restore_or_create_session(
+            &full_prompt,
+            format!("{MTMD_MEDIA_SENTINEL}c"),
+            12,
+            || {},
+            SnapshotStart::Rejected,
+            || async { Ok(7_u64) }.boxed(),
+        )
+        .await
+        .expect("the turn must continue on a fresh session");
+
+        assert_eq!(
+            image_ids(images_to_prefill(&delta_prompt, &full_prompt, &images)),
+            [1, 2],
+            "a fresh session holds none of the images"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restored_snapshot_prefills_only_the_new_images() {
+        let full_prompt = format!("a{MTMD_MEDIA_SENTINEL}b{MTMD_MEDIA_SENTINEL}c");
+        let images = [image(1), image(2)];
+
+        let (_, delta_prompt, _) = restore_or_create_session(
+            &full_prompt,
+            format!("{MTMD_MEDIA_SENTINEL}c"),
+            12,
+            || {},
+            SnapshotStart::Started(5),
+            || async { Ok(9_u64) }.boxed(),
+        )
+        .await
+        .expect("the snapshot loads");
+
+        assert_eq!(
+            image_ids(images_to_prefill(&delta_prompt, &full_prompt, &images)),
+            [2],
+            "mtmd needs exactly one bitmap per marker left in the delta"
+        );
+    }
+
+    /// A `Ready` binding whose snapshot is `bytes` long, committed `age_ms` ago.
+    fn ready_binding(bytes: usize, age_ms: u64) -> SessionBinding {
+        SessionBinding::Ready {
+            snapshot: LlamaSessionSnapshot {
+                worker_id: 0,
+                n_past: 1,
+                state: Arc::from(vec![0_u8; bytes]),
+            },
+            cached_prompt: String::new(),
+            grammar: None,
+            last_used: Instant::now() - Duration::from_millis(age_ms),
+        }
+    }
+
+    /// The keys of the `Ready` bindings, sorted.
+    fn resident_keys(bindings: &HashMap<String, SessionBinding>) -> Vec<String> {
+        let mut keys: Vec<String> = bindings
+            .iter()
+            .filter(|(_, binding)| matches!(binding, SessionBinding::Ready { .. }))
+            .map(|(key, _)| key.clone())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn resident_snapshots_over_the_budget_go_from_the_oldest() {
+        let mut bindings = HashMap::new();
+        bindings.insert("oldest".to_owned(), ready_binding(100, 30));
+        bindings.insert("middle".to_owned(), ready_binding(100, 20));
+        bindings.insert("newest".to_owned(), ready_binding(100, 10));
+
+        // Under the budget nothing goes.
+        assert!(evict_oldest_snapshots_over_budget(&mut bindings, 300).is_empty());
+        assert_eq!(resident_keys(&bindings), ["middle", "newest", "oldest"]);
+
+        // One snapshot too many: the one committed least recently.
+        let evicted = evict_oldest_snapshots_over_budget(&mut bindings, 250);
+        assert_eq!(evicted, ["oldest"]);
+        assert_eq!(resident_keys(&bindings), ["middle", "newest"]);
+    }
+
+    #[test]
+    fn a_busy_binding_is_never_evicted_and_holds_no_snapshot_bytes() {
+        let mut bindings = HashMap::new();
+        bindings.insert(
+            "busy".to_owned(),
+            SessionBinding::Busy {
+                request_id: "request".to_owned(),
+                started_at: Instant::now() - Duration::from_secs(600),
+            },
+        );
+        // The newest binding stays even when its snapshot alone is over it.
+        bindings.insert("large".to_owned(), ready_binding(300, 0));
+
+        assert!(evict_oldest_snapshots_over_budget(&mut bindings, 250).is_empty());
+        assert!(bindings.contains_key("busy"), "a session in use is never touched");
+        assert_eq!(resident_keys(&bindings), ["large"]);
     }
 
     #[test]
@@ -2152,6 +2445,7 @@ mod tests {
             snapshot: snapshot(),
             cached_prompt: "hello world".to_owned(),
             grammar: Some("grammar".to_owned()),
+            last_used: Instant::now(),
         };
 
         let plan = plan_session_reuse("chat-1", Some(&binding), "hello world!!!", Some("grammar"))
@@ -2175,6 +2469,7 @@ mod tests {
             snapshot: snapshot(),
             cached_prompt: "hello".to_owned(),
             grammar: Some("json".to_owned()),
+            last_used: Instant::now(),
         };
 
         let plan = plan_session_reuse("chat-1", Some(&binding), "hello world", Some("tool"))
@@ -2344,7 +2639,29 @@ mod stop_sequence_tests {
 
 #[cfg(test)]
 mod stream_tail_tests {
-    use super::{finished_stream_reason, stream_cut_off};
+    use super::{finished_stream_reason, keeps_session_snapshot, stream_cut_off};
+
+    #[test]
+    fn a_turn_cut_by_a_stop_sequence_keeps_no_snapshot() {
+        // Streaming: this side matched the stop sequence and cancelled the
+        // worker, which leaves the session busy for the snapshot.
+        assert!(
+            !keeps_session_snapshot(true, false, true, false),
+            "a cancelled worker cannot be snapshotted"
+        );
+        // Not streaming: the worker ran to the end and the text was trimmed
+        // afterwards, so the snapshot would hold what the client never saw.
+        assert!(!keeps_session_snapshot(true, true, true, false));
+    }
+
+    #[test]
+    fn a_turn_that_finished_cleanly_keeps_its_snapshot() {
+        assert!(keeps_session_snapshot(true, true, false, false));
+        // Interrupted turns and requests without a session key keep nothing.
+        assert!(!keeps_session_snapshot(true, true, false, true));
+        assert!(!keeps_session_snapshot(true, false, false, false));
+        assert!(!keeps_session_snapshot(false, true, false, false));
+    }
 
     #[test]
     fn a_finished_generation_always_reports_a_finish_reason() {

@@ -619,6 +619,49 @@ pub(super) enum WorkerCommand {
     },
 }
 
+/// What the sessions on one context hold together. With a unified KV cache
+/// every sequence on a worker draws from the same `context_length` cells, so a
+/// step has to compare what it adds with the sum over all of them, not with
+/// one session's `n_past`.
+struct SharedContext {
+    context_length: usize,
+    /// Sum over the sessions whose prompt has started of what each holds
+    /// (`n_past`) and still has to feed. A session that has not fed a token
+    /// holds nothing and claims nothing until a step admits it.
+    held: usize,
+    /// What the current step adds beyond `held`: the next token of every
+    /// generating session and the whole prompt of every session it admitted.
+    claimed: usize,
+}
+
+impl SharedContext {
+    fn new(context_length: usize, held: usize) -> Self {
+        Self { context_length, held, claimed: 0 }
+    }
+
+    /// Whether `more` tokens fit next to everything held and claimed so far.
+    fn fits(&self, more: usize) -> bool {
+        self.context_length == 0 || self.held + self.claimed + more <= self.context_length
+    }
+
+    /// Notes `tokens` the step is about to decode.
+    fn claim(&mut self, tokens: usize) {
+        self.claimed += tokens;
+    }
+
+    /// What every other session holds and has claimed next to this one's own
+    /// `claim`.
+    fn held_by_others(&self, own: usize) -> usize {
+        self.held + self.claimed - own
+    }
+}
+
+/// Where a session queues for a step: a prompt that has started feeding goes
+/// before one still waiting for its first token.
+fn feeding_tier(n_past: i32) -> usize {
+    usize::from(n_past <= 0)
+}
+
 struct SessionState {
     seq_id: LlamaSeqId,
     n_past: i32,
@@ -816,6 +859,28 @@ impl InferenceWorkerState {
         }
     }
 
+    /// The sessions in the order a step feeds them: prompts that have started
+    /// first, then the ones waiting for their first token, oldest first in each
+    /// group. When the context runs out, the newcomer is the one refused.
+    fn feeding_order(&self) -> Vec<SessionId> {
+        let mut session_ids: Vec<SessionId> = self.sessions.keys().copied().collect();
+        session_ids.sort_unstable_by_key(|session_id| {
+            (feeding_tier(self.sessions[session_id].n_past), *session_id)
+        });
+        session_ids
+    }
+
+    /// What the sessions on this context hold together, for the current step.
+    fn shared_context(&self) -> SharedContext {
+        let held = self
+            .sessions
+            .values()
+            .filter(|session| session.n_past > 0)
+            .map(|session| session.n_past as usize + session.pending_tokens.len())
+            .sum();
+        SharedContext::new(self.context_length, held)
+    }
+
     fn handle_command(&mut self, cmd: WorkerCommand) {
         match cmd {
             WorkerCommand::CreateSession { session_id, options, snapshot, reply_tx } => {
@@ -1006,7 +1071,8 @@ impl InferenceWorkerState {
         let mut prefill_counts: HashMap<SessionId, usize> = HashMap::new();
         let mut gen_sessions: Vec<SessionId> = Vec::new();
 
-        let session_ids: Vec<SessionId> = self.sessions.keys().copied().collect();
+        let session_ids: Vec<SessionId> = self.feeding_order();
+        let mut window = self.shared_context();
 
         for &session_id in &session_ids {
             let session = self.sessions.get_mut(&session_id).expect("session id from map keys");
@@ -1037,10 +1103,36 @@ impl InferenceWorkerState {
                     continue;
                 }
 
-                if Self::ensure_window_capacity(context_length, session.n_past, take_n).is_err() {
+                // This conversation on its own. The whole prompt is what the
+                // error below reports, so it is also what is checked: a prompt
+                // longer than the context is refused before any of it is fed.
+                if Self::ensure_window_capacity(context_length, session.n_past, pending_len)
+                    .is_err()
+                {
                     let error =
                         Self::prompt_exceeds_context(session.n_past, pending_len, context_length);
                     Self::fail_session_stream(session, error.to_string());
+                    // A refused prompt is never fed, so it must not keep
+                    // counting against the other sessions.
+                    session.pending_tokens.clear();
+                    continue;
+                }
+
+                // It also has to fit next to what every other session on this
+                // context holds.
+                let fed = session.n_past.max(0) as usize;
+                let needed = fed + pending_len;
+                // A session still waiting for its first token claims its whole
+                // prompt here; one already feeding counts as holding it.
+                let (own, claim) = if session.n_past > 0 { (needed, 0) } else { (0, needed) };
+                if !window.fits(claim) {
+                    let error = LlamaError::SharedContextExhausted {
+                        needed,
+                        held_by_others: window.held_by_others(own),
+                        context_length,
+                    };
+                    Self::fail_session_stream(session, error.to_string());
+                    session.pending_tokens.clear();
                     continue;
                 }
 
@@ -1058,12 +1150,16 @@ impl InferenceWorkerState {
                     }
                 }
                 prefill_counts.insert(session_id, take_n);
+                window.claim(claim);
             } else if let Some(last_token) = session.last_token
                 && (batch.n_tokens() as usize) < batch_capacity
             {
-                if Self::ensure_window_capacity(context_length, session.n_past, 1).is_err() {
+                if Self::ensure_window_capacity(context_length, session.n_past, 1).is_err()
+                    || !window.fits(1)
+                {
                     // Context window exhausted mid-generation (prompt +
-                    // generated tokens reached n_ctx). Mirror the max-token
+                    // generated tokens reached n_ctx, or the other sessions on
+                    // the context took the rest). Mirror the max-token
                     // exhaustion path: flush the buffer and finish cleanly
                     // instead of failing the stream — an oversized cap (e.g. a
                     // budget-derived one on a small-context model) must
@@ -1096,6 +1192,7 @@ impl InferenceWorkerState {
                     .expect("batch capacity verified; add cannot fail");
                 logit_owners.push((session_id, batch_token_index));
                 gen_sessions.push(session_id);
+                window.claim(1);
             }
         }
 
@@ -1486,7 +1583,40 @@ impl LlamaRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::{InferenceWorkerState, LlamaError, Utf8FlushResult, Utf8PieceBuffer};
+    use super::{
+        InferenceWorkerState, LlamaError, SharedContext, Utf8FlushResult, Utf8PieceBuffer,
+        feeding_tier,
+    };
+
+    #[test]
+    fn shared_context_counts_what_every_session_holds() {
+        // The other sessions on the context hold 700 of its 1024 cells.
+        let mut window = SharedContext::new(1024, 700);
+        assert!(window.fits(324));
+        assert!(!window.fits(325), "a third prompt does not fit next to them");
+
+        // What a step has already taken is taken for the next session too.
+        window.claim(300);
+        assert!(window.fits(24));
+        assert!(!window.fits(25));
+        assert_eq!(window.held_by_others(300), 700);
+    }
+
+    #[test]
+    fn shared_context_treats_zero_context_as_unbounded() {
+        let window = SharedContext::new(0, 999_999);
+        assert!(window.fits(999_999));
+    }
+
+    #[test]
+    fn a_prompt_that_has_not_started_feeds_last() {
+        assert!(
+            feeding_tier(0) > feeding_tier(512),
+            "a session already feeding goes before a new one"
+        );
+        assert!(feeding_tier(-1) > feeding_tier(1));
+        assert_eq!(feeding_tier(3), feeding_tier(900));
+    }
 
     #[test]
     fn ensure_window_capacity_accepts_when_it_fits() {
@@ -1534,6 +1664,20 @@ mod tests {
         // Nothing cached yet is the same prompt, counted from zero.
         let error = InferenceWorkerState::prompt_exceeds_context(-1, 10, 8);
         assert!(error.to_string().starts_with("the prompt has 10 tokens"), "{error}");
+    }
+
+    #[test]
+    fn shared_context_error_names_what_the_other_sessions_hold() {
+        let error = LlamaError::SharedContextExhausted {
+            needed: 700,
+            held_by_others: 600,
+            context_length: 1024,
+        };
+        assert_eq!(
+            error.to_string(),
+            "other conversations on this context hold 600 of the model's 1024-token context window, \
+             leaving no room for the 700 tokens this conversation needs"
+        );
     }
 
     #[test]

@@ -19,12 +19,16 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use slab_llama::LlamaSessionSnapshot;
-use tracing::warn;
+use tracing::{debug, warn};
 
 const SNAPSHOT_FILE: &str = "snapshot.bin";
 const SIDECAR_FILE: &str = "sidecar.json";
 /// Best-effort per-model session cap; oldest entries (by mtime) are evicted.
 const MAX_SESSIONS_PER_MODEL: usize = 16;
+/// Best-effort ceiling for the whole kv-cache root, every model included.
+/// Sixteen snapshots of a 9B model with 9k-token threads come to 4.6 GiB; a
+/// smaller ceiling would evict a set the per-model cap still allows.
+const MAX_KV_CACHE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 /// Stable identity for a loaded model, used as the top-level kv-cache directory.
 ///
@@ -81,11 +85,19 @@ struct Sidecar {
 #[derive(Debug)]
 pub(crate) struct KvCacheStore {
     root: PathBuf,
+    /// Ceiling for the bytes every stored session takes under `root`.
+    max_bytes: u64,
 }
 
 impl KvCacheStore {
     pub(crate) fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self { root, max_bytes: MAX_KV_CACHE_BYTES }
+    }
+
+    /// A store whose root may hold `max_bytes`.
+    #[cfg(test)]
+    fn with_budget(root: PathBuf, max_bytes: u64) -> Self {
+        Self { root, max_bytes }
     }
 
     fn session_dir(&self, model_fp: &ModelFingerprint, session_key: &str) -> PathBuf {
@@ -123,7 +135,8 @@ impl KvCacheStore {
     }
 
     /// Persist a snapshot atomically (per file: tmp + rename). Best-effort.
-    /// After writing, opportunistically evicts oldest sessions for this model.
+    /// After writing, evicts the oldest sessions over the per-model count and
+    /// over the byte ceiling of the whole root.
     pub(crate) fn save(
         &self,
         model_fp: &ModelFingerprint,
@@ -161,6 +174,7 @@ impl KvCacheStore {
         }
 
         self.evict_lru(model_fp);
+        self.evict_over_budget(model_fp, session_key);
     }
 
     /// Best-effort: delete the stored snapshot. A snapshot the context refuses
@@ -192,6 +206,93 @@ impl KvCacheStore {
             }
         }
     }
+
+    /// Best-effort: brings the whole root under `max_bytes`, removing the
+    /// oldest sessions first. The session just written is never removed.
+    fn evict_over_budget(&self, model_fp: &ModelFingerprint, session_key: &str) {
+        let Some(mut sessions) = collect_stored_sessions(&self.root) else {
+            return;
+        };
+        let total: u64 = sessions.iter().map(|session| session.bytes).sum();
+        if total <= self.max_bytes {
+            return;
+        }
+
+        // Oldest first; the path breaks a tie between two sessions written
+        // within one modification-time tick.
+        sessions.sort_by(|a, b| a.path.cmp(&b.path));
+        sessions.sort_by_key(|session| session.mtime);
+        let just_written = self.session_dir(model_fp, session_key);
+        let mut over = total - self.max_bytes;
+        for session in sessions {
+            if over == 0 {
+                break;
+            }
+            if session.path == just_written {
+                continue;
+            }
+            match fs::remove_dir_all(&session.path) {
+                Ok(()) => {
+                    debug!(
+                        dir = %session.path.display(),
+                        bytes = session.bytes,
+                        "evicted kv-cache session over the byte budget"
+                    );
+                    over = over.saturating_sub(session.bytes);
+                }
+                Err(error) => {
+                    warn!(%error, dir = %session.path.display(), "kv-cache: evict remove_dir_all failed");
+                }
+            }
+        }
+    }
+}
+
+/// A session directory under the kv-cache root.
+struct StoredSession {
+    path: PathBuf,
+    mtime: SystemTime,
+    bytes: u64,
+}
+
+/// Every stored session under `root`, every model included, with its
+/// modification time and size.
+fn collect_stored_sessions(root: &Path) -> Option<Vec<StoredSession>> {
+    let read = match fs::read_dir(root) {
+        Ok(read) => read,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            warn!(%error, dir = %root.display(), "kv-cache: read_dir of the root for eviction failed");
+            return None;
+        }
+    };
+
+    let mut sessions = Vec::new();
+    for model in read.flatten() {
+        if !model.path().is_dir() {
+            continue;
+        }
+        if let Some(entries) = collect_sessions_with_mtime(&model.path()) {
+            sessions.extend(entries.into_iter().map(|(path, mtime)| StoredSession {
+                bytes: dir_bytes(&path),
+                path,
+                mtime,
+            }));
+        }
+    }
+    Some(sessions)
+}
+
+/// Bytes of the files directly under `dir`.
+fn dir_bytes(dir: &Path) -> u64 {
+    fs::read_dir(dir)
+        .map(|read| {
+            read.flatten()
+                .filter_map(|entry| entry.metadata().ok())
+                .map(|metadata| metadata.len())
+                .sum()
+        })
+        .unwrap_or(0)
 }
 
 /// Read a file fully, returning `None` (miss) on NotFound / any read error
@@ -409,5 +510,78 @@ mod tests {
         // The newest session must always survive eviction.
         let last = MAX_SESSIONS_PER_MODEL + 1;
         assert!(store.load(&fp, &format!("agent:{last}")).is_some());
+    }
+
+    /// Bytes of every file under `dir`.
+    fn tree_bytes(dir: &Path) -> u64 {
+        match fs::read_dir(dir) {
+            Ok(read) => read.flatten().map(|entry| tree_bytes(&entry.path())).sum(),
+            Err(_) => fs::metadata(dir).map(|metadata| metadata.len()).unwrap_or(0),
+        }
+    }
+
+    /// Sessions stored under the root, every model included.
+    fn session_count(root: &Path) -> usize {
+        fs::read_dir(root)
+            .expect("root readable")
+            .flatten()
+            .filter(|model| model.path().is_dir())
+            .map(|model| {
+                fs::read_dir(model.path())
+                    .expect("model dir readable")
+                    .flatten()
+                    .filter(|session| session.path().is_dir())
+                    .count()
+            })
+            .sum()
+    }
+
+    // A session is its snapshot plus a sidecar of some 60 bytes.
+    #[test]
+    fn sessions_over_the_byte_budget_go_from_the_oldest() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // Two sessions fit under the budget, three do not.
+        let store = KvCacheStore::with_budget(tmp.path().to_path_buf(), 400);
+        let fp = ModelFingerprint::compute("/models/x.gguf", 100, 500, 4096, true);
+
+        store.save(&fp, "agent:a", &snapshot(1, &[0; 100]), "p", None);
+        store.save(&fp, "agent:b", &snapshot(2, &[0; 100]), "p", None);
+        assert_eq!(session_count(tmp.path()), 2, "under the budget nothing is removed");
+
+        store.save(&fp, "agent:c", &snapshot(3, &[0; 100]), "p", None);
+
+        assert!(store.load(&fp, "agent:c").is_some(), "the session just written stays");
+        assert_eq!(session_count(tmp.path()), 2, "one of the two older sessions had to go");
+        assert!(tree_bytes(tmp.path()) <= 400, "the root is back under the budget");
+    }
+
+    #[test]
+    fn a_session_alone_over_the_budget_stays() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = KvCacheStore::with_budget(tmp.path().to_path_buf(), 100);
+        let fp = ModelFingerprint::compute("/models/x.gguf", 100, 500, 4096, true);
+
+        store.save(&fp, "agent:a", &snapshot(1, &[0; 100]), "p", None);
+        assert!(store.load(&fp, "agent:a").is_some(), "nothing else to remove");
+
+        store.save(&fp, "agent:b", &snapshot(2, &[0; 100]), "p", None);
+        assert!(store.load(&fp, "agent:a").is_none(), "the older session goes");
+        assert!(store.load(&fp, "agent:b").is_some());
+    }
+
+    #[test]
+    fn the_byte_budget_spans_every_model() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = KvCacheStore::with_budget(tmp.path().to_path_buf(), 400);
+        let fp1 = ModelFingerprint::compute("/models/a.gguf", 100, 500, 4096, true);
+        let fp2 = ModelFingerprint::compute("/models/b.gguf", 100, 500, 4096, true);
+
+        store.save(&fp1, "agent:x", &snapshot(1, &[0; 100]), "p", None);
+        store.save(&fp2, "agent:y", &snapshot(2, &[0; 100]), "p", None);
+        store.save(&fp2, "agent:z", &snapshot(3, &[0; 100]), "p", None);
+
+        assert!(store.load(&fp2, "agent:z").is_some(), "the session just written stays");
+        assert_eq!(session_count(tmp.path()), 2, "the budget counts both models together");
+        assert!(tree_bytes(tmp.path()) <= 400);
     }
 }
