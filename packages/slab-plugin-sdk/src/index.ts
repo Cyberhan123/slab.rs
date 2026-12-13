@@ -31,6 +31,12 @@ export type SlabPluginJsonRequest = {
   path: string;
   headers?: Record<string, string>;
   body?: unknown;
+  /**
+   * How long the plugin page waits for the answer. Left out, the browser's own
+   * limit applies. Only the requests a plugin backend makes through
+   * `Slab.api.request` go through the host, which waits 15 seconds for them by
+   * default and at most 25.
+   */
   timeoutMs?: number | null;
 };
 

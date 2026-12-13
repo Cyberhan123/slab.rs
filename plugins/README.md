@@ -71,6 +71,9 @@ await Slab.ui.emit(topic, data)                          // emit event to host U
 ```
 
 A call that is not answered within 30 seconds is reported as timed out.
+`Slab.api.request` waits 15 seconds for the API to answer and at most 25,
+whatever `timeoutMs` the plugin passes; `slab.api.request` in Python takes the
+same limit as `timeout_ms`.
 
 ### Plugin module format
 
@@ -93,13 +96,18 @@ export async function myFunction(params) {
 ### Runtime permissions
 
 The runtime starts with no ambient file or network access. Module loading can
-read files under the plugin package root, but `Deno.readFile` and
-`Deno.writeFile` require host-issued per-call grants and matching
-`permissions.files.read` or `permissions.files.write` labels. `fetch` is
-allowed only when `permissions.network.mode` is `allowlist` and the target host
-is listed in `permissions.network.allowHosts`. Local Slab API origins are
-blocked for `fetch`; use `Slab.api.request` so `slab-server` can re-authorize
-the call against `permissions.slabApi`.
+read files under the plugin package root, and that is all a plugin backend can
+read: `Deno.readFile` and `Deno.writeFile` need a grant the host issues per
+call together with a matching `permissions.files.read` or
+`permissions.files.write` label, and no part of Slab issues such a grant, so
+both always fail. The `files.read` and `files.write` labels currently only
+decide which paths the host's file picker lets a plugin choose; a path chosen
+that way still cannot be read by the plugin's backend. `fetch` is allowed only
+when `permissions.network.mode` is `allowlist` and the target host is listed
+in `permissions.network.allowHosts`, as `example.com`, `example.com:8443`, or
+`https://example.com`; an entry without a port covers every port. Local Slab API
+origins are blocked for `fetch`; use `Slab.api.request` so `slab-server` can
+re-authorize the call against `permissions.slabApi`.
 
 ## Python Backend Runtime
 

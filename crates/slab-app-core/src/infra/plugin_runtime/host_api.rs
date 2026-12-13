@@ -6,7 +6,9 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use slab_types::{PluginApiRequest, PluginApiResponse, authorize_plugin_slab_api_request};
 
 const DEFAULT_HTTP_TIMEOUT_MS: u64 = 15_000;
-const MAX_HTTP_TIMEOUT_MS: u64 = 60_000;
+/// Below the 30 seconds a runtime waits for the host's answer and the 30 it
+/// gives a call, so that a request is never cut short by one of them.
+const MAX_HTTP_TIMEOUT_MS: u64 = 25_000;
 const MAX_API_RESPONSE_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn authorize_slab_api_request(
@@ -35,8 +37,15 @@ pub(crate) async fn execute_plugin_api_request(
         builder = builder.body(body.clone());
     }
 
-    let mut response =
-        builder.send().await.map_err(|error| format!("failed to request local API: {error}"))?;
+    let mut response = builder.send().await.map_err(|error| {
+        // The HTTP client's message leaves out that the request timed out,
+        // which is the one outcome the plugin can act on.
+        if error.is_timeout() {
+            format!("local API request timed out after {timeout_ms}ms")
+        } else {
+            format!("failed to request local API: {error}")
+        }
+    })?;
     let status = response.status().as_u16();
     let headers = collect_response_headers(response.headers());
     let body = read_body_limited(&mut response).await?;
@@ -110,6 +119,7 @@ fn collect_response_headers(headers: &HeaderMap) -> HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::time::Duration;
 
     use slab_types::PluginApiRequest;
 
@@ -151,6 +161,34 @@ mod tests {
                 .expect_err("an oversized response must be rejected");
 
         assert!(error.contains("exceeds"), "{error}");
+    }
+
+    /// A request may not wait longer than the runtime does for its answer:
+    /// past that the plugin would only see the transport give up.
+    #[tokio::test]
+    async fn a_request_cannot_outwait_the_runtime() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+
+            // Takes the request and never answers it.
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            std::future::pending::<()>().await;
+        });
+
+        let mut asking_for_a_minute = request("GET", "/v1/models");
+        asking_for_a_minute.timeout_ms = Some(60_000);
+        let started = std::time::Instant::now();
+        let error = execute_plugin_api_request(&format!("http://{addr}"), &asking_for_a_minute)
+            .await
+            .expect_err("a request to a server that never answers must fail");
+
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(29), "the request waited {elapsed:?}: {error}");
+        assert!(error.contains("timed out"), "{error}");
     }
 
     #[test]

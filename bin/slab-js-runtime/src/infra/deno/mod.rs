@@ -1095,18 +1095,34 @@ fn validate_entry_extension(entry: &str) -> Result<(), anyhow::Error> {
     bail!("runtime.js.entry must use .ts, .tsx, .js, or .mjs")
 }
 
+/// Whether `url` is on the host an `allowHosts` entry names. An entry without
+/// a scheme is read as `http://`, so that `host:port` is a host and a port and
+/// not a scheme and a path; such an entry without a port covers every port. An
+/// entry with a scheme is compared by its port as well, the scheme's default
+/// included.
 fn host_matches(allowed: &str, url: &Url) -> bool {
-    let allowed = allowed.trim();
-    if allowed.is_empty() {
+    let entry = allowed.trim();
+    if entry.is_empty() {
         return false;
     }
-    if let Ok(allowed_url) = Url::parse(allowed) {
-        return allowed_url.host_str() == url.host_str()
-            && allowed_url.port_or_known_default() == url.port_or_known_default();
-    }
-    let host = url.host_str().unwrap_or_default();
-    let host_port = url.port().map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
-    allowed == host || allowed == host_port
+    let with_scheme = entry.contains("://");
+    let parsed =
+        if with_scheme { Url::parse(entry) } else { Url::parse(&format!("http://{entry}")) };
+    let Ok(allowed) = parsed else {
+        return false;
+    };
+    // The port is normalized away when it is the scheme's own, so whether the
+    // entry names one is read from the entry itself.
+    let port = (with_scheme || names_port(entry)).then(|| allowed.port_or_known_default());
+    allowed.host_str() == url.host_str()
+        && port.is_none_or(|port| port == url.port_or_known_default())
+}
+
+/// Whether an `allowHosts` entry written without a scheme ends in `:<port>`.
+fn names_port(entry: &str) -> bool {
+    let authority = entry.split(['/', '?', '#']).next().unwrap_or_default();
+    let after_last_colon = authority.rsplit(':').next().unwrap_or_default();
+    !after_last_colon.is_empty() && after_last_colon.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn is_blocked_slab_api_origin(context: &ExecutionContext, url: &Url) -> bool {
@@ -1169,7 +1185,7 @@ mod tests {
     use tempfile::tempdir;
     use tokio::net::TcpListener;
 
-    use super::{DenoPluginExecutor, PluginExecutor, RuntimeHost};
+    use super::{DenoPluginExecutor, PluginExecutor, RuntimeHost, host_matches};
 
     struct TestHost;
 
@@ -1207,6 +1223,34 @@ mod tests {
             file_grants: Vec::new(),
             blocked_fetch_origins: Vec::new(),
         }
+    }
+
+    #[test]
+    fn allowlist_entries_name_a_host_and_its_port() {
+        let url = |text: &str| reqwest::Url::parse(text).unwrap();
+
+        // Read as a URL of its own, `host:port` was a scheme and a path.
+        assert!(host_matches("example.com:8443", &url("https://example.com:8443/x")));
+        assert!(host_matches("localhost:3000", &url("http://localhost:3000/x")));
+        assert!(host_matches("127.0.0.1:3000", &url("http://127.0.0.1:3000/x")));
+        assert!(!host_matches("example.com:8443", &url("https://example.com/x")));
+        assert!(!host_matches("example.com:8443", &url("https://example.com:9443/x")));
+        assert!(!host_matches("example.com:8443", &url("https://other.com:8443/x")));
+        // A port that is the scheme's own matches the address that leaves it out.
+        assert!(host_matches("example.com:443", &url("https://example.com/x")));
+
+        // An entry without a port covers every port.
+        assert!(host_matches("example.com", &url("https://example.com:8443/x")));
+        assert!(host_matches("localhost", &url("http://localhost:3000/x")));
+
+        // An entry with a scheme is compared by its port, the default included.
+        assert!(host_matches("https://example.com:8443", &url("https://example.com:8443/x")));
+        assert!(!host_matches("https://example.com:8443", &url("https://example.com:9443/x")));
+        assert!(!host_matches("https://example.com", &url("https://example.com:8443/x")));
+        assert!(host_matches("https://example.com", &url("https://example.com/x")));
+
+        assert!(!host_matches("", &url("https://example.com/x")));
+        assert!(!host_matches("example.com:not-a-port", &url("https://example.com/x")));
     }
 
     #[tokio::test]

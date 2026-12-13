@@ -47,15 +47,21 @@ Security model:
 - no ambient file or network permission;
 - plugin package files are readable for module loading only;
 - `fetch` requires `permissions.network.mode = "allowlist"` and a matching
-  host in `permissions.network.allowHosts`;
+  host in `permissions.network.allowHosts`; an entry may carry a port
+  (`example.com:8443`), and one without covers every port;
 - local Slab API origins are blocked from `fetch`; use `Slab.api.request`;
 - `Deno.readFile` and `Deno.writeFile` require per-call grants plus matching
-  manifest file permission labels.
+  manifest file permission labels. No part of Slab issues a grant, so both
+  fail in production.
 
 Host callbacks:
 
 - `slab.api.request` is sent back to `slab-server` and re-authorized against
-  `permissions.slabApi`.
+  `permissions.slabApi`. The host waits 15 seconds for the API to answer and
+  at most 25, whatever `timeoutMs` the plugin passes.
 - `slab.ui.emit` is sent back to `slab-server`, published on
   `/v1/plugins/events`, then forwarded by `slab-app` as
   `plugin://{pluginId}/event`.
+- The host handles callbacks side by side, up to 16 at a time per sidecar, and
+  refuses one more at once; two callbacks from one plugin are therefore not
+  guaranteed to arrive in the order they were sent.

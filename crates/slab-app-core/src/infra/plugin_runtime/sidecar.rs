@@ -13,7 +13,7 @@ use slab_jsonrpc::{
     JSONRPCRequest, JSONRPCResponse, RequestId,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
 
 use crate::error::AppCoreError;
 use crate::infra::plugin_runtime::events::PluginEventBus;
@@ -31,6 +31,8 @@ use slab_types::{
 use slab_utils::uds::{UnixListener, is_stale_socket_path, prepare_private_socket_directory};
 
 const PLUGIN_CALL_TIMEOUT: Duration = Duration::from_secs(300);
+/// How many callbacks from one runtime the host handles at once.
+pub(super) const CALLBACK_CONCURRENCY: usize = 16;
 const RUNTIME_SOCKET_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy)]
@@ -82,6 +84,7 @@ struct PluginSidecarRuntimeClientInner {
     state: Mutex<ClientState>,
     request_id: AtomicU64,
     pending_calls: DashMap<String, CallContext>,
+    callback_slots: Arc<Semaphore>,
 }
 
 struct ClientState {
@@ -160,15 +163,16 @@ impl PluginSidecarRuntimeClient {
         )
     }
 
-    /// A client whose runtime is started with `runtime_arguments` and whose
-    /// calls are given `call_timeout` to be answered: what the tests need to
-    /// run a runtime of their own.
+    /// A client whose runtime is started with `runtime_arguments`, whose calls
+    /// are given `call_timeout` to be answered, and whose API requests go to
+    /// `api_base_url`: what the tests need to run a runtime of their own.
     #[cfg(test)]
     pub(super) fn for_test(
         kind: PluginSidecarRuntimeKind,
         runtime_exe: PathBuf,
         runtime_arguments: Vec<String>,
         call_timeout: Duration,
+        api_base_url: String,
     ) -> Self {
         Self::with_setup(
             kind,
@@ -176,7 +180,7 @@ impl PluginSidecarRuntimeClient {
             runtime_exe,
             runtime_arguments,
             call_timeout,
-            "http://127.0.0.1:1".to_owned(),
+            api_base_url,
             PluginEventBus::new(),
         )
     }
@@ -202,6 +206,7 @@ impl PluginSidecarRuntimeClient {
                 state: Mutex::new(ClientState { child: None }),
                 request_id: AtomicU64::new(1),
                 pending_calls: DashMap::new(),
+                callback_slots: Arc::new(Semaphore::new(CALLBACK_CONCURRENCY)),
             }),
         }
     }
@@ -489,13 +494,29 @@ async fn read_runtime_line(
                 );
                 return;
             }
-            let result = handle_runtime_host_request(
-                &inner,
-                &request.method,
-                request.params.unwrap_or(Value::Null),
-            )
-            .await;
-            send_child_response(&outbound, request.id, result);
+            // Each callback runs on its own, so that one which takes its time
+            // does not hold up what the runtime sends after it. Room is
+            // limited; a callback beyond it is refused on the spot.
+            let permit = inner.callback_slots.clone().try_acquire_owned();
+            let params = request.params.unwrap_or(Value::Null);
+            let method = request.method;
+            let id = request.id;
+            let Ok(permit) = permit else {
+                send_child_response(
+                    &outbound,
+                    id,
+                    Err(format!(
+                        "more than {CALLBACK_CONCURRENCY} callbacks from {} are in flight",
+                        inner.kind.process_label()
+                    )),
+                );
+                return;
+            };
+            tokio::spawn(async move {
+                let _permit = permit;
+                let result = handle_runtime_host_request(&inner, &method, params).await;
+                send_child_response(&outbound, id, result);
+            });
         }
         JSONRPCMessage::Response(response) => {
             if let Some(sender) = pending.lock().await.remove(&response.id.to_string()) {
@@ -551,9 +572,12 @@ async fn handle_runtime_host_request(
         "slab.api.request" => {
             let request: PluginRuntimeApiHostRequest =
                 serde_json::from_value(params).map_err(|error| error.to_string())?;
+            // A copy, not the entry: the entry is read while an HTTP request
+            // runs, and calls that start or end meanwhile need to write.
             let context = inner
                 .pending_calls
                 .get(&request.call_id)
+                .map(|context| context.clone())
                 .ok_or_else(|| format!("unknown plugin call id `{}`", request.call_id))?;
             if context.plugin_id != request.plugin_id {
                 return Err(format!(
@@ -572,6 +596,7 @@ async fn handle_runtime_host_request(
             let context = inner
                 .pending_calls
                 .get(&request.call_id)
+                .map(|context| context.clone())
                 .ok_or_else(|| format!("unknown plugin call id `{}`", request.call_id))?;
             if context.plugin_id != request.plugin_id {
                 return Err(format!(
