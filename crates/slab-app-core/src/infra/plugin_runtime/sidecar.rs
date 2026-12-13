@@ -74,6 +74,9 @@ struct PluginSidecarRuntimeClientInner {
     kind: PluginSidecarRuntimeKind,
     transport: PluginSidecarTransport,
     runtime_exe: PathBuf,
+    /// Command-line arguments the runtime is started with on stdio.
+    runtime_arguments: Vec<String>,
+    call_timeout: Duration,
     api_base_url: String,
     event_bus: PluginEventBus,
     state: Mutex<ClientState>,
@@ -146,11 +149,54 @@ impl PluginSidecarRuntimeClient {
         api_base_url: String,
         event_bus: PluginEventBus,
     ) -> Self {
+        Self::with_setup(
+            kind,
+            transport,
+            runtime_exe,
+            Vec::new(),
+            PLUGIN_CALL_TIMEOUT,
+            api_base_url,
+            event_bus,
+        )
+    }
+
+    /// A client whose runtime is started with `runtime_arguments` and whose
+    /// calls are given `call_timeout` to be answered: what the tests need to
+    /// run a runtime of their own.
+    #[cfg(test)]
+    pub(super) fn for_test(
+        kind: PluginSidecarRuntimeKind,
+        runtime_exe: PathBuf,
+        runtime_arguments: Vec<String>,
+        call_timeout: Duration,
+    ) -> Self {
+        Self::with_setup(
+            kind,
+            PluginSidecarTransport::Stdio,
+            runtime_exe,
+            runtime_arguments,
+            call_timeout,
+            "http://127.0.0.1:1".to_owned(),
+            PluginEventBus::new(),
+        )
+    }
+
+    fn with_setup(
+        kind: PluginSidecarRuntimeKind,
+        transport: PluginSidecarTransport,
+        runtime_exe: PathBuf,
+        runtime_arguments: Vec<String>,
+        call_timeout: Duration,
+        api_base_url: String,
+        event_bus: PluginEventBus,
+    ) -> Self {
         Self {
             inner: Arc::new(PluginSidecarRuntimeClientInner {
                 kind,
                 transport,
                 runtime_exe,
+                runtime_arguments,
+                call_timeout,
                 api_base_url,
                 event_bus,
                 state: Mutex::new(ClientState { child: None }),
@@ -215,7 +261,7 @@ impl PluginSidecarRuntimeClient {
             )));
         }
 
-        let result = tokio::time::timeout(PLUGIN_CALL_TIMEOUT, rx).await;
+        let result = tokio::time::timeout(self.inner.call_timeout, rx).await;
         self.inner.pending_calls.remove(&request.call_id);
         let value = match result {
             Ok(Ok(Ok(value))) => value,
@@ -234,10 +280,13 @@ impl PluginSidecarRuntimeClient {
             }
             Err(_) => {
                 child.pending.lock().await.remove(&key);
+                // A runtime that did not answer in time is not kept: the calls
+                // in flight on it fail with it, and the next call starts a new one.
+                self.discard_child(&child).await;
                 return Err(AppCoreError::Internal(format!(
                     "{} plugin runtime call timed out after {}ms",
                     self.inner.kind.error_label(),
-                    PLUGIN_CALL_TIMEOUT.as_millis()
+                    self.inner.call_timeout.as_millis()
                 )));
             }
         };
@@ -261,6 +310,21 @@ impl PluginSidecarRuntimeClient {
         let child = spawn_runtime_child(self.inner.clone()).await?;
         state.child = Some(child.clone());
         Ok(child)
+    }
+
+    /// Ends a runtime the host no longer waits on and forgets it, so that the
+    /// next call starts a new one.
+    async fn discard_child(&self, child: &RuntimeChild) {
+        {
+            let mut state = self.inner.state.lock().await;
+            if let Some(current) = &state.child
+                && Arc::ptr_eq(&current.pending, &child.pending)
+            {
+                state.child = None;
+            }
+        }
+        let label = self.inner.kind.process_label();
+        child.process.terminate(format!("{label} was ended because a call on it timed out")).await;
     }
 }
 
@@ -292,7 +356,7 @@ async fn spawn_runtime_child_stdio(
         SupervisedStdioProcessConfig {
             label: inner.kind.process_label().to_owned(),
             executable: inner.runtime_exe.clone(),
-            arguments: Vec::new(),
+            arguments: inner.runtime_arguments.clone(),
         },
         stdout_handler,
         exit_handler,

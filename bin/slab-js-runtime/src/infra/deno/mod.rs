@@ -430,7 +430,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use deno_ast::{
@@ -451,11 +451,14 @@ use slab_types::{
     PluginRuntimeApiHostRequest, PluginRuntimeCallRequest, PluginRuntimeCallResponse,
     PluginRuntimeFileAccess, PluginRuntimeFileGrant, PluginRuntimeUiEmitRequest,
 };
+use tokio::sync::oneshot;
 
 use crate::application::PluginExecutor;
 use crate::domain::RuntimeHost;
 
 const EXECUTION_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a thread is given to unwind after its isolate was ended.
+const TERMINATION_GRACE: Duration = Duration::from_secs(5);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_FETCH_RESPONSE_BYTES: usize = 1024 * 1024;
 const BOOTSTRAP_JS: &str = include_str!("bootstrap.js");
@@ -495,21 +498,48 @@ impl PluginExecutor for DenoPluginExecutor {
     ) -> Result<PluginRuntimeCallResponse, anyhow::Error> {
         let host = self.host.clone();
         let http = self.http.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        // A call that sits in a loop never yields, so the timeout inside the
+        // thread it runs on cannot fire; it only ends a call that does yield.
+        // The isolate is therefore reported out, to be ended from here once
+        // the call has run for the full limit.
+        let (isolate_ready, reported) = oneshot::channel::<deno_core::v8::IsolateHandle>();
+        let mut running = tokio::task::spawn_blocking(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .context("failed to create JS plugin runtime thread")?;
             runtime.block_on(async move {
-                tokio::time::timeout(EXECUTION_TIMEOUT, execute_call(request, host, http))
-                    .await
-                    .map_err(|_| {
-                        anyhow!("JS plugin execution timed out after {EXECUTION_TIMEOUT:?}")
-                    })?
+                tokio::time::timeout(
+                    EXECUTION_TIMEOUT,
+                    execute_call(request, host, http, Some(isolate_ready)),
+                )
+                .await
+                .map_err(|_| anyhow!("JS plugin execution timed out after {EXECUTION_TIMEOUT:?}"))?
             })
-        })
-        .await
-        .context("JS plugin runtime worker failed")??;
+        });
+        let deadline = Instant::now() + EXECUTION_TIMEOUT;
+
+        let isolate = tokio::select! {
+            outcome = &mut running => {
+                let result = outcome.context("JS plugin runtime worker failed")??;
+                return Ok(PluginRuntimeCallResponse { result });
+            }
+            // The call ended before it had an isolate to report.
+            isolate = reported => isolate.ok(),
+        };
+        let Some(isolate) = isolate else {
+            let result = running.await.context("JS plugin runtime worker failed")??;
+            return Ok(PluginRuntimeCallResponse { result });
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Ok(outcome) = tokio::time::timeout(left, &mut running).await else {
+            isolate.terminate_execution();
+            // What the thread returns once its isolate is ended carries no
+            // answer, and a thread that does not unwind is not waited for.
+            let _ = tokio::time::timeout(TERMINATION_GRACE, &mut running).await;
+            bail!("JS plugin execution timed out after {EXECUTION_TIMEOUT:?}");
+        };
+        let result = outcome.context("JS plugin runtime worker failed")??;
         Ok(PluginRuntimeCallResponse { result })
     }
 }
@@ -572,6 +602,7 @@ async fn execute_call(
     request: PluginRuntimeCallRequest,
     host: Arc<dyn RuntimeHost>,
     http: reqwest::Client,
+    isolate_ready: Option<oneshot::Sender<deno_core::v8::IsolateHandle>>,
 ) -> Result<Value, anyhow::Error> {
     validate_entry_extension(&request.entry)?;
     let root_dir = PathBuf::from(&request.root_dir);
@@ -601,6 +632,11 @@ async fn execute_call(
         ..Default::default()
     });
     runtime.op_state().borrow_mut().put(state);
+    if let Some(isolate_ready) = isolate_ready {
+        // Reported before any plugin code runs, so that the isolate can be
+        // ended at any point of the call.
+        let _ = isolate_ready.send(runtime.v8_isolate().thread_safe_handle());
+    }
     runtime.execute_script("slab:bootstrap", BOOTSTRAP_JS)?;
 
     let main_module = ModuleSpecifier::from_file_path(root_dir.join("__slab_plugin_call__.mjs"))

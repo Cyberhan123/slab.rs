@@ -36,6 +36,12 @@ The runtime accepts `plugin.call` requests, imports the plugin ESM entry, and
 calls a named export. Entries may be `.ts`, `.tsx`, `.js`, or `.mjs`; CommonJS
 `module.exports` is intentionally not supported.
 
+Each call runs on a thread and an isolate of its own and is given 30 seconds.
+A call that has not returned by then is reported as timed out and its isolate
+is ended from outside the thread it runs on, so a call that sits in a loop
+ends with its thread instead of keeping it, and does not hold up the calls
+next to it.
+
 Security model:
 
 - no ambient file or network permission;

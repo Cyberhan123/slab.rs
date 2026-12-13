@@ -45,6 +45,7 @@ struct SupervisedStdioProcessInner {
     stdin: mpsc::UnboundedSender<String>,
     alive: Arc<AtomicBool>,
     tasks: Mutex<Vec<AbortHandle>>,
+    exit_handler: ExitHandler,
 }
 
 impl Drop for SupervisedStdioProcessInner {
@@ -89,6 +90,7 @@ impl SupervisedStdioProcess {
             stdin: stdin_tx,
             alive: Arc::clone(&alive),
             tasks: Mutex::new(Vec::new()),
+            exit_handler: Arc::clone(&exit_handler),
         });
         let handle = Self { inner: Arc::clone(&inner) };
         let mut task_handles = Vec::new();
@@ -179,6 +181,18 @@ impl SupervisedStdioProcess {
             .stdin
             .send(line)
             .map_err(|_| AppCoreError::Internal(format!("{} stdin is closed", self.inner.label)))
+    }
+
+    /// Ends the process instead of waiting for it to exit by itself, and
+    /// fails whatever waits on it with `reason`. The process is killed once
+    /// the tasks holding it are dropped, which is shortly after this returns.
+    pub async fn terminate(&self, reason: String) {
+        self.inner.alive.store(false, Ordering::SeqCst);
+        for task in self.inner.tasks.lock().expect("lock process task handles").drain(..) {
+            task.abort();
+        }
+        (self.inner.exit_handler)(SupervisedProcessExit { status: None, error: Some(reason) })
+            .await;
     }
 }
 

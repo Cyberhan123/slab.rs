@@ -70,6 +70,8 @@ await Slab.api.request({ method, path, headers, body })  // JSON-RPC to slab-ser
 await Slab.ui.emit(topic, data)                          // emit event to host UI
 ```
 
+A call that is not answered within 30 seconds is reported as timed out.
+
 ### Plugin module format
 
 Backend JS files use ESM named exports. `runtime.js.entry` may point to

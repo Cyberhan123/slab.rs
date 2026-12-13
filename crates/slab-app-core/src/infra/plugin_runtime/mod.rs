@@ -2,6 +2,8 @@ mod events;
 mod host_api;
 mod process;
 mod sidecar;
+#[cfg(test)]
+mod sidecar_timeout_tests;
 
 pub use events::PluginEventBus;
 pub(crate) use host_api::{authorize_slab_api_request, execute_plugin_api_request};
