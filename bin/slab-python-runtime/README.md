@@ -19,6 +19,24 @@ else: what a plugin prints (`print`, `os.write(1, ...)`) goes to standard
 error, which `slab-server` logs, so plugin output can never be taken for the
 runtime's answer.
 
+## Process model
+
+Each `plugin.call` runs in a worker process of its own: the sidecar starts
+this executable again with `--plugin-worker`, sends it the call, and passes
+the call's `slab.api.request` and `slab.ui.emit` callbacks on to the host.
+What a plugin leaves behind in the interpreter (`builtins`, `sys`, imported
+modules) therefore ends with its call instead of being there for the next
+plugin, and calls run in parallel, up to the JSON-RPC concurrency limit of 16
+per sidecar. A worker does not outlive its sidecar: it exits as soon as its
+standard input closes.
+
+A call that is not answered within 30 seconds, the start of its worker
+included, is reported as timed out and its worker is ended; a worker that
+exits before it answers fails its call and no other. Nothing changes for the
+host in this: the frames on the sidecar's stdio are the same as before.
+
+The cost is a process start and an interpreter initialization per call.
+
 ## Plugin module format
 
 `runtime.python.entry` points to the Python module entry. In development it is

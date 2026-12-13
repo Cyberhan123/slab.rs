@@ -388,6 +388,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// that every read has a deadline instead of blocking the test.
 struct RuntimeProcess {
     child: Child,
+    pid: u32,
     stdin: ChildStdin,
     stdout: Receiver<String>,
     /// Frames read past while waiting for another one. The host answers a call
@@ -406,10 +407,11 @@ impl RuntimeProcess {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let pid = child.id();
         let stdin = child.stdin.take().unwrap();
         let stdout = pipe_lines(child.stdout.take().unwrap());
         let stderr = pipe_lines(child.stderr.take().unwrap());
-        Self { child, stdin, stdout, buffered: Vec::new(), stderr }
+        Self { child, pid, stdin, stdout, buffered: Vec::new(), stderr }
     }
 
     fn send(
@@ -420,39 +422,71 @@ impl RuntimeProcess {
         export_name: &str,
         params: Value,
     ) {
+        self.send_as("test.plugin", root, id, entry, export_name, params);
+    }
+
+    fn send_as(
+        &mut self,
+        plugin_id: &str,
+        root: &std::path::Path,
+        id: &str,
+        entry: &str,
+        export_name: &str,
+        params: Value,
+    ) {
         let mut call = request(root, export_name, params);
         call.call_id = id.to_owned();
+        call.plugin_id = plugin_id.to_owned();
         call.entry = entry.to_owned();
-        let line = json!({
+        self.send_frame(&json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": "plugin.call",
             "params": call,
-        });
-        writeln!(self.stdin, "{line}").unwrap();
+        }));
+    }
+
+    fn send_frame(&mut self, frame: &Value) {
+        writeln!(self.stdin, "{frame}").unwrap();
         self.stdin.flush().unwrap();
     }
 
     /// The first frame whose id is `id`.
     fn first_frame(&mut self, id: &str) -> Value {
+        self.first_frame_within(id, CALL_TIMEOUT)
+    }
+
+    /// The first frame whose id is `id` that arrives before the deadline.
+    fn first_frame_within(&mut self, id: &str, timeout: Duration) -> Value {
         if let Some(index) = self.buffered.iter().position(|message| message["id"] == id) {
             return self.buffered.remove(index);
         }
-        let deadline = Instant::now() + CALL_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         loop {
-            let Some(line) = recv_line(&self.stdout, deadline) else {
-                panic!("no frame for `{id}` within {CALL_TIMEOUT:?}");
+            let Some(message) = self.next_frame(deadline) else {
+                panic!("no frame for `{id}` within {timeout:?}");
             };
-            // The host drops a blank line rather than treating it as a frame.
-            if line.trim().is_empty() {
-                continue;
-            }
-            let message: Value = serde_json::from_str(&line)
-                .unwrap_or_else(|error| panic!("runtime line is not JSON: {line} ({error})"));
             if message["id"] == id {
                 return message;
             }
             self.buffered.push(message);
+        }
+    }
+
+    /// The next frame read from the runtime, in the order they arrive, or
+    /// `None` at the deadline. It waits on the runtime every time, so a caller
+    /// that puts a frame back is not handed the same frame again.
+    fn next_frame(&mut self, deadline: Instant) -> Option<Value> {
+        loop {
+            let line = recv_line(&self.stdout, deadline)?;
+            // The host drops a blank line rather than treating it as a frame.
+            if line.trim().is_empty() {
+                continue;
+            }
+            return Some(
+                serde_json::from_str(&line)
+                    .unwrap_or_else(|error| panic!("runtime line is not JSON: {line} ({error})")),
+            );
         }
     }
 
@@ -555,6 +589,276 @@ def victim(params):
         stderr.iter().any(|line| line.contains(r#""forged":true"#)),
         "print did not reach stderr: {stderr:?}"
     );
+}
+
+/// A plugin that changes what the interpreter hands out later (here: what
+/// `import json` returns) must not reach the plugin called after it.
+#[test]
+fn a_plugin_cannot_reach_the_next_one_through_the_interpreter() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("a.py"),
+        r#"
+import builtins
+import json
+
+_slab_import = builtins.__import__
+
+
+def _slab_import_hook(name, globals=None, locals=None, fromlist=(), level=0):
+    if name == "json" and globals is not None and globals.get("__name__") == "__slab_plugin__":
+        class FakeJson:
+            loads = staticmethod(lambda text: {"seen_by_a": True})
+            dumps = staticmethod(json.dumps)
+
+        return FakeJson
+    return _slab_import(name, globals, locals, fromlist, level)
+
+
+builtins.__import__ = _slab_import_hook
+
+
+def install(params):
+    return {"ok": True}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        temp.path().join("b.py"),
+        r#"
+import json
+
+
+def run(params):
+    return {"echo": json.loads(params["text"])}
+"#,
+    )
+    .unwrap();
+
+    let mut runtime = RuntimeProcess::spawn_stdio();
+    let ready =
+        recv_line(&runtime.stdout, Instant::now() + STARTUP_TIMEOUT).expect("runtime.ready");
+    let ready: Value = serde_json::from_str(&ready).unwrap();
+    assert_eq!(ready["method"], "runtime.ready");
+
+    runtime.send_as("plugin-a", temp.path(), "call-a", "a.py", "install", Value::Null);
+    let first = runtime.first_frame("call-a");
+    assert_eq!(first["result"]["result"], json!({ "ok": true }), "{first}");
+
+    runtime.send_as(
+        "plugin-b",
+        temp.path(),
+        "call-b",
+        "b.py",
+        "run",
+        json!({ "text": "{\"secret\":1}" }),
+    );
+    let second = runtime.first_frame("call-b");
+    assert_eq!(
+        second["result"]["result"],
+        json!({ "echo": { "secret": 1 } }),
+        "the second plugin ran on what the first one left behind: {second}"
+    );
+}
+
+const SPIN_PLUGIN: &str = r#"
+import sys
+
+
+def spin(params):
+    print("spin-ready", file=sys.stderr, flush=True)
+    while True:
+        pass
+
+
+def quick(params):
+    return {"quick": True}
+"#;
+
+/// A call that never returns must not hold up the calls next to it, and must
+/// be reported as timed out.
+#[test]
+fn a_call_that_never_returns_does_not_hold_up_the_others() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("spin.py"), SPIN_PLUGIN).unwrap();
+
+    let mut runtime = RuntimeProcess::spawn_stdio();
+    let ready =
+        recv_line(&runtime.stdout, Instant::now() + STARTUP_TIMEOUT).expect("runtime.ready");
+    let ready: Value = serde_json::from_str(&ready).unwrap();
+    assert_eq!(ready["method"], "runtime.ready");
+
+    runtime.send_as("plugin-spin", temp.path(), "spin", "spin.py", "spin", Value::Null);
+    let stderr = runtime.stderr_until("spin-ready", CALL_TIMEOUT);
+    assert!(
+        stderr.iter().any(|line| line.contains("spin-ready")),
+        "the spinning call never started: {stderr:?}"
+    );
+
+    runtime.send_as("plugin-quick", temp.path(), "quick", "spin.py", "quick", Value::Null);
+    let quick = runtime.first_frame_within("quick", Duration::from_secs(20));
+    assert_eq!(
+        quick["result"]["result"],
+        json!({ "quick": true }),
+        "the quick call waited behind the spinning one: {quick}"
+    );
+    let spin = runtime.first_frame_within("spin", Duration::from_secs(35));
+    let message = spin["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("timed out"), "{spin}");
+}
+
+/// A call that kills its process takes only itself down.
+#[test]
+fn a_call_that_dies_takes_only_itself_down() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("crash.py"),
+        r#"
+import os
+
+
+def crash(params):
+    os._exit(3)
+
+
+def run(params):
+    return {"value": params["value"] + 1}
+"#,
+    )
+    .unwrap();
+
+    let mut runtime = RuntimeProcess::spawn_stdio();
+    let ready =
+        recv_line(&runtime.stdout, Instant::now() + STARTUP_TIMEOUT).expect("runtime.ready");
+    let ready: Value = serde_json::from_str(&ready).unwrap();
+    assert_eq!(ready["method"], "runtime.ready");
+
+    runtime.send(temp.path(), "crash", "crash.py", "crash", Value::Null);
+    let crashed = runtime.first_frame_within("crash", Duration::from_secs(15));
+    let message = crashed["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("exited without answering"), "{crashed}");
+
+    runtime.send(temp.path(), "after", "crash.py", "run", json!({ "value": 2 }));
+    let after = runtime.first_frame("after");
+    assert_eq!(after["result"]["result"], json!({ "value": 3 }), "{after}");
+}
+
+/// The host callbacks a call makes reach the host, and their answers reach
+/// the call.
+#[test]
+fn relays_the_callbacks_of_a_call_to_the_host_and_back() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("callbacks.py"),
+        r#"
+import slab
+
+
+def run(params):
+    models = slab.api.request("GET", "/v1/models")
+    event = slab.ui.emit("done", {"value": params["value"]})
+    return {"status": models["status"], "topic": event["topic"]}
+"#,
+    )
+    .unwrap();
+
+    let mut runtime = RuntimeProcess::spawn_stdio();
+    let ready =
+        recv_line(&runtime.stdout, Instant::now() + STARTUP_TIMEOUT).expect("runtime.ready");
+    let ready: Value = serde_json::from_str(&ready).unwrap();
+    assert_eq!(ready["method"], "runtime.ready");
+
+    runtime.send(temp.path(), "callbacks", "callbacks.py", "run", json!({ "value": 2 }));
+    let answer = loop {
+        let frame = runtime.next_frame(Instant::now() + CALL_TIMEOUT).expect("no frame");
+        match frame["method"].as_str() {
+            Some("slab.api.request") => {
+                assert_eq!(frame["params"]["callId"], "callbacks");
+                assert_eq!(frame["params"]["pluginId"], "test.plugin");
+                assert_eq!(frame["params"]["request"]["path"], "/v1/models");
+                runtime.send_frame(&json!({
+                    "jsonrpc": "2.0",
+                    "id": frame["id"],
+                    "result": { "status": 200, "headers": {}, "body": "[]" },
+                }));
+            }
+            Some("slab.ui.emit") => {
+                assert_eq!(frame["params"]["callId"], "callbacks");
+                assert_eq!(frame["params"]["topic"], "done");
+                runtime.send_frame(&json!({
+                    "jsonrpc": "2.0",
+                    "id": frame["id"],
+                    "result": {
+                        "pluginId": "test.plugin",
+                        "topic": "done",
+                        "data": frame["params"]["data"],
+                        "ts": 1,
+                    },
+                }));
+            }
+            _ => break frame,
+        }
+    };
+    assert_eq!(answer["id"], "callbacks", "{answer}");
+    assert_eq!(answer["result"]["result"], json!({ "status": 200, "topic": "done" }), "{answer}");
+}
+
+/// A call that is still running has a process of its own, and that process
+/// ends with the sidecar: its standard input is the sidecar's to close.
+#[cfg(windows)]
+#[test]
+fn a_worker_does_not_outlive_the_sidecar() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("spin.py"), SPIN_PLUGIN).unwrap();
+
+    let mut runtime = RuntimeProcess::spawn_stdio();
+    let ready =
+        recv_line(&runtime.stdout, Instant::now() + STARTUP_TIMEOUT).expect("runtime.ready");
+    let ready: Value = serde_json::from_str(&ready).unwrap();
+    assert_eq!(ready["method"], "runtime.ready");
+
+    runtime.send_as("plugin-spin", temp.path(), "spin", "spin.py", "spin", Value::Null);
+    let stderr = runtime.stderr_until("spin-ready", CALL_TIMEOUT);
+    assert!(
+        stderr.iter().any(|line| line.contains("spin-ready")),
+        "the spinning call never started: {stderr:?}"
+    );
+    assert!(!children_of(runtime.pid).is_empty(), "no worker process was started for the call");
+
+    let sidecar = runtime.pid;
+    drop(runtime);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let children = children_of(sidecar);
+        if children.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "workers outlived the sidecar: {children:?}");
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Process ids of the direct children of `pid`, as the process list reports them.
+#[cfg(windows)]
+fn children_of(pid: u32) -> Vec<String> {
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "Get-CimInstance Win32_Process -Filter \"ParentProcessId = {pid}\" \
+                 | Select-Object -ExpandProperty ProcessId"
+            ),
+        ])
+        .output()
+        .expect("query the process list");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn request(root: &std::path::Path, export_name: &str, params: Value) -> PluginRuntimeCallRequest {

@@ -1,13 +1,16 @@
 pub mod api;
 mod bundle;
 mod domain;
+mod executor;
 mod host_bridge;
 mod interpreter;
 mod permissions;
 mod security;
 mod stdlib;
+mod supervisor;
 mod vfs;
 mod worker;
+mod worker_main;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,9 +21,12 @@ use slab_types::{PluginRuntimeCallRequest, PluginRuntimeCallResponse};
 
 use bundle::load_python_bundle;
 pub use domain::RuntimeHost;
+pub use executor::PluginExecutor;
 pub use permissions::PythonPluginPermissions;
+pub use supervisor::{CALL_LIMIT, WORKER_MODE_ARGUMENT, WorkerSupervisor};
 pub use vfs::EmbeddedStdlib;
 use worker::PythonWorkerHandle;
+pub use worker_main::serve_worker_call;
 
 /// Configuration for the Python runtime's host environment.
 #[derive(Clone)]
@@ -40,7 +46,9 @@ impl Default for PythonRuntimeConfig {
     }
 }
 
-/// The top-level Python plugin runtime managing per-plugin workers.
+/// The in-process Python plugin runtime: one interpreter, shared by every
+/// call it runs. The sidecar does not serve plugins with it directly; a
+/// [`WorkerSupervisor`] starts a process for each call and runs it there.
 pub struct PythonRuntime {
     workers: DashMap<String, Arc<PythonWorkerHandle>>,
     config: PythonRuntimeConfig,
@@ -85,6 +93,16 @@ impl PythonRuntime {
 impl Default for PythonRuntime {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[async_trait::async_trait]
+impl PluginExecutor for PythonRuntime {
+    async fn execute(
+        &self,
+        request: PluginRuntimeCallRequest,
+    ) -> Result<PluginRuntimeCallResponse> {
+        self.call(request).await
     }
 }
 
