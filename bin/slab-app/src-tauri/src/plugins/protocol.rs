@@ -158,21 +158,20 @@ fn plugin_page_host(plugin_id: &str) -> Result<&str, String> {
     Ok(plugin_id)
 }
 
+/// The hosts a plugin page may navigate to, as `is_allowed_navigation` looks
+/// them up: an `allowHosts` entry that names a port as `host:port`, every other
+/// one as its bare host.
 pub fn collect_navigation_allow_hosts(network: &PluginNetworkManifest) -> HashSet<String> {
     if network.mode != PluginNetworkMode::Allowlist {
         return HashSet::new();
     }
 
-    network
-        .allow_hosts
-        .iter()
-        .filter_map(|entry| normalize_allow_host(entry))
-        .collect::<HashSet<_>>()
+    network.allow_hosts.iter().filter_map(|entry| allow_host_key(entry)).collect::<HashSet<_>>()
 }
 
 /// Whether the page of the plugin `plugin_id` may go to `url`: its own origin,
 /// in the form the host wrote it and in the form Windows loads it as, or a host
-/// the manifest allows.
+/// the manifest allows, on the port its entry names when it names one.
 pub fn is_allowed_navigation(
     url: &tauri::Url,
     plugin_id: &str,
@@ -185,8 +184,13 @@ pub fn is_allowed_navigation(
     let Some(host) = url.host_str() else {
         return false;
     };
+    let host = host.to_ascii_lowercase();
 
-    allow_hosts.contains(&host.to_ascii_lowercase())
+    // An entry that names no port covers every port.
+    allow_hosts.contains(&host)
+        || url
+            .port_or_known_default()
+            .is_some_and(|port| allow_hosts.contains(&format!("{host}:{port}")))
 }
 
 fn is_own_page(url: &tauri::Url, plugin_id: &str) -> bool {
@@ -200,23 +204,43 @@ fn is_own_page(url: &tauri::Url, plugin_id: &str) -> bool {
     }
 }
 
-fn normalize_allow_host(host: &str) -> Option<String> {
-    let trimmed = host.trim();
-    if trimmed.is_empty() {
+/// An `allowHosts` entry as `is_allowed_navigation` looks it up. Entries are
+/// read the way the JS backend reads them for `fetch` (`host_matches` in
+/// `bin/slab-js-runtime/src/infra/deno/mod.rs`); a page may go where the
+/// plugin's backend may fetch, and no further.
+fn allow_host_key(entry: &str) -> Option<String> {
+    let entry = entry.trim();
+    if entry.is_empty() {
         return None;
     }
 
-    if trimmed.contains("://") {
-        let parsed = tauri::Url::parse(trimmed).ok()?;
-        return parsed.host_str().map(|host| host.to_ascii_lowercase());
+    let with_scheme = entry.contains("://");
+    // On its own, `host:port` is read as a scheme and a path.
+    let parsed = if with_scheme {
+        tauri::Url::parse(entry)
+    } else {
+        tauri::Url::parse(&format!("http://{entry}"))
+    }
+    .ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+
+    // A port that is the scheme's own is dropped by the parser, so whether the
+    // entry names one is read from the entry itself.
+    if with_scheme || names_port(entry) {
+        return match parsed.port_or_known_default() {
+            Some(port) => Some(format!("{host}:{port}")),
+            None => Some(host),
+        };
     }
 
-    let without_path = trimmed.split('/').next().unwrap_or(trimmed);
-    if without_path.is_empty() {
-        return None;
-    }
+    Some(host)
+}
 
-    Some(without_path.to_ascii_lowercase())
+/// Whether an entry ends its host name with `:<port>`.
+fn names_port(entry: &str) -> bool {
+    let authority = entry.split(['/', '?', '#']).next().unwrap_or_default();
+    let after_last_colon = authority.rsplit(':').next().unwrap_or_default();
+    !after_last_colon.is_empty() && after_last_colon.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn build_bytes_response(
@@ -404,6 +428,49 @@ mod tests {
             assert!(!is_allowed_navigation(&url(other), "probe-a", &allowed), "{other}");
         }
         assert!(is_allowed_navigation(&url("https://example.com/x"), "probe-a", &allowed));
+    }
+
+    #[test]
+    fn navigation_allow_hosts_read_an_entrys_port_the_way_the_js_backend_does() {
+        // The same entries as `allowlist_entries_name_a_host_and_its_port` in
+        // `bin/slab-js-runtime/src/infra/deno/mod.rs`. A page may go where the
+        // plugin's backend may fetch, and no further.
+        let url = |text: &str| tauri::Url::parse(text).expect("a URL");
+        let allowed = |entry: &str, target: &str| {
+            let network = PluginNetworkManifest {
+                mode: PluginNetworkMode::Allowlist,
+                allow_hosts: vec![entry.to_owned()],
+            };
+            is_allowed_navigation(
+                &url(target),
+                "probe-a",
+                &collect_navigation_allow_hosts(&network),
+            )
+        };
+
+        // An entry that names a port covers that port only.
+        assert!(allowed("example.com:8443", "https://example.com:8443/x"));
+        assert!(allowed("localhost:3000", "http://localhost:3000/x"));
+        assert!(allowed("127.0.0.1:3000", "http://127.0.0.1:3000/x"));
+        assert!(!allowed("example.com:8443", "https://example.com/x"));
+        assert!(!allowed("example.com:8443", "https://example.com:9443/x"));
+        assert!(!allowed("example.com:8443", "https://other.com:8443/x"));
+        // A port that is the scheme's own matches the address that leaves it out.
+        assert!(allowed("example.com:443", "https://example.com/x"));
+
+        // An entry without a port covers every port.
+        assert!(allowed("example.com", "https://example.com:8443/x"));
+        assert!(allowed("localhost", "http://localhost:3000/x"));
+
+        // An entry with a scheme is compared by its port, the default included.
+        assert!(allowed("https://example.com:8443", "https://example.com:8443/x"));
+        assert!(!allowed("https://example.com:8443", "https://example.com:9443/x"));
+        assert!(!allowed("https://example.com", "https://example.com:8443/x"));
+        assert!(allowed("https://example.com", "https://example.com/x"));
+
+        // An entry that names no host covers nothing.
+        assert!(!allowed("", "https://example.com/x"));
+        assert!(!allowed("example.com:not-a-port", "https://example.com/x"));
     }
 
     #[test]
