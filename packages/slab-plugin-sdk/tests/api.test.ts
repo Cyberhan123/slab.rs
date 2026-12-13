@@ -174,7 +174,7 @@ describe("plugin host bridge", () => {
     );
   });
 
-  it("proxies file picking, plugin events, and theme subscription through Tauri APIs", async () => {
+  it("proxies file picking and theme subscription through Tauri APIs", async () => {
     const invoke = vi.fn<InvokeMock>(async () => ({ path: "video.mp4" }));
     const unlisten = vi.fn<UnlistenMock>();
     const listen = vi.fn<ListenMock>(
@@ -184,22 +184,14 @@ describe("plugin host bridge", () => {
       },
     );
     const sdk = createSlabPluginSdk(pluginWindow(invoke, listen));
-    const eventHandler = vi.fn<(payload: unknown) => void>();
     const themeHandler = vi.fn<(payload: unknown) => void>();
 
     await expect(sdk.files.pickVideo()).resolves.toEqual({ path: "video.mp4" });
-    await expect(sdk.events.listen("demo", eventHandler)).resolves.toBe(unlisten);
     await expect(sdk.theme.subscribe(themeHandler)).resolves.toBe(unlisten);
     await expect(sdk.theme.getSnapshot()).resolves.toEqual({ path: "video.mp4" });
 
-    expect(listen).toHaveBeenCalledWith("plugin://demo/event", expect.any(Function));
+    expect(listen).toHaveBeenCalledTimes(1);
     expect(listen).toHaveBeenCalledWith("plugin://host/theme", expect.any(Function));
-    expect(eventHandler).toHaveBeenCalledWith({
-      data: null,
-      pluginId: "demo",
-      topic: "ready",
-      ts: 1,
-    });
     expect(themeHandler).toHaveBeenCalledWith({
       data: null,
       pluginId: "demo",
@@ -208,8 +200,26 @@ describe("plugin host bridge", () => {
     });
   });
 
-  it("uses noop event unsubscribers when the event bridge is unavailable", async () => {
-    const sdk = createSlabPluginSdk(pluginWindow(vi.fn<InvokeMock>()));
+  it("takes a plugin's events from a DOM event on its own page, not from Tauri's event system", async () => {
+    const listen = vi.fn<ListenMock>(async () => vi.fn<UnlistenMock>());
+    vi.stubGlobal("__TAURI__", { core: { invoke: vi.fn<InvokeMock>() }, event: { listen } });
+    const sdk = createSlabPluginSdk();
+    const eventHandler = vi.fn<(payload: unknown) => void>();
+    const payload = { pluginId: "demo", topic: "ready", data: { n: 1 }, ts: 1 };
+
+    const unlisten = await sdk.events.listen("demo", eventHandler);
+
+    expect(listen).not.toHaveBeenCalled();
+    window.dispatchEvent(new CustomEvent("plugin://demo/event", { detail: payload }));
+    expect(eventHandler).toHaveBeenCalledExactlyOnceWith(payload);
+
+    unlisten();
+    window.dispatchEvent(new CustomEvent("plugin://demo/event", { detail: payload }));
+    expect(eventHandler).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses noop unsubscribers when the host bridge is unavailable", async () => {
+    const sdk = createSlabPluginSdk({} as Window);
 
     expect(await sdk.events.listen("demo", vi.fn<(payload: unknown) => void>())).toEqual(
       expect.any(Function),

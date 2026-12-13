@@ -11,6 +11,7 @@ Stable plugin-author SDK for Slab plugin webviews.
 - The plugin Slab API surface definition (`SLAB_API_PERMISSIONS`, labels, `requiredSlabApiPermission`) — this lives here, not in `@slab/api`.
 - `timeoutMs` on the API helpers is how long the plugin page itself waits for slab-server's answer. It is not the limit on a plugin backend's `Slab.api.request`: the host makes those and waits 15 seconds by default, at most 25.
 - Theme snapshot types and document helpers so plugin UIs can mirror host tokens.
+- `events.listen(pluginId, handler)` for the events a plugin's backend emits with `Slab.ui.emit`. The desktop host delivers each one to the plugin's own page only, as the DOM event `plugin://<pluginId>/event`; it does not go through Tauri's event system, which would reach every plugin page that listens.
 - Integrity-related exports used by plugin packaging and verification flows.
 - A browser bundle export for non-workspace consumers.
 

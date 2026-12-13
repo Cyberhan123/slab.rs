@@ -70,6 +70,10 @@ await Slab.api.request({ method, path, headers, body })  // JSON-RPC to slab-ser
 await Slab.ui.emit(topic, data)                          // emit event to host UI
 ```
 
+An emitted event reaches the plugin's own page only: the desktop host
+dispatches the DOM event `plugin://<id>/event` there, with the payload as
+`detail`. Plugin pages take it with `events.listen` from `@slab/plugin-sdk`.
+
 A call that is not answered within 30 seconds is reported as timed out.
 `Slab.api.request` waits 15 seconds for the API to answer and at most 25,
 whatever `timeoutMs` the plugin passes; `slab.api.request` in Python takes the

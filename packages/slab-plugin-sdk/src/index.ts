@@ -295,14 +295,17 @@ export function createSlabPluginSdk(target?: Window) {
         pluginId: string,
         handler: (payload: SlabPluginEventPayload) => void,
       ): Promise<() => void> => {
-        const eventApi = resolveEventApi(target);
-        if (!eventApi) {
+        // The host runs a script in the plugin's own webview for each event;
+        // outside it nothing delivers them.
+        if (!resolveCore(target)) {
           return () => {};
         }
-        return eventApi.listen<SlabPluginEventPayload>(
-          `plugin://${pluginId}/event`,
-          (event) => handler(event.payload),
-        );
+        const page = resolveWindow(target);
+        const eventName = `plugin://${pluginId}/event`;
+        const listener = (event: Event) =>
+          handler((event as CustomEvent<SlabPluginEventPayload>).detail);
+        page.addEventListener(eventName, listener);
+        return () => page.removeEventListener(eventName, listener);
       },
     },
     theme: {
