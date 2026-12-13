@@ -38,22 +38,30 @@ pub fn handle_protocol_request<R: Runtime>(
     }
 
     let registry = app_handle.state::<PluginRegistryState>();
-    let request_path = request.uri().path().trim_start_matches('/').to_string();
-    let (plugin_id, raw_asset_path) = match request_path.split_once('/') {
-        Some((plugin_id, asset_path)) if !plugin_id.is_empty() && !asset_path.is_empty() => {
-            (plugin_id.to_string(), asset_path.to_string())
-        }
-        _ => {
+    // The plugin is named by the host of the address, which is what keeps
+    // every plugin page on an origin of its own.
+    let (plugin_id, raw_asset_path) = match request.uri().host() {
+        // The address every plugin page shared before; it names no plugin.
+        Some("localhost") | None => {
             return build_text_response(
                 StatusCode::BAD_REQUEST,
-                "invalid plugin asset path",
+                "plugin asset request names no plugin",
                 Some("text/plain; charset=utf-8"),
                 None,
             );
         }
+        Some(plugin_id) => (plugin_id, request.uri().path().trim_start_matches('/')),
     };
+    if raw_asset_path.is_empty() {
+        return build_text_response(
+            StatusCode::BAD_REQUEST,
+            "invalid plugin asset path",
+            Some("text/plain; charset=utf-8"),
+            None,
+        );
+    }
 
-    let normalized_asset_path = match normalize_relative_path(&raw_asset_path) {
+    let normalized_asset_path = match normalize_relative_path(raw_asset_path) {
         Ok(path) => path,
         Err(error) => {
             return build_text_response(
@@ -65,7 +73,7 @@ pub fn handle_protocol_request<R: Runtime>(
         }
     };
 
-    let plugin = match registry.get_plugin(&plugin_id) {
+    let plugin = match registry.get_plugin(plugin_id) {
         Ok(plugin) => plugin,
         Err(error) => {
             return build_text_response(
@@ -119,8 +127,35 @@ pub fn handle_protocol_request<R: Runtime>(
     build_bytes_response(StatusCode::OK, bytes, &content_type, csp.as_deref())
 }
 
-pub fn plugin_ui_url(plugin: &LoadedPlugin) -> String {
-    format!("slab-plugin://localhost/{}/{}", plugin.manifest.id, plugin.ui_entry)
+/// The address of a plugin's page. The plugin's id is the host, so that every
+/// plugin page is on an origin of its own; Windows loads it from the address
+/// wry rewrites it to, `http://slab-plugin.<id>/<entry>`.
+pub fn plugin_ui_url(plugin: &LoadedPlugin) -> Result<String, String> {
+    let host = plugin_page_host(&plugin.manifest.id)?;
+    Ok(format!("slab-plugin://{host}/{}", plugin.ui_entry))
+}
+
+/// The plugin's id as the host of its page, when nothing about the id makes
+/// that address ambiguous.
+fn plugin_page_host(plugin_id: &str) -> Result<&str, String> {
+    if plugin_id == "localhost" {
+        return Err(
+            "plugin id `localhost` cannot be the host of a plugin page: it is the address every plugin shared before"
+                .to_owned(),
+        );
+    }
+    // What app-core accepts of an installed plugin's id. Anything else, a dot
+    // or an upper-case letter included, would not be told apart the same way
+    // on every platform.
+    let usable = plugin_id.bytes().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
+    });
+    if plugin_id.is_empty() || !usable {
+        return Err(format!(
+            "plugin id `{plugin_id}` cannot be the host of a plugin page: use lowercase letters, numbers, '-' or '_'"
+        ));
+    }
+    Ok(plugin_id)
 }
 
 pub fn collect_navigation_allow_hosts(network: &PluginNetworkManifest) -> HashSet<String> {
@@ -135,14 +170,15 @@ pub fn collect_navigation_allow_hosts(network: &PluginNetworkManifest) -> HashSe
         .collect::<HashSet<_>>()
 }
 
-pub fn is_allowed_navigation(url: &tauri::Url, allow_hosts: &HashSet<String>) -> bool {
-    if url.scheme() == "slab-plugin" {
-        return true;
-    }
-
-    if (url.scheme() == "http" || url.scheme() == "https")
-        && url.host_str() == Some("slab-plugin.localhost")
-    {
+/// Whether the page of the plugin `plugin_id` may go to `url`: its own origin,
+/// in the form the host wrote it and in the form Windows loads it as, or a host
+/// the manifest allows.
+pub fn is_allowed_navigation(
+    url: &tauri::Url,
+    plugin_id: &str,
+    allow_hosts: &HashSet<String>,
+) -> bool {
+    if is_own_page(url, plugin_id) {
         return true;
     }
 
@@ -151,6 +187,17 @@ pub fn is_allowed_navigation(url: &tauri::Url, allow_hosts: &HashSet<String>) ->
     };
 
     allow_hosts.contains(&host.to_ascii_lowercase())
+}
+
+fn is_own_page(url: &tauri::Url, plugin_id: &str) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    match url.scheme() {
+        "slab-plugin" => host == plugin_id,
+        "http" | "https" => host == format!("slab-plugin.{plugin_id}"),
+        _ => false,
+    }
 }
 
 fn normalize_allow_host(host: &str) -> Option<String> {
@@ -295,7 +342,79 @@ fn is_loopback_host(host: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use serde_json::json;
+
     use super::*;
+
+    /// A plugin with the id `id`, whose page is `ui/index.html`.
+    fn loaded_plugin(id: &str) -> LoadedPlugin {
+        let manifest = serde_json::from_value(json!({
+            "manifestVersion": 1,
+            "id": id,
+            "name": id,
+            "version": "0.1.0",
+            "runtime": { "ui": { "entry": "ui/index.html" } },
+        }))
+        .expect("test manifest");
+        LoadedPlugin {
+            manifest,
+            root_dir: PathBuf::new(),
+            ui_entry: "ui/index.html".to_owned(),
+            wasm_entry_path: None,
+            js_entry_path: None,
+            python_entry_path: None,
+            files_sha256: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_plugins_page_is_on_a_host_of_its_own() {
+        let page = plugin_ui_url(&loaded_plugin("probe-a")).expect("the page's address");
+        let page = tauri::Url::parse(&page).expect("the page's address parses");
+
+        assert_eq!(page.scheme(), "slab-plugin");
+        assert_eq!(page.host_str(), Some("probe-a"));
+        assert_eq!(page.path(), "/ui/index.html");
+    }
+
+    #[test]
+    fn a_plugins_page_stays_on_its_own_origin_and_the_manifests_hosts() {
+        let allowed = HashSet::from(["example.com".to_owned()]);
+        let url = |text: &str| tauri::Url::parse(text).expect("a URL");
+
+        // Its own page, as the host wrote it and as Windows loads it.
+        for own in
+            ["slab-plugin://probe-a/ui/index.html", "http://slab-plugin.probe-a/ui/index.html"]
+        {
+            assert!(is_allowed_navigation(&url(own), "probe-a", &allowed), "{own}");
+        }
+        for other in [
+            "slab-plugin://probe_b/ui/index.html",
+            "http://slab-plugin.probe_b/ui/index.html",
+            "https://slab-plugin.probe_b/ui/index.html",
+            // The address every plugin shared before.
+            "slab-plugin://localhost/probe_b/ui/index.html",
+            "http://slab-plugin.localhost/probe_b/ui/index.html",
+            "https://example.com.evil.test/",
+            "file:///C:/Windows/win.ini",
+        ] {
+            assert!(!is_allowed_navigation(&url(other), "probe-a", &allowed), "{other}");
+        }
+        assert!(is_allowed_navigation(&url("https://example.com/x"), "probe-a", &allowed));
+    }
+
+    #[test]
+    fn an_id_that_cannot_be_a_host_gets_no_page_address() {
+        for id in ["probe_b", "x", "123", &"l".repeat(64)] {
+            assert!(plugin_ui_url(&loaded_plugin(id)).is_ok(), "{id:?}");
+        }
+        for id in ["", "localhost", "probe.a", "Probe-A", "probe a", "probe/a"] {
+            assert!(plugin_ui_url(&loaded_plugin(id)).is_err(), "{id:?}");
+        }
+    }
 
     #[test]
     fn csp_blocks_external_by_default() {

@@ -57,7 +57,7 @@ pub fn mount_plugin_view(
 
     let plugin = registry.get_plugin(&request.plugin_id)?;
     let webview_label = plugin_webview_label(&request.plugin_id);
-    let plugin_url = plugin_ui_url(&plugin);
+    let plugin_url = plugin_ui_url(&plugin)?;
 
     if let Some(existing_webview) = app_handle.get_webview(&webview_label) {
         apply_bounds_to_webview(&existing_webview, &request.bounds)?;
@@ -82,7 +82,7 @@ pub fn mount_plugin_view(
                 .map_err(|e| format!("invalid plugin URL generated for `{plugin_id}`: {e}"))?,
         ),
     )
-    .on_navigation(move |url| is_allowed_navigation(url, &navigation_allow_hosts))
+    .on_navigation(move |url| is_allowed_navigation(url, &plugin_id, &navigation_allow_hosts))
     .on_new_window(|_, _| NewWindowResponse::Deny);
 
     window
