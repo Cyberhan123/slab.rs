@@ -343,4 +343,19 @@ mod tests {
             "a plugin webview could no longer follow events: {content}"
         );
     }
+
+    /// Boundary guard: Tauri applies a capability to local pages only. On
+    /// Windows a plugin page is loaded from `http://slab-plugin.<id>/`, which
+    /// Tauri does not count as local, so without an entry for it the page
+    /// loses every command. The pattern takes one label after `slab-plugin.`,
+    /// all that `plugin_page_host` lets an id be.
+    #[test]
+    fn plugin_webview_capability_reaches_the_windows_page_address() {
+        let path = format!("{}/capabilities/plugin-webview.json", env!("CARGO_MANIFEST_DIR"));
+        let content = std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("missing {path}"));
+        let capability: serde_json::Value = serde_json::from_str(&content).expect("valid JSON");
+
+        let urls = capability["remote"]["urls"].as_array().cloned().unwrap_or_default();
+        assert_eq!(urls, [serde_json::json!("http://slab-plugin.:id")], "{content}");
+    }
 }
