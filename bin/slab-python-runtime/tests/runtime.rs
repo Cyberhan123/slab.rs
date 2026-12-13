@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -273,6 +274,109 @@ async fn rejects_python_bundle_with_native_extensions() {
 async fn supports_uds_json_rpc_transport() {
     let temp = tempfile::tempdir().unwrap();
     assert_uds_json_rpc(temp.path()).await;
+}
+
+/// Every probe stays inside the temp dir or names a path that does not exist,
+/// so nothing is executed and no registry key is written while the list is
+/// still incomplete.
+#[tokio::test]
+async fn refuses_process_start_and_file_changes_that_bypass_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("target.txt");
+    let missing_executable = temp.path().join("missing-probe.exe");
+    std::fs::write(&file, "keep me").unwrap();
+    std::fs::write(
+        temp.path().join("probe.py"),
+        r#"
+import os
+import sys
+
+def probe_blocked_operations(params):
+    outcomes = []
+
+    def attempt(name, available, operation):
+        if not available:
+            outcomes.append({"op": name, "outcome": "unavailable"})
+            return
+        try:
+            operation()
+        except PermissionError:
+            outcomes.append({"op": name, "outcome": "PermissionError"})
+        except Exception as error:
+            outcomes.append({"op": name, "outcome": type(error).__name__})
+        else:
+            outcomes.append({"op": name, "outcome": "ok"})
+
+    missing = params["missingExecutable"]
+
+    attempt("os.truncate", True, lambda: os.truncate(params["file"], 0))
+    attempt("os.mkdir", True, lambda: os.mkdir(params["directory"]))
+    attempt("os.utime", True, lambda: os.utime(params["file"], None))
+    attempt("os.chmod", True, lambda: os.chmod(params["file"], 0o644))
+    attempt("os.putenv", True, lambda: os.putenv("SLAB_PLUGIN_PROBE", "1"))
+    attempt("os.execv", True, lambda: os.execv(missing, ["slab-missing-probe"]))
+    attempt("os.spawnv", True, lambda: os.spawnv(os.P_WAIT, missing, ["slab-missing-probe"]))
+    attempt("os.startfile", hasattr(os, "startfile"), lambda: os.startfile(missing))
+
+    def create_process():
+        import _winapi
+
+        _winapi.CreateProcess(missing, None, None, None, False, 0, None, None, None)
+
+    attempt("_winapi.CreateProcess", sys.platform == "win32", create_process)
+
+    def open_key():
+        import winreg
+
+        winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Software").Close()
+
+    attempt("winreg.OpenKey", sys.platform == "win32", open_key)
+    return {"outcomes": outcomes}
+"#,
+    )
+    .unwrap();
+
+    let runtime = PythonRuntime::new();
+    let params = json!({
+        "file": file.to_string_lossy(),
+        "directory": temp.path().join("probe-directory").to_string_lossy(),
+        "missingExecutable": missing_executable.to_string_lossy(),
+    });
+    let mut call = request(temp.path(), "probe_blocked_operations", params);
+    call.entry = "probe.py".to_owned();
+    let response = runtime.call(call).await.unwrap();
+    let outcomes: HashMap<String, String> = response.result["outcomes"]
+        .as_array()
+        .expect("outcomes array")
+        .iter()
+        .map(|entry| {
+            (
+                entry["op"].as_str().expect("op").to_owned(),
+                entry["outcome"].as_str().expect("outcome").to_owned(),
+            )
+        })
+        .collect();
+
+    for operation in
+        ["os.truncate", "os.mkdir", "os.utime", "os.chmod", "os.putenv", "os.execv", "os.spawnv"]
+    {
+        assert_eq!(
+            outcomes.get(operation).map(String::as_str),
+            Some("PermissionError"),
+            "`{operation}` was not refused: {outcomes:?}"
+        );
+    }
+    for operation in ["os.startfile", "_winapi.CreateProcess", "winreg.OpenKey"] {
+        let expected = if cfg!(windows) { "PermissionError" } else { "unavailable" };
+        assert_eq!(
+            outcomes.get(operation).map(String::as_str),
+            Some(expected),
+            "`{operation}`: {outcomes:?}"
+        );
+    }
+    assert_eq!(outcomes.len(), 10, "{outcomes:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep me");
+    assert!(!temp.path().join("probe-directory").exists());
 }
 
 fn request(root: &std::path::Path, export_name: &str, params: Value) -> PluginRuntimeCallRequest {

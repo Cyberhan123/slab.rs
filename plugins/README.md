@@ -121,8 +121,14 @@ def my_function(params):
     return {"status": result["status"], "params": params}
 ```
 
-Python plugins have no ambient file, network, subprocess, or `ctypes` access in
-the first version. Use `slab.api.request` for host API calls and
+Inside the Python runtime, ambient file, network, subprocess, Windows registry,
+and `ctypes` access is refused by a blacklist of CPython audit events. That
+blacklist is best-effort, not a security boundary: until the sidecar itself
+runs under an OS sandbox, treat a Python plugin as native code. The `files` and
+`network.allowHosts` permissions a Python plugin declares grant nothing in its
+backend, which has no file or network access to grant; they still apply where
+Slab enforces them for every plugin (the host's file picker, the plugin page).
+Use `slab.api.request` for host API calls and
 `slab.ui.emit` for UI events so the host can apply the same authorization path
 used by JS and WASM backends. Plugin authors can install `slab-python-sdk` for
 type hints and the generated `slab_api_client`; inside Slab, `slab.api.client()`

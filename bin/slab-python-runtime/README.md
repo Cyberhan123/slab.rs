@@ -52,9 +52,18 @@ The first version supports plugin `.py` files, `.slabpy` bundles containing
 pure Python modules, and pure Python stdlib modules. It does not support native
 extensions.
 
-Ambient file, network, subprocess, and `ctypes` access is blocked with Python
-audit hooks and restricted builtins. Slab API access and UI events must go
-through the `slab` host bridge so app-core can re-authorize each callback.
+Ambient file, network, subprocess, Windows registry, and `ctypes` access is
+refused with Python audit hooks and restricted builtins. The hook is a
+blacklist of known audit events, so it is best-effort and not a security
+boundary: CPython does not audit every way to reach the OS, and native code can
+skip the hooks entirely. Until the sidecar itself runs under an OS sandbox, a
+Python plugin is trusted the same way as native code.
+
+The `permissions` a Python plugin declares in `plugin.json` grant nothing
+inside this runtime: `files.read`, `files.write`, and
+`permissions.network.allowHosts` open no file or network access here, because
+the Python side has neither. Slab API access and UI events must go through the
+`slab` host bridge so app-core can re-authorize each callback.
 
 ## Type
 
