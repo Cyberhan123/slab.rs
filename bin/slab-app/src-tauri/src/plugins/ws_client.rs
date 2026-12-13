@@ -92,8 +92,17 @@ pub fn spawn_plugin_event_listener<R: Runtime>(
                                 Ok(payload) => {
                                     let event_name =
                                         format!("plugin://{}/event", payload.plugin_id);
-                                    if let Err(error) = app_handle.emit(&event_name, payload) {
-                                        log::warn!("failed to emit plugin event to UI: {error}");
+                                    // Only to the plugin's own webview: a plugin
+                                    // page can listen for any event name, so a
+                                    // broadcast would reach every plugin.
+                                    let target =
+                                        super::view::plugin_webview_label(&payload.plugin_id);
+                                    if let Err(error) =
+                                        app_handle.emit_to(target, &event_name, payload)
+                                    {
+                                        log::warn!(
+                                            "failed to emit plugin event to its webview: {error}"
+                                        );
                                     }
                                 }
                                 Err(error) => {

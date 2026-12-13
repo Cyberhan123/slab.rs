@@ -6,7 +6,8 @@
     "plugin-*"
   ],
   "permissions": [
-    "core:event:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "allow-plugin-call",
     "allow-plugin-pick-file",
     "allow-plugin-theme-snapshot"

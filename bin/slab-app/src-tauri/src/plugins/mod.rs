@@ -323,4 +323,24 @@ mod tests {
             );
         }
     }
+
+    /// Boundary guard: a plugin webview may listen for events and stop
+    /// listening, nothing else. `core:event:default` would let a plugin page
+    /// emit events too, to the host window included and in another plugin's
+    /// name.
+    #[test]
+    fn plugin_webview_cannot_emit_events() {
+        let path = format!("{}/capabilities/plugin-webview.json", env!("CARGO_MANIFEST_DIR"));
+        let content = std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("missing {path}"));
+
+        assert!(
+            !content.contains("core:event:default") && !content.contains("allow-emit"),
+            "a plugin webview could emit events: {content}"
+        );
+        assert!(
+            content.contains("core:event:allow-listen")
+                && content.contains("core:event:allow-unlisten"),
+            "a plugin webview could no longer follow events: {content}"
+        );
+    }
 }

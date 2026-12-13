@@ -60,8 +60,8 @@ Host callbacks:
   `permissions.slabApi`. The host waits 15 seconds for the API to answer and
   at most 25, whatever `timeoutMs` the plugin passes.
 - `slab.ui.emit` is sent back to `slab-server`, published on
-  `/v1/plugins/events`, then forwarded by `slab-app` as
-  `plugin://{pluginId}/event`.
+  `/v1/plugins/events`, then handed by `slab-app` to the plugin's own WebView
+  as `plugin://{pluginId}/event`, and to no other.
 - The host handles callbacks side by side, up to 16 at a time per sidecar, and
   refuses one more at once; two callbacks from one plugin are therefore not
   guaranteed to arrive in the order they were sent.
