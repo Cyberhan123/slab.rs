@@ -38,22 +38,30 @@ pub fn handle_protocol_request<R: Runtime>(
     }
 
     let registry = app_handle.state::<PluginRegistryState>();
-    let request_path = request.uri().path().trim_start_matches('/').to_string();
-    let (plugin_id, raw_asset_path) = match request_path.split_once('/') {
-        Some((plugin_id, asset_path)) if !plugin_id.is_empty() && !asset_path.is_empty() => {
-            (plugin_id.to_string(), asset_path.to_string())
-        }
-        _ => {
+    // The plugin is named by the host of the address, which is what keeps
+    // every plugin page on an origin of its own.
+    let (plugin_id, raw_asset_path) = match request.uri().host() {
+        // The address every plugin page shared before; it names no plugin.
+        Some("localhost") | None => {
             return build_text_response(
                 StatusCode::BAD_REQUEST,
-                "invalid plugin asset path",
+                "plugin asset request names no plugin",
                 Some("text/plain; charset=utf-8"),
                 None,
             );
         }
+        Some(plugin_id) => (plugin_id, request.uri().path().trim_start_matches('/')),
     };
+    if raw_asset_path.is_empty() {
+        return build_text_response(
+            StatusCode::BAD_REQUEST,
+            "invalid plugin asset path",
+            Some("text/plain; charset=utf-8"),
+            None,
+        );
+    }
 
-    let normalized_asset_path = match normalize_relative_path(&raw_asset_path) {
+    let normalized_asset_path = match normalize_relative_path(raw_asset_path) {
         Ok(path) => path,
         Err(error) => {
             return build_text_response(
@@ -65,7 +73,7 @@ pub fn handle_protocol_request<R: Runtime>(
         }
     };
 
-    let plugin = match registry.get_plugin(&plugin_id) {
+    let plugin = match registry.get_plugin(plugin_id) {
         Ok(plugin) => plugin,
         Err(error) => {
             return build_text_response(
@@ -119,57 +127,120 @@ pub fn handle_protocol_request<R: Runtime>(
     build_bytes_response(StatusCode::OK, bytes, &content_type, csp.as_deref())
 }
 
-pub fn plugin_ui_url(plugin: &LoadedPlugin) -> String {
-    format!("slab-plugin://localhost/{}/{}", plugin.manifest.id, plugin.ui_entry)
+/// The address of a plugin's page. The plugin's id is the host, so that every
+/// plugin page is on an origin of its own; Windows loads it from the address
+/// wry rewrites it to, `http://slab-plugin.<id>/<entry>`.
+pub fn plugin_ui_url(plugin: &LoadedPlugin) -> Result<String, String> {
+    let host = plugin_page_host(&plugin.manifest.id)?;
+    Ok(format!("slab-plugin://{host}/{}", plugin.ui_entry))
 }
 
+/// The plugin's id as the host of its page, when nothing about the id makes
+/// that address ambiguous.
+fn plugin_page_host(plugin_id: &str) -> Result<&str, String> {
+    if plugin_id == "localhost" {
+        return Err(
+            "plugin id `localhost` cannot be the host of a plugin page: it is the address every plugin shared before"
+                .to_owned(),
+        );
+    }
+    // What app-core accepts of an installed plugin's id. Anything else, a dot
+    // or an upper-case letter included, would not be told apart the same way
+    // on every platform.
+    let usable = plugin_id.bytes().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
+    });
+    if plugin_id.is_empty() || !usable {
+        return Err(format!(
+            "plugin id `{plugin_id}` cannot be the host of a plugin page: use lowercase letters, numbers, '-' or '_'"
+        ));
+    }
+    Ok(plugin_id)
+}
+
+/// The hosts a plugin page may navigate to, as `is_allowed_navigation` looks
+/// them up: an `allowHosts` entry that names a port as `host:port`, every other
+/// one as its bare host.
 pub fn collect_navigation_allow_hosts(network: &PluginNetworkManifest) -> HashSet<String> {
     if network.mode != PluginNetworkMode::Allowlist {
         return HashSet::new();
     }
 
-    network
-        .allow_hosts
-        .iter()
-        .filter_map(|entry| normalize_allow_host(entry))
-        .collect::<HashSet<_>>()
+    network.allow_hosts.iter().filter_map(|entry| allow_host_key(entry)).collect::<HashSet<_>>()
 }
 
-pub fn is_allowed_navigation(url: &tauri::Url, allow_hosts: &HashSet<String>) -> bool {
-    if url.scheme() == "slab-plugin" {
-        return true;
-    }
-
-    if (url.scheme() == "http" || url.scheme() == "https")
-        && url.host_str() == Some("slab-plugin.localhost")
-    {
+/// Whether the page of the plugin `plugin_id` may go to `url`: its own origin,
+/// in the form the host wrote it and in the form Windows loads it as, or a host
+/// the manifest allows, on the port its entry names when it names one.
+pub fn is_allowed_navigation(
+    url: &tauri::Url,
+    plugin_id: &str,
+    allow_hosts: &HashSet<String>,
+) -> bool {
+    if is_own_page(url, plugin_id) {
         return true;
     }
 
     let Some(host) = url.host_str() else {
         return false;
     };
+    let host = host.to_ascii_lowercase();
 
-    allow_hosts.contains(&host.to_ascii_lowercase())
+    // An entry that names no port covers every port.
+    allow_hosts.contains(&host)
+        || url
+            .port_or_known_default()
+            .is_some_and(|port| allow_hosts.contains(&format!("{host}:{port}")))
 }
 
-fn normalize_allow_host(host: &str) -> Option<String> {
-    let trimmed = host.trim();
-    if trimmed.is_empty() {
+fn is_own_page(url: &tauri::Url, plugin_id: &str) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    match url.scheme() {
+        "slab-plugin" => host == plugin_id,
+        "http" | "https" => host == format!("slab-plugin.{plugin_id}"),
+        _ => false,
+    }
+}
+
+/// An `allowHosts` entry as `is_allowed_navigation` looks it up. Entries are
+/// read the way the JS backend reads them for `fetch` (`host_matches` in
+/// `bin/slab-js-runtime/src/infra/deno/mod.rs`); a page may go where the
+/// plugin's backend may fetch, and no further.
+fn allow_host_key(entry: &str) -> Option<String> {
+    let entry = entry.trim();
+    if entry.is_empty() {
         return None;
     }
 
-    if trimmed.contains("://") {
-        let parsed = tauri::Url::parse(trimmed).ok()?;
-        return parsed.host_str().map(|host| host.to_ascii_lowercase());
+    let with_scheme = entry.contains("://");
+    // On its own, `host:port` is read as a scheme and a path.
+    let parsed = if with_scheme {
+        tauri::Url::parse(entry)
+    } else {
+        tauri::Url::parse(&format!("http://{entry}"))
+    }
+    .ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+
+    // A port that is the scheme's own is dropped by the parser, so whether the
+    // entry names one is read from the entry itself.
+    if with_scheme || names_port(entry) {
+        return match parsed.port_or_known_default() {
+            Some(port) => Some(format!("{host}:{port}")),
+            None => Some(host),
+        };
     }
 
-    let without_path = trimmed.split('/').next().unwrap_or(trimmed);
-    if without_path.is_empty() {
-        return None;
-    }
+    Some(host)
+}
 
-    Some(without_path.to_ascii_lowercase())
+/// Whether an entry ends its host name with `:<port>`.
+fn names_port(entry: &str) -> bool {
+    let authority = entry.split(['/', '?', '#']).next().unwrap_or_default();
+    let after_last_colon = authority.rsplit(':').next().unwrap_or_default();
+    !after_last_colon.is_empty() && after_last_colon.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn build_bytes_response(
@@ -295,7 +366,122 @@ fn is_loopback_host(host: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use serde_json::json;
+
     use super::*;
+
+    /// A plugin with the id `id`, whose page is `ui/index.html`.
+    fn loaded_plugin(id: &str) -> LoadedPlugin {
+        let manifest = serde_json::from_value(json!({
+            "manifestVersion": 1,
+            "id": id,
+            "name": id,
+            "version": "0.1.0",
+            "runtime": { "ui": { "entry": "ui/index.html" } },
+        }))
+        .expect("test manifest");
+        LoadedPlugin {
+            manifest,
+            root_dir: PathBuf::new(),
+            ui_entry: "ui/index.html".to_owned(),
+            wasm_entry_path: None,
+            js_entry_path: None,
+            python_entry_path: None,
+            files_sha256: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_plugins_page_is_on_a_host_of_its_own() {
+        let page = plugin_ui_url(&loaded_plugin("probe-a")).expect("the page's address");
+        let page = tauri::Url::parse(&page).expect("the page's address parses");
+
+        assert_eq!(page.scheme(), "slab-plugin");
+        assert_eq!(page.host_str(), Some("probe-a"));
+        assert_eq!(page.path(), "/ui/index.html");
+    }
+
+    #[test]
+    fn a_plugins_page_stays_on_its_own_origin_and_the_manifests_hosts() {
+        let allowed = HashSet::from(["example.com".to_owned()]);
+        let url = |text: &str| tauri::Url::parse(text).expect("a URL");
+
+        // Its own page, as the host wrote it and as Windows loads it.
+        for own in
+            ["slab-plugin://probe-a/ui/index.html", "http://slab-plugin.probe-a/ui/index.html"]
+        {
+            assert!(is_allowed_navigation(&url(own), "probe-a", &allowed), "{own}");
+        }
+        for other in [
+            "slab-plugin://probe_b/ui/index.html",
+            "http://slab-plugin.probe_b/ui/index.html",
+            "https://slab-plugin.probe_b/ui/index.html",
+            // The address every plugin shared before.
+            "slab-plugin://localhost/probe_b/ui/index.html",
+            "http://slab-plugin.localhost/probe_b/ui/index.html",
+            "https://example.com.evil.test/",
+            "file:///C:/Windows/win.ini",
+        ] {
+            assert!(!is_allowed_navigation(&url(other), "probe-a", &allowed), "{other}");
+        }
+        assert!(is_allowed_navigation(&url("https://example.com/x"), "probe-a", &allowed));
+    }
+
+    #[test]
+    fn navigation_allow_hosts_read_an_entrys_port_the_way_the_js_backend_does() {
+        // The same entries as `allowlist_entries_name_a_host_and_its_port` in
+        // `bin/slab-js-runtime/src/infra/deno/mod.rs`. A page may go where the
+        // plugin's backend may fetch, and no further.
+        let url = |text: &str| tauri::Url::parse(text).expect("a URL");
+        let allowed = |entry: &str, target: &str| {
+            let network = PluginNetworkManifest {
+                mode: PluginNetworkMode::Allowlist,
+                allow_hosts: vec![entry.to_owned()],
+            };
+            is_allowed_navigation(
+                &url(target),
+                "probe-a",
+                &collect_navigation_allow_hosts(&network),
+            )
+        };
+
+        // An entry that names a port covers that port only.
+        assert!(allowed("example.com:8443", "https://example.com:8443/x"));
+        assert!(allowed("localhost:3000", "http://localhost:3000/x"));
+        assert!(allowed("127.0.0.1:3000", "http://127.0.0.1:3000/x"));
+        assert!(!allowed("example.com:8443", "https://example.com/x"));
+        assert!(!allowed("example.com:8443", "https://example.com:9443/x"));
+        assert!(!allowed("example.com:8443", "https://other.com:8443/x"));
+        // A port that is the scheme's own matches the address that leaves it out.
+        assert!(allowed("example.com:443", "https://example.com/x"));
+
+        // An entry without a port covers every port.
+        assert!(allowed("example.com", "https://example.com:8443/x"));
+        assert!(allowed("localhost", "http://localhost:3000/x"));
+
+        // An entry with a scheme is compared by its port, the default included.
+        assert!(allowed("https://example.com:8443", "https://example.com:8443/x"));
+        assert!(!allowed("https://example.com:8443", "https://example.com:9443/x"));
+        assert!(!allowed("https://example.com", "https://example.com:8443/x"));
+        assert!(allowed("https://example.com", "https://example.com/x"));
+
+        // An entry that names no host covers nothing.
+        assert!(!allowed("", "https://example.com/x"));
+        assert!(!allowed("example.com:not-a-port", "https://example.com/x"));
+    }
+
+    #[test]
+    fn an_id_that_cannot_be_a_host_gets_no_page_address() {
+        for id in ["probe_b", "x", "123", &"l".repeat(64)] {
+            assert!(plugin_ui_url(&loaded_plugin(id)).is_ok(), "{id:?}");
+        }
+        for id in ["", "localhost", "probe.a", "Probe-A", "probe a", "probe/a"] {
+            assert!(plugin_ui_url(&loaded_plugin(id)).is_err(), "{id:?}");
+        }
+    }
 
     #[test]
     fn csp_blocks_external_by_default() {

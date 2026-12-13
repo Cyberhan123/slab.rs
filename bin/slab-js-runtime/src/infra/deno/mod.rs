@@ -430,7 +430,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use deno_ast::{
@@ -451,11 +451,14 @@ use slab_types::{
     PluginRuntimeApiHostRequest, PluginRuntimeCallRequest, PluginRuntimeCallResponse,
     PluginRuntimeFileAccess, PluginRuntimeFileGrant, PluginRuntimeUiEmitRequest,
 };
+use tokio::sync::oneshot;
 
 use crate::application::PluginExecutor;
 use crate::domain::RuntimeHost;
 
 const EXECUTION_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a thread is given to unwind after its isolate was ended.
+const TERMINATION_GRACE: Duration = Duration::from_secs(5);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_FETCH_RESPONSE_BYTES: usize = 1024 * 1024;
 const BOOTSTRAP_JS: &str = include_str!("bootstrap.js");
@@ -495,21 +498,48 @@ impl PluginExecutor for DenoPluginExecutor {
     ) -> Result<PluginRuntimeCallResponse, anyhow::Error> {
         let host = self.host.clone();
         let http = self.http.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        // A call that sits in a loop never yields, so the timeout inside the
+        // thread it runs on cannot fire; it only ends a call that does yield.
+        // The isolate is therefore reported out, to be ended from here once
+        // the call has run for the full limit.
+        let (isolate_ready, reported) = oneshot::channel::<deno_core::v8::IsolateHandle>();
+        let mut running = tokio::task::spawn_blocking(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .context("failed to create JS plugin runtime thread")?;
             runtime.block_on(async move {
-                tokio::time::timeout(EXECUTION_TIMEOUT, execute_call(request, host, http))
-                    .await
-                    .map_err(|_| {
-                        anyhow!("JS plugin execution timed out after {EXECUTION_TIMEOUT:?}")
-                    })?
+                tokio::time::timeout(
+                    EXECUTION_TIMEOUT,
+                    execute_call(request, host, http, Some(isolate_ready)),
+                )
+                .await
+                .map_err(|_| anyhow!("JS plugin execution timed out after {EXECUTION_TIMEOUT:?}"))?
             })
-        })
-        .await
-        .context("JS plugin runtime worker failed")??;
+        });
+        let deadline = Instant::now() + EXECUTION_TIMEOUT;
+
+        let isolate = tokio::select! {
+            outcome = &mut running => {
+                let result = outcome.context("JS plugin runtime worker failed")??;
+                return Ok(PluginRuntimeCallResponse { result });
+            }
+            // The call ended before it had an isolate to report.
+            isolate = reported => isolate.ok(),
+        };
+        let Some(isolate) = isolate else {
+            let result = running.await.context("JS plugin runtime worker failed")??;
+            return Ok(PluginRuntimeCallResponse { result });
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Ok(outcome) = tokio::time::timeout(left, &mut running).await else {
+            isolate.terminate_execution();
+            // What the thread returns once its isolate is ended carries no
+            // answer, and a thread that does not unwind is not waited for.
+            let _ = tokio::time::timeout(TERMINATION_GRACE, &mut running).await;
+            bail!("JS plugin execution timed out after {EXECUTION_TIMEOUT:?}");
+        };
+        let result = outcome.context("JS plugin runtime worker failed")??;
         Ok(PluginRuntimeCallResponse { result })
     }
 }
@@ -572,6 +602,7 @@ async fn execute_call(
     request: PluginRuntimeCallRequest,
     host: Arc<dyn RuntimeHost>,
     http: reqwest::Client,
+    isolate_ready: Option<oneshot::Sender<deno_core::v8::IsolateHandle>>,
 ) -> Result<Value, anyhow::Error> {
     validate_entry_extension(&request.entry)?;
     let root_dir = PathBuf::from(&request.root_dir);
@@ -601,6 +632,11 @@ async fn execute_call(
         ..Default::default()
     });
     runtime.op_state().borrow_mut().put(state);
+    if let Some(isolate_ready) = isolate_ready {
+        // Reported before any plugin code runs, so that the isolate can be
+        // ended at any point of the call.
+        let _ = isolate_ready.send(runtime.v8_isolate().thread_safe_handle());
+    }
     runtime.execute_script("slab:bootstrap", BOOTSTRAP_JS)?;
 
     let main_module = ModuleSpecifier::from_file_path(root_dir.join("__slab_plugin_call__.mjs"))
@@ -1059,18 +1095,34 @@ fn validate_entry_extension(entry: &str) -> Result<(), anyhow::Error> {
     bail!("runtime.js.entry must use .ts, .tsx, .js, or .mjs")
 }
 
+/// Whether `url` is on the host an `allowHosts` entry names. An entry without
+/// a scheme is read as `http://`, so that `host:port` is a host and a port and
+/// not a scheme and a path; such an entry without a port covers every port. An
+/// entry with a scheme is compared by its port as well, the scheme's default
+/// included.
 fn host_matches(allowed: &str, url: &Url) -> bool {
-    let allowed = allowed.trim();
-    if allowed.is_empty() {
+    let entry = allowed.trim();
+    if entry.is_empty() {
         return false;
     }
-    if let Ok(allowed_url) = Url::parse(allowed) {
-        return allowed_url.host_str() == url.host_str()
-            && allowed_url.port_or_known_default() == url.port_or_known_default();
-    }
-    let host = url.host_str().unwrap_or_default();
-    let host_port = url.port().map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
-    allowed == host || allowed == host_port
+    let with_scheme = entry.contains("://");
+    let parsed =
+        if with_scheme { Url::parse(entry) } else { Url::parse(&format!("http://{entry}")) };
+    let Ok(allowed) = parsed else {
+        return false;
+    };
+    // The port is normalized away when it is the scheme's own, so whether the
+    // entry names one is read from the entry itself.
+    let port = (with_scheme || names_port(entry)).then(|| allowed.port_or_known_default());
+    allowed.host_str() == url.host_str()
+        && port.is_none_or(|port| port == url.port_or_known_default())
+}
+
+/// Whether an `allowHosts` entry written without a scheme ends in `:<port>`.
+fn names_port(entry: &str) -> bool {
+    let authority = entry.split(['/', '?', '#']).next().unwrap_or_default();
+    let after_last_colon = authority.rsplit(':').next().unwrap_or_default();
+    !after_last_colon.is_empty() && after_last_colon.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn is_blocked_slab_api_origin(context: &ExecutionContext, url: &Url) -> bool {
@@ -1133,7 +1185,7 @@ mod tests {
     use tempfile::tempdir;
     use tokio::net::TcpListener;
 
-    use super::{DenoPluginExecutor, PluginExecutor, RuntimeHost};
+    use super::{DenoPluginExecutor, PluginExecutor, RuntimeHost, host_matches};
 
     struct TestHost;
 
@@ -1171,6 +1223,34 @@ mod tests {
             file_grants: Vec::new(),
             blocked_fetch_origins: Vec::new(),
         }
+    }
+
+    #[test]
+    fn allowlist_entries_name_a_host_and_its_port() {
+        let url = |text: &str| reqwest::Url::parse(text).unwrap();
+
+        // Read as a URL of its own, `host:port` was a scheme and a path.
+        assert!(host_matches("example.com:8443", &url("https://example.com:8443/x")));
+        assert!(host_matches("localhost:3000", &url("http://localhost:3000/x")));
+        assert!(host_matches("127.0.0.1:3000", &url("http://127.0.0.1:3000/x")));
+        assert!(!host_matches("example.com:8443", &url("https://example.com/x")));
+        assert!(!host_matches("example.com:8443", &url("https://example.com:9443/x")));
+        assert!(!host_matches("example.com:8443", &url("https://other.com:8443/x")));
+        // A port that is the scheme's own matches the address that leaves it out.
+        assert!(host_matches("example.com:443", &url("https://example.com/x")));
+
+        // An entry without a port covers every port.
+        assert!(host_matches("example.com", &url("https://example.com:8443/x")));
+        assert!(host_matches("localhost", &url("http://localhost:3000/x")));
+
+        // An entry with a scheme is compared by its port, the default included.
+        assert!(host_matches("https://example.com:8443", &url("https://example.com:8443/x")));
+        assert!(!host_matches("https://example.com:8443", &url("https://example.com:9443/x")));
+        assert!(!host_matches("https://example.com", &url("https://example.com:8443/x")));
+        assert!(host_matches("https://example.com", &url("https://example.com/x")));
+
+        assert!(!host_matches("", &url("https://example.com/x")));
+        assert!(!host_matches("example.com:not-a-port", &url("https://example.com/x")));
     }
 
     #[tokio::test]

@@ -13,7 +13,7 @@ use slab_jsonrpc::{
     JSONRPCRequest, JSONRPCResponse, RequestId,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
 
 use crate::error::AppCoreError;
 use crate::infra::plugin_runtime::events::PluginEventBus;
@@ -31,6 +31,8 @@ use slab_types::{
 use slab_utils::uds::{UnixListener, is_stale_socket_path, prepare_private_socket_directory};
 
 const PLUGIN_CALL_TIMEOUT: Duration = Duration::from_secs(300);
+/// How many callbacks from one runtime the host handles at once.
+pub(super) const CALLBACK_CONCURRENCY: usize = 16;
 const RUNTIME_SOCKET_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy)]
@@ -74,11 +76,15 @@ struct PluginSidecarRuntimeClientInner {
     kind: PluginSidecarRuntimeKind,
     transport: PluginSidecarTransport,
     runtime_exe: PathBuf,
+    /// Command-line arguments the runtime is started with on stdio.
+    runtime_arguments: Vec<String>,
+    call_timeout: Duration,
     api_base_url: String,
     event_bus: PluginEventBus,
     state: Mutex<ClientState>,
     request_id: AtomicU64,
     pending_calls: DashMap<String, CallContext>,
+    callback_slots: Arc<Semaphore>,
 }
 
 struct ClientState {
@@ -146,16 +152,61 @@ impl PluginSidecarRuntimeClient {
         api_base_url: String,
         event_bus: PluginEventBus,
     ) -> Self {
+        Self::with_setup(
+            kind,
+            transport,
+            runtime_exe,
+            Vec::new(),
+            PLUGIN_CALL_TIMEOUT,
+            api_base_url,
+            event_bus,
+        )
+    }
+
+    /// A client whose runtime is started with `runtime_arguments`, whose calls
+    /// are given `call_timeout` to be answered, and whose API requests go to
+    /// `api_base_url`: what the tests need to run a runtime of their own.
+    #[cfg(test)]
+    pub(super) fn for_test(
+        kind: PluginSidecarRuntimeKind,
+        runtime_exe: PathBuf,
+        runtime_arguments: Vec<String>,
+        call_timeout: Duration,
+        api_base_url: String,
+    ) -> Self {
+        Self::with_setup(
+            kind,
+            PluginSidecarTransport::Stdio,
+            runtime_exe,
+            runtime_arguments,
+            call_timeout,
+            api_base_url,
+            PluginEventBus::new(),
+        )
+    }
+
+    fn with_setup(
+        kind: PluginSidecarRuntimeKind,
+        transport: PluginSidecarTransport,
+        runtime_exe: PathBuf,
+        runtime_arguments: Vec<String>,
+        call_timeout: Duration,
+        api_base_url: String,
+        event_bus: PluginEventBus,
+    ) -> Self {
         Self {
             inner: Arc::new(PluginSidecarRuntimeClientInner {
                 kind,
                 transport,
                 runtime_exe,
+                runtime_arguments,
+                call_timeout,
                 api_base_url,
                 event_bus,
                 state: Mutex::new(ClientState { child: None }),
                 request_id: AtomicU64::new(1),
                 pending_calls: DashMap::new(),
+                callback_slots: Arc::new(Semaphore::new(CALLBACK_CONCURRENCY)),
             }),
         }
     }
@@ -215,7 +266,7 @@ impl PluginSidecarRuntimeClient {
             )));
         }
 
-        let result = tokio::time::timeout(PLUGIN_CALL_TIMEOUT, rx).await;
+        let result = tokio::time::timeout(self.inner.call_timeout, rx).await;
         self.inner.pending_calls.remove(&request.call_id);
         let value = match result {
             Ok(Ok(Ok(value))) => value,
@@ -234,10 +285,13 @@ impl PluginSidecarRuntimeClient {
             }
             Err(_) => {
                 child.pending.lock().await.remove(&key);
+                // A runtime that did not answer in time is not kept: the calls
+                // in flight on it fail with it, and the next call starts a new one.
+                self.discard_child(&child).await;
                 return Err(AppCoreError::Internal(format!(
                     "{} plugin runtime call timed out after {}ms",
                     self.inner.kind.error_label(),
-                    PLUGIN_CALL_TIMEOUT.as_millis()
+                    self.inner.call_timeout.as_millis()
                 )));
             }
         };
@@ -261,6 +315,21 @@ impl PluginSidecarRuntimeClient {
         let child = spawn_runtime_child(self.inner.clone()).await?;
         state.child = Some(child.clone());
         Ok(child)
+    }
+
+    /// Ends a runtime the host no longer waits on and forgets it, so that the
+    /// next call starts a new one.
+    async fn discard_child(&self, child: &RuntimeChild) {
+        {
+            let mut state = self.inner.state.lock().await;
+            if let Some(current) = &state.child
+                && Arc::ptr_eq(&current.pending, &child.pending)
+            {
+                state.child = None;
+            }
+        }
+        let label = self.inner.kind.process_label();
+        child.process.terminate(format!("{label} was ended because a call on it timed out")).await;
     }
 }
 
@@ -292,7 +361,7 @@ async fn spawn_runtime_child_stdio(
         SupervisedStdioProcessConfig {
             label: inner.kind.process_label().to_owned(),
             executable: inner.runtime_exe.clone(),
-            arguments: Vec::new(),
+            arguments: inner.runtime_arguments.clone(),
         },
         stdout_handler,
         exit_handler,
@@ -425,13 +494,29 @@ async fn read_runtime_line(
                 );
                 return;
             }
-            let result = handle_runtime_host_request(
-                &inner,
-                &request.method,
-                request.params.unwrap_or(Value::Null),
-            )
-            .await;
-            send_child_response(&outbound, request.id, result);
+            // Each callback runs on its own, so that one which takes its time
+            // does not hold up what the runtime sends after it. Room is
+            // limited; a callback beyond it is refused on the spot.
+            let permit = inner.callback_slots.clone().try_acquire_owned();
+            let params = request.params.unwrap_or(Value::Null);
+            let method = request.method;
+            let id = request.id;
+            let Ok(permit) = permit else {
+                send_child_response(
+                    &outbound,
+                    id,
+                    Err(format!(
+                        "more than {CALLBACK_CONCURRENCY} callbacks from {} are in flight",
+                        inner.kind.process_label()
+                    )),
+                );
+                return;
+            };
+            tokio::spawn(async move {
+                let _permit = permit;
+                let result = handle_runtime_host_request(&inner, &method, params).await;
+                send_child_response(&outbound, id, result);
+            });
         }
         JSONRPCMessage::Response(response) => {
             if let Some(sender) = pending.lock().await.remove(&response.id.to_string()) {
@@ -487,9 +572,12 @@ async fn handle_runtime_host_request(
         "slab.api.request" => {
             let request: PluginRuntimeApiHostRequest =
                 serde_json::from_value(params).map_err(|error| error.to_string())?;
+            // A copy, not the entry: the entry is read while an HTTP request
+            // runs, and calls that start or end meanwhile need to write.
             let context = inner
                 .pending_calls
                 .get(&request.call_id)
+                .map(|context| context.clone())
                 .ok_or_else(|| format!("unknown plugin call id `{}`", request.call_id))?;
             if context.plugin_id != request.plugin_id {
                 return Err(format!(
@@ -508,6 +596,7 @@ async fn handle_runtime_host_request(
             let context = inner
                 .pending_calls
                 .get(&request.call_id)
+                .map(|context| context.clone())
                 .ok_or_else(|| format!("unknown plugin call id `{}`", request.call_id))?;
             if context.plugin_id != request.plugin_id {
                 return Err(format!(

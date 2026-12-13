@@ -3232,11 +3232,14 @@ React keys must be passed directly to JSX without using spread:
       },
       events: {
         listen: async (pluginId, handler) => {
-          const eventApi = resolveEventApi(target);
-          if (!eventApi) {
+          if (!resolveCore(target)) {
             return () => {};
           }
-          return eventApi.listen(`plugin://${pluginId}/event`, (event) => handler(event.payload));
+          const page = resolveWindow(target);
+          const eventName = `plugin://${pluginId}/event`;
+          const listener = (event) => handler(event.detail);
+          page.addEventListener(eventName, listener);
+          return () => page.removeEventListener(eventName, listener);
         }
       },
       theme: {

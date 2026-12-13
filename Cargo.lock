@@ -16041,6 +16041,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures",
+ "libc",
  "schemars 1.2.2",
  "serde",
  "serde_json",
@@ -16049,6 +16050,7 @@ dependencies = [
  "tokio",
  "tracing",
  "ts-rs",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

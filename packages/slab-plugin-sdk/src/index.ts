@@ -31,6 +31,12 @@ export type SlabPluginJsonRequest = {
   path: string;
   headers?: Record<string, string>;
   body?: unknown;
+  /**
+   * How long the plugin page waits for the answer. Left out, the browser's own
+   * limit applies. Only the requests a plugin backend makes through
+   * `Slab.api.request` go through the host, which waits 15 seconds for them by
+   * default and at most 25.
+   */
   timeoutMs?: number | null;
 };
 
@@ -289,14 +295,17 @@ export function createSlabPluginSdk(target?: Window) {
         pluginId: string,
         handler: (payload: SlabPluginEventPayload) => void,
       ): Promise<() => void> => {
-        const eventApi = resolveEventApi(target);
-        if (!eventApi) {
+        // The host runs a script in the plugin's own webview for each event;
+        // outside it nothing delivers them.
+        if (!resolveCore(target)) {
           return () => {};
         }
-        return eventApi.listen<SlabPluginEventPayload>(
-          `plugin://${pluginId}/event`,
-          (event) => handler(event.payload),
-        );
+        const page = resolveWindow(target);
+        const eventName = `plugin://${pluginId}/event`;
+        const listener = (event: Event) =>
+          handler((event as CustomEvent<SlabPluginEventPayload>).detail);
+        page.addEventListener(eventName, listener);
+        return () => page.removeEventListener(eventName, listener);
       },
     },
     theme: {

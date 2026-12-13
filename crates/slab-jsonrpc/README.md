@@ -19,6 +19,12 @@ helpers:
   draining, and inbound dispatch through a caller-provided `RequestHandler`,
   with `serve_stdio` / `serve_uds` transport entry points for sidecar runtimes.
 
+On stdio the process's standard output belongs to the protocol alone:
+`serve_stdio` first calls `slab_jsonrpc::stdio::split_process_stdout`, which
+keeps the stdout pipe for the frames and points the process's standard output
+at standard error. Anything a runtime hosts that prints then reaches the host
+as log output instead of as a frame it would have to take for an answer.
+
 The host pipe owns transport mechanics only. Runtime process lifecycle, ready
 payload content, authorization, plugin dispatch, and business routing belong in
 the host crates that use this crate.

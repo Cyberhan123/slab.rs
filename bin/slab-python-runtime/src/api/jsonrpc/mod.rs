@@ -6,11 +6,14 @@ pub use slab_jsonrpc::host::JsonRpcRuntimeHost;
 use slab_jsonrpc::host::RequestHandler;
 use tokio::sync::mpsc;
 
-use crate::PythonRuntime;
+use crate::PluginExecutor;
 use crate::domain::RuntimeHost;
 
+/// Serves `plugin.call` through the executor it is given. The sidecar passes a
+/// worker supervisor, which runs each call in a process of its own; the tests
+/// here pass the in-process runtime.
 struct PythonRequestHandler {
-    runtime: Arc<PythonRuntime>,
+    executor: Arc<dyn PluginExecutor>,
 }
 
 #[async_trait::async_trait]
@@ -26,8 +29,8 @@ impl RequestHandler for PythonRequestHandler {
         match method.as_str() {
             "plugin.call" => match serde_json::from_value(params) {
                 Ok(request) => self
-                    .runtime
-                    .call(request)
+                    .executor
+                    .execute(request)
                     .await
                     .and_then(|response| serde_json::to_value(response).map_err(Into::into))
                     .map_err(|error| error.to_string()),
@@ -40,29 +43,29 @@ impl RequestHandler for PythonRequestHandler {
 
 pub async fn serve_stdio(
     host: Arc<JsonRpcRuntimeHost>,
-    runtime: Arc<PythonRuntime>,
+    executor: Arc<dyn PluginExecutor>,
     outbound: mpsc::UnboundedReceiver<String>,
 ) -> anyhow::Result<()> {
-    let handler = ready_handler(host.as_ref(), runtime);
+    let handler = ready_handler(host.as_ref(), executor);
     slab_jsonrpc::host::serve_stdio(host, handler, outbound).await.map_err(Into::into)
 }
 
 pub async fn serve_uds(
     host: Arc<JsonRpcRuntimeHost>,
-    runtime: Arc<PythonRuntime>,
+    executor: Arc<dyn PluginExecutor>,
     outbound: mpsc::UnboundedReceiver<String>,
     socket_path: &Path,
 ) -> anyhow::Result<()> {
-    let handler = ready_handler(host.as_ref(), runtime);
+    let handler = ready_handler(host.as_ref(), executor);
     slab_jsonrpc::host::serve_uds(host, handler, outbound, socket_path).await.map_err(Into::into)
 }
 
 fn ready_handler(
     host: &JsonRpcRuntimeHost,
-    runtime: Arc<PythonRuntime>,
+    executor: Arc<dyn PluginExecutor>,
 ) -> Arc<PythonRequestHandler> {
     host.send_notification("runtime.ready", ready_payload());
-    Arc::new(PythonRequestHandler { runtime })
+    Arc::new(PythonRequestHandler { executor })
 }
 
 fn ready_payload() -> Value {
@@ -125,7 +128,7 @@ def run(params):\n\
     async fn serve_messages(lines: Vec<Value>) -> Vec<Value> {
         let (host, mut outbound) = JsonRpcRuntimeHost::new();
         let host = Arc::new(host);
-        let handler = Arc::new(PythonRequestHandler { runtime: Arc::new(PythonRuntime::new()) });
+        let handler = Arc::new(PythonRequestHandler { executor: Arc::new(PythonRuntime::new()) });
         let (mut writer, reader) = tokio::io::duplex(4096);
         let serve = tokio::spawn(serve_reader(Arc::clone(&host), handler, BufReader::new(reader)));
 
@@ -156,7 +159,7 @@ def run(params):\n\
         let (host, mut outbound) = JsonRpcRuntimeHost::new();
         let host = Arc::new(host);
         host.send_notification("runtime.ready", ready_payload());
-        let handler = Arc::new(PythonRequestHandler { runtime: Arc::new(PythonRuntime::new()) });
+        let handler = Arc::new(PythonRequestHandler { executor: Arc::new(PythonRuntime::new()) });
 
         let (mut writer, reader) = tokio::io::duplex(1024);
         let serve = tokio::spawn(serve_reader(Arc::clone(&host), handler, BufReader::new(reader)));
@@ -211,7 +214,7 @@ def run(params):\n\
         let (host, mut outbound) = JsonRpcRuntimeHost::new();
         let host = Arc::new(host);
         host.send_notification("runtime.ready", ready_payload());
-        let handler = Arc::new(PythonRequestHandler { runtime: Arc::new(PythonRuntime::new()) });
+        let handler = Arc::new(PythonRequestHandler { executor: Arc::new(PythonRuntime::new()) });
 
         let (mut writer, reader) = tokio::io::duplex(1024);
         let serve = tokio::spawn(serve_reader(Arc::clone(&host), handler, BufReader::new(reader)));

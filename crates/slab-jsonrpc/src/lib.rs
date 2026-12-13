@@ -7,6 +7,7 @@ use ts_rs::TS;
 pub mod host;
 pub mod notifier;
 pub mod router;
+pub mod stdio;
 pub mod ws;
 
 pub const JSONRPC_VERSION: &str = "2.0";

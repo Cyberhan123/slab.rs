@@ -2,11 +2,17 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "plugin-webview",
   "description": "Capability for sandboxed plugin child webviews",
+  "remote": {
+    "urls": [
+      "http://slab-plugin.:id"
+    ]
+  },
   "webviews": [
     "plugin-*"
   ],
   "permissions": [
-    "core:event:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "allow-plugin-call",
     "allow-plugin-pick-file",
     "allow-plugin-theme-snapshot"

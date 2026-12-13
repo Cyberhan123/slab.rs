@@ -7,7 +7,7 @@ use base64::Engine;
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::{Mutex, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -90,10 +90,28 @@ pub fn spawn_plugin_event_listener<R: Runtime>(
                             };
                             match serde_json::from_str::<PluginEventPayload>(&text) {
                                 Ok(payload) => {
-                                    let event_name =
-                                        format!("plugin://{}/event", payload.plugin_id);
-                                    if let Err(error) = app_handle.emit(&event_name, payload) {
-                                        log::warn!("failed to emit plugin event to UI: {error}");
+                                    // Only to the plugin's own webview. Tauri's own
+                                    // events cannot do that: they reach every page
+                                    // that listens without naming a target. So the
+                                    // event is dispatched by a script run in that
+                                    // webview alone.
+                                    let script = match plugin_event_script(&payload) {
+                                        Ok(script) => script,
+                                        Err(error) => {
+                                            log::warn!(
+                                                "failed to serialize a plugin event: {error}"
+                                            );
+                                            continue;
+                                        }
+                                    };
+                                    let label =
+                                        super::view::plugin_webview_label(&payload.plugin_id);
+                                    if let Some(webview) = app_handle.get_webview(&label)
+                                        && let Err(error) = webview.eval(&script)
+                                    {
+                                        log::warn!(
+                                            "failed to hand a plugin event to its webview: {error}"
+                                        );
                                     }
                                 }
                                 Err(error) => {
@@ -113,6 +131,15 @@ pub fn spawn_plugin_event_listener<R: Runtime>(
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     });
+}
+
+/// The script that hands `payload` to its plugin's page as a DOM event named
+/// after the plugin, which the plugin SDK's `events.listen` listens for. Both
+/// parts are JSON, so nothing in a payload can end the script early.
+fn plugin_event_script(payload: &PluginEventPayload) -> Result<String, serde_json::Error> {
+    let event_name = serde_json::to_string(&format!("plugin://{}/event", payload.plugin_id))?;
+    let detail = serde_json::to_string(payload)?;
+    Ok(format!("window.dispatchEvent(new CustomEvent({event_name}, {{ detail: {detail} }}))"))
 }
 
 impl PluginRpcWsClient {
@@ -314,11 +341,41 @@ mod tests {
     use tokio_tungstenite::accept_async;
     use tokio_tungstenite::tungstenite::Message;
 
-    use super::{PluginRpcWsClient, to_ws_origin};
-    use crate::plugins::types::PluginCallRequest;
+    use super::{PluginRpcWsClient, plugin_event_script, to_ws_origin};
+    use crate::plugins::types::{PluginCallRequest, PluginEventPayload};
     use crate::setup::ApiEndpointConfig;
 
     type ServerSocket = WebSocketStream<tokio::net::TcpStream>;
+
+    fn event(plugin_id: &str, topic: &str) -> PluginEventPayload {
+        PluginEventPayload {
+            plugin_id: plugin_id.to_owned(),
+            topic: topic.to_owned(),
+            data: json!({ "n": 1 }),
+            ts: 7,
+        }
+    }
+
+    #[test]
+    fn a_plugin_event_becomes_a_dom_event_named_after_its_plugin() {
+        let script = plugin_event_script(&event("demo", "ready")).expect("the payload serializes");
+
+        assert_eq!(
+            script,
+            r#"window.dispatchEvent(new CustomEvent("plugin://demo/event", { detail: {"pluginId":"demo","topic":"ready","data":{"n":1},"ts":7} }))"#
+        );
+    }
+
+    #[test]
+    fn nothing_in_a_plugin_event_can_end_the_script_early() {
+        let script = plugin_event_script(&event(r#"a"); window.pwned = true; ("#, "ready"))
+            .expect("the payload serializes");
+
+        assert_eq!(
+            script,
+            r#"window.dispatchEvent(new CustomEvent("plugin://a\"); window.pwned = true; (/event", { detail: {"pluginId":"a\"); window.pwned = true; (","topic":"ready","data":{"n":1},"ts":7} }))"#
+        );
+    }
 
     #[test]
     fn converts_http_and_https_origins_to_websocket() {
