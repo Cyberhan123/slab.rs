@@ -14,6 +14,11 @@ line-delimited JSON-RPC 2.0 over stdio or `--socket <path>`:
 - `slab.api.request` and `slab.ui.emit` are runtime-to-host callbacks; the
   runtime does not call the Slab HTTP API directly.
 
+On stdio the process's standard output carries JSON-RPC frames and nothing
+else: what a plugin prints (`print`, `os.write(1, ...)`) goes to standard
+error, which `slab-server` logs, so plugin output can never be taken for the
+runtime's answer.
+
 ## Plugin module format
 
 `runtime.python.entry` points to the Python module entry. In development it is

@@ -27,6 +27,11 @@ CLI modes:
   by the language server. This mode enables the Node/io runtime surface needed
   by the bundled LSP servers, but it is not used for third-party plugin calls.
 
+In plugin JSON-RPC mode on stdio, standard output carries JSON-RPC frames and
+nothing else: what a plugin prints (`console.log`, `Deno.core.print`) goes to
+standard error, which `slab-server` logs, so plugin output can never be taken
+for the runtime's answer.
+
 The runtime accepts `plugin.call` requests, imports the plugin ESM entry, and
 calls a named export. Entries may be `.ts`, `.tsx`, `.js`, or `.mjs`; CommonJS
 `module.exports` is intentionally not supported.

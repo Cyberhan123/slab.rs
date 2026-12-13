@@ -14,6 +14,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 
+use crate::stdio::split_process_stdout;
 use crate::{
     APPLICATION_ERROR, JSONRPC_VERSION, JSONRPCError, JSONRPCErrorError, JSONRPCMessage,
     JSONRPCNotification, JSONRPCRequest, JSONRPCResponse, RequestId, W3cTraceContext,
@@ -199,7 +200,10 @@ where
 /// Serves line-delimited JSON-RPC over the process stdin/stdout.
 ///
 /// This is the transport entry point for sidecar runtimes without a host
-/// socket; see [`serve_uds`] for the socket-based variant.
+/// socket; see [`serve_uds`] for the socket-based variant. Standard output
+/// carries frames and nothing else: everything else the process prints is moved
+/// to standard error first, so that no plugin output can pass for an answer
+/// (see [`split_process_stdout`]).
 pub async fn serve_stdio<H>(
     host: Arc<JsonRpcRuntimeHost>,
     handler: Arc<H>,
@@ -208,7 +212,8 @@ pub async fn serve_stdio<H>(
 where
     H: RequestHandler,
 {
-    serve_io(host, handler, outbound, tokio::io::stdin(), tokio::io::stdout()).await
+    let stdout = tokio::fs::File::from_std(split_process_stdout()?);
+    serve_io(host, handler, outbound, tokio::io::stdin(), stdout).await
 }
 
 /// Connects to the host's Unix domain socket and serves line-delimited
